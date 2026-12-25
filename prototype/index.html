@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>cheapchop — three ways to do the weekly shop</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+  <header class="topbar">
+    <button type="button" class="brand" data-action="concept" data-concept="edit" data-focus-key="brand" aria-label="cheapchop — open The Weekly Edit">
+      <span class="brand__name">cheapchop<span class="brand__dot">.</span></span>
+      <span class="brand__sub">weekly basket draft</span>
+    </button>
+
+    <nav class="concept-switch" aria-label="Prototype concepts">
+      <button type="button" class="is-active" data-action="concept" data-concept="edit" data-focus-key="concept-edit" aria-current="page"><span>A</span>Sunday Edit</button>
+      <button type="button" data-action="concept" data-concept="market" data-focus-key="concept-market"><span>B</span>Market Table</button>
+      <button type="button" data-action="concept" data-concept="sorted" data-focus-key="concept-sorted"><span>C</span>Week, Sorted</button>
+    </nav>
+
+    <div class="topbar__right">
+      <span class="topbar__week">Week of 28 Dec · Sydney · 1 eater</span>
+      <button type="button" class="topbar__notes" data-action="open-notes" data-focus-key="topbar-notes">
+        <span aria-hidden="true">✦</span><span>Prototype notes</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ──────────────────────────────────────────────────────────────────────
+       CONCEPT A — THE WEEKLY EDIT
+       ────────────────────────────────────────────────────────────────────── -->
+  <section class="concept concept--edit" id="concept-edit" aria-label="Concept A: The Weekly Edit">
+    <div class="edit-wrap">
+
+      <header class="edit-masthead">
+        <div class="edit-masthead__meta">
+          <span>Cheapchop Weekly · No. 01</span>
+          <span>Week of 28 December 2026</span>
+          <span>Sydney · one eater</span>
+          <span>Draft for review</span>
+        </div>
+
+        <div class="edit-hero">
+          <div class="edit-hero__copy">
+            <p class="kicker">Summer basket · 4 dinners · 24 items</p>
+            <h1>The week,<em>mostly sorted.</em></h1>
+            <p class="edit-hero__dek">A one-person basket built around Sydney summer produce, this week’s real specials, and four dinners that share the same shop.</p>
+            <div class="edit-hero__actions">
+              <a class="btn btn--ink" href="#edit-basket">Jump to the basket ↓</a>
+              <button type="button" class="btn btn--ghost" data-action="open-notes" data-focus-key="edit-hero-notes">How this was built</button>
+            </div>
+          </div>
+
+          <div class="edit-art" aria-label="This week's basket at a glance">
+            <span class="edit-art__label">Sydney<br>summer<br>week 01</span>
+            <span class="edit-art__emoji edit-art__emoji--mango" aria-hidden="true">🥭</span>
+            <span class="edit-art__emoji edit-art__emoji--tomato" aria-hidden="true">🍅</span>
+            <span class="edit-art__emoji edit-art__emoji--strawberry" aria-hidden="true">🍓</span>
+            <span class="edit-art__emoji edit-art__emoji--nectarine" aria-hidden="true">🍑</span>
+            <span class="edit-art__emoji edit-art__emoji--avocado" aria-hidden="true">🥑</span>
+
+            <div class="hero-receipt">
+              <div class="hero-receipt__top">
+                <span class="hero-receipt__label">This week’s shop</span>
+                <span class="pill pill--ink">Smart 2-stop</span>
+              </div>
+              <div class="hero-receipt__total" id="edit-hero-total">$88.28</div>
+              <div class="hero-receipt__stores" id="edit-hero-stores">Coles + ALDI · 24 items</div>
+              <div class="hero-receipt__rows">
+                <div class="hero-receipt__row"><span>Best one-stop</span><strong id="edit-hero-onestop">$93.29</strong></div>
+                <div class="hero-receipt__row"><span>You save</span><strong id="edit-hero-save">$5.01 vs one-stop</strong></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <nav class="edit-toc" aria-label="In this issue">
+        <a href="#edit-season"><span>01</span>What’s good now</a>
+        <a href="#edit-dinners"><span>02</span>Four dinners</a>
+        <a href="#edit-basket"><span>03</span>The basket</a>
+        <a href="#edit-shop"><span>04</span>Where to shop</a>
+        <a href="#edit-notes"><span>05</span>Notes &amp; data</a>
+      </nav>
+
+      <main>
+        <section class="edit-section" id="edit-season" aria-labelledby="edit-season-title">
+          <div class="edit-section__head">
+            <h2 id="edit-season-title"><span>01 · What’s good now</span>Build the week around December.</h2>
+            <p class="edit-section__lead">Late December is a generous time to cook in Sydney: stone fruit, berries and mangoes are at their best, while tomatoes, cucumbers and eggplant are cheap enough to become dinner. The basket leans on that — and only steps into a second store where it clearly pays.</p>
+          </div>
+
+          <div class="season-grid">
+            <div class="season-copy">
+              <p><strong>The rule for the week:</strong> plan dinners around the produce that’s both in season and genuinely cheap, then let pantry staples and a few sharp specials fill the gaps.</p>
+              <p>That means four dinners that share ingredients — mangoes and cucumber on Monday become lunch; half the pumpkin and one eggplant go into Wednesday’s bake; the last nectarines and tomatoes land on Thursday’s toast. Breakfast is yoghurt, berries and eggs on sourdough, with potatoes on the mornings you want something warmer.</p>
+              <p>No loyalty points, no delivery tricks, no coupon hunting. Just a short list of what to buy, where it’s cheapest, and what it becomes.</p>
+            </div>
+
+            <div>
+              <div class="season-strip" aria-label="Seasonal produce in Sydney">
+                <div class="season-tile"><span class="season-tile__emoji" aria-hidden="true">🥭</span><span class="season-tile__name">Mangoes</span><span class="season-tile__tag">Peak · $2.50 ea</span></div>
+                <div class="season-tile"><span class="season-tile__emoji" aria-hidden="true">🍓</span><span class="season-tile__name">Strawberries</span><span class="season-tile__tag">Peak · $2.20</span></div>
+                <div class="season-tile"><span class="season-tile__emoji" aria-hidden="true">🍑</span><span class="season-tile__name">Nectarines</span><span class="season-tile__tag">Peak · 4 for $1.85</span></div>
+                <div class="season-tile"><span class="season-tile__emoji" aria-hidden="true">🍅</span><span class="season-tile__name">Truss tomatoes</span><span class="season-tile__tag">$3.90 / kg</span></div>
+                <div class="season-tile"><span class="season-tile__emoji" aria-hidden="true">🥒</span><span class="season-tile__name">Cucumbers</span><span class="season-tile__tag">$1.50 each</span></div>
+                <div class="season-tile"><span class="season-tile__emoji" aria-hidden="true">🍆</span><span class="season-tile__name">Eggplant</span><span class="season-tile__tag">$2.45 each</span></div>
+              </div>
+
+              <div class="specials-row" aria-label="Live specials worth planning around">
+                <article class="special-card">
+                  <div class="special-card__top"><span class="special-card__store"><i class="store-dot" style="background:#d54335"></i>Coles</span><span class="pill pill--yellow">Live</span></div>
+                  <div class="special-card__price">$2.20</div>
+                  <div class="special-card__name">Strawberries 250 g</div>
+                  <p class="special-card__why">$8.80/kg. Breakfast with yoghurt for two or three mornings.</p>
+                </article>
+                <article class="special-card">
+                  <div class="special-card__top"><span class="special-card__store"><i class="store-dot" style="background:#d54335"></i>Coles</span><span class="pill pill--yellow">Live</span></div>
+                  <div class="special-card__price">$2.50 ea</div>
+                  <div class="special-card__name">Kensington Pride mangoes</div>
+                  <p class="special-card__why">2 for the rice bowls; 1 for breakfast with yoghurt.</p>
+                </article>
+                <article class="special-card">
+                  <div class="special-card__top"><span class="special-card__store"><i class="store-dot" style="background:#d54335"></i>Coles</span><span class="pill pill--yellow">Live</span></div>
+                  <div class="special-card__price">$3.90/kg</div>
+                  <div class="special-card__name">Truss tomatoes</div>
+                  <p class="special-card__why">Half for the baked pasta; half for Thursday’s toast.</p>
+                </article>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="edit-section" id="edit-dinners" aria-labelledby="edit-dinners-title">
+          <div class="edit-section__head">
+            <h2 id="edit-dinners-title"><span>02 · Four dinners</span>Cook four nights. Coast the rest.</h2>
+            <p class="edit-section__lead">Two 20-minute dinners, one tray bake, one no-cook night. Each dinner makes two portions, so Monday and Wednesday also cover Tuesday and Thursday lunch. Friday to Sunday are deliberately unplanned: leftovers, eggs on toast, or whatever the week asks for.</p>
+          </div>
+
+          <div class="edit-recipes" id="edit-recipes"></div>
+
+          <div class="edit-flex-note">
+            <div>
+              <strong>Friday–Sunday are flex nights.</strong>
+              <p>No recipes assigned. The pantry carry-over (rice, pasta, tortillas, beans, tomatoes) plus eggs and sourdough leave enough for a fridge-clearout bowl, a pantry pasta or breakfast-for-dinner.</p>
+            </div>
+            <button type="button" class="btn btn--paper" data-action="open-notes" data-focus-key="edit-dinners-notes">What’s assumed?</button>
+          </div>
+        </section>
+
+        <section class="edit-section" id="edit-basket" aria-labelledby="edit-basket-title">
+          <div class="edit-section__head">
+            <h2 id="edit-basket-title"><span>03 · The basket</span>This week’s table of contents.</h2>
+            <p class="edit-section__lead">Every item in the shop, grouped the way you’d walk the store. Tick or untick to see the total move, and open any item to compare all four stores. A green cell is the lowest price; the dark outline marks where you’d buy it in the smart two-stop plan.</p>
+          </div>
+
+          <div class="edit-basket-grid">
+            <div id="edit-basket-list"></div>
+            <aside class="basket-receipt" id="edit-basket-receipt" aria-live="polite"></aside>
+          </div>
+        </section>
+
+        <section class="edit-section" id="edit-shop" aria-labelledby="edit-shop-title">
+          <div class="edit-section__head">
+            <h2 id="edit-shop-title"><span>04 · Where to shop</span>Two stops. Almost all the saving.</h2>
+            <p class="edit-section__lead">The same basket can be shopped three ways. The smart plan picks the best two-store combination; the one-stop plan is the best single trolley; the cheapest split buys every item at its lowest price. The trade-off is your time.</p>
+          </div>
+
+          <div class="edit-plans" id="edit-plans"></div>
+          <div class="edit-split" id="edit-shop-split"></div>
+        </section>
+      </main>
+
+      <footer class="edit-footer" id="edit-notes">
+        <div class="edit-footer__copy">
+          <strong>Design draft · not shopping advice yet.</strong>
+          <p>Week of 28 December 2026, one eater in Sydney, 24 items. Prices are a snapshot from 25 December 2026: 14 of 96 were captured live from Coles and ALDI; the rest are draft estimates for testing the experience. Woolworths’ online shop was unavailable at capture time, and IGA prices vary by store.</p>
+        </div>
+        <button type="button" class="btn btn--ghost" data-action="open-notes" data-focus-key="edit-footer-notes">Read the prototype notes →</button>
+      </footer>
+
+    </div>
+  </section>
+
+  <!-- ──────────────────────────────────────────────────────────────────────
+       CONCEPT B — THE MARKET TABLE
+       ────────────────────────────────────────────────────────────────────── -->
+  <section class="concept concept--market" id="concept-market" aria-label="Concept B: The Market Table" hidden>
+    <div class="market-wrap">
+
+      <header class="market-head">
+        <div class="market-head__intro">
+          <p class="kicker">Market Table · Week of 28 Dec</p>
+          <h1>Every item. Every price. <em>One decision.</em></h1>
+          <p>A comparison-first weekly basket. Flip between three shopping modes and watch each item’s best store change. 24 items, four supermarkets, one Sydney week.</p>
+        </div>
+        <div class="market-summary" id="market-summary" aria-live="polite"></div>
+      </header>
+
+      <div class="market-layout">
+        <aside class="market-rail" id="market-rail"></aside>
+
+        <main>
+          <div class="market-toolbar">
+            <div class="market-toolbar__title" id="market-toolbar-title"></div>
+            <div class="market-toolbar__actions">
+              <button type="button" class="market-btn" id="market-copy" data-action="market-copy" data-focus-key="market-copy">Copy shopping list</button>
+            </div>
+          </div>
+
+          <div class="market-table-wrap" id="market-table"></div>
+
+          <section class="market-explain" aria-label="How to read this table">
+            <article class="market-explain__card">
+              <h3>Three modes, same week</h3>
+              <p><strong>Smart 2-stop</strong> picks the best pair of stores for this basket. <strong>Cheapest split</strong> buys every item at its lowest price. <strong>One-stop</strong> is the best single trolley. The dark outline always follows your mode.</p>
+            </article>
+            <article class="market-explain__card">
+              <h3>The savings are front-loaded</h3>
+              <p>Two stops capture almost all of the saving. The last stop or two usually chase small dollars — useful to see, rarely worth a detour for one person.</p>
+            </article>
+            <article class="market-explain__card">
+              <h3>What’s real in this draft</h3>
+              <p>14 of 96 prices were captured live from Coles and ALDI on 25 Dec 2026. The rest are draft estimates chosen to test the experience. Woolworths’ online shop and the IGA catalogue embed were unavailable at capture time.</p>
+            </article>
+          </section>
+
+          <footer class="market-footer">
+            <span>cheapchop · Market Table concept · week of 28 Dec 2026 · Sydney · 1 eater</span>
+            <button type="button" class="link-btn" data-action="open-notes" data-focus-key="market-footer-notes">Prototype notes &amp; data sources →</button>
+          </footer>
+        </main>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ──────────────────────────────────────────────────────────────────────
+       CONCEPT C — WEEK, SORTED
+       ────────────────────────────────────────────────────────────────────── -->
+  <section class="concept concept--sorted" id="concept-sorted" aria-label="Concept C: Week, Sorted" hidden>
+    <div class="sorted-wrap">
+
+      <header class="sorted-head">
+        <div class="sorted-head__intro">
+          <p class="kicker">Week, Sorted · a guided weekly shop</p>
+          <h1>Your weekly shop, <em>handled.</em></h1>
+          <p>Pick the dinners you feel like. We’ll work out the basket, compare the stores and split the list by where to buy. Three small steps, no spreadsheet.</p>
+        </div>
+        <div class="sorted-mini" id="sorted-mini" aria-live="polite"></div>
+      </header>
+
+      <nav class="sorted-steps" aria-label="Weekly shop steps">
+        <button type="button" class="sorted-step is-active" data-action="sorted-step" data-step="1" data-focus-key="sorted-step-1"><span class="sorted-step__num">1</span>Pick dinners</button>
+        <button type="button" class="sorted-step" data-action="sorted-step" data-step="2" data-focus-key="sorted-step-2"><span class="sorted-step__num">2</span>Your basket</button>
+        <button type="button" class="sorted-step" data-action="sorted-step" data-step="3" data-focus-key="sorted-step-3"><span class="sorted-step__num">3</span>Your shop</button>
+      </nav>
+
+      <main class="sorted-stage" id="sorted-stage" aria-live="polite"></main>
+
+      <footer class="sorted-footer">
+        <span>cheapchop · Week, Sorted concept · week of 28 Dec 2026 · Sydney · 1 eater · draft experience</span>
+        <button type="button" class="link-btn link-btn--light" data-action="open-notes" data-focus-key="sorted-footer-notes">Prototype notes &amp; data sources →</button>
+      </footer>
+
+    </div>
+  </section>
+
+  <!-- ──────────────────────────────────────────────────────────────────────
+       NOTES DIALOG
+       ────────────────────────────────────────────────────────────────────── -->
+  <dialog class="notes-modal" id="notes-modal" aria-labelledby="notes-title">
+    <div class="notes-modal__inner">
+      <button type="button" class="notes-modal__close" data-action="close-notes" aria-label="Close prototype notes">×</button>
+      <p class="eyebrow" style="color:#8a5b3e">Prototype notes · 25 Dec 2026</p>
+      <h2 id="notes-title">What this draft is — and what it isn’t.</h2>
+      <p class="notes-modal__dek">You asked for a weekly basket that thinks about sales, seasonal produce, recipes, and where each item is cheapest — and for a few different experiences to react to. This is a throwaway local prototype to help pick a direction. Nothing is deployed, and the prices are not yet ready to shop from.</p>
+
+      <section class="notes-section">
+        <h3>What I heard</h3>
+        <p>For now this is a personal tool for one person in Sydney. It should do the thinking you don’t want to do each week: notice what’s in season, build a sensible basket around the specials, turn the fresh food into recipes, and then show the current price and cheapest store for each item — without pretending every item needs its own trip.</p>
+        <p>The draft makes the following calls so you have something concrete to push against: <strong>one eater</strong>, <strong>week of 28 December 2026</strong>, <strong>four dinners with leftovers for two lunches</strong>, <strong>24 items</strong>, and a <strong>single weekly shop</strong>. It ignores loyalty discounts, delivery fees and travel costs.</p>
+      </section>
+
+      <section class="notes-section">
+        <h3>Data reality check · 25 Dec 2026</h3>
+        <table class="data-table">
+          <thead>
+            <tr><th>Store</th><th>What I could reach</th><th>What’s in the draft</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Coles</td>
+              <td>Specials page loaded with 59 products and full pricing. Several product searches worked (eggs, pasta, milk, chicken, broccoli); others were rate-limited.</td>
+              <td><strong>12 live prices</strong>: 10 produce specials, eggs and pasta.</td>
+            </tr>
+            <tr>
+              <td>ALDI</td>
+              <td>Grocery product listing loaded with prices, including pantry staples. Fresh produce prices were not available in the same way.</td>
+              <td><strong>2 live prices</strong>: jasmine rice and diced tomatoes. Fresh prices are draft.</td>
+            </tr>
+            <tr>
+              <td>Woolworths</td>
+              <td>Online shop showed a temporary outage notice; the catalogue service was unavailable for capture.</td>
+              <td><strong>All draft prices.</strong> Treated as a possible source of meat/pantry specials in the model.</td>
+            </tr>
+            <tr>
+              <td>IGA</td>
+              <td>Prices vary by store; the catalogue embed returned a maintenance message at capture time.</td>
+              <td><strong>All draft prices.</strong> The sourdough price assumes a local bakery special — the sort of thing IGA can win on, but only if it’s your nearby store.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p style="margin-top:12px;"><strong>14 of 96 price cells are live captures; 82 are draft estimates</strong> chosen to test the experience. Treat every total as design material, not shopping advice. The full source notes for each live price live in the Market Table’s expanded rows.</p>
+      </section>
+
+      <section class="notes-section">
+        <h3>What the numbers are saying</h3>
+        <p>With this dataset, the smart two-stop shop (Coles + ALDI) is <strong>$88.28</strong>. The best one-stop is ALDI at <strong>$93.29</strong>. Buying every single item at its lowest price takes four stores and <strong>$86.61</strong> — only $1.67 cheaper than the two-stop, for two extra stops. That gap is the interesting product question: the tool should show all four prices, but recommend the trip you’d actually make.</p>
+        <p>Coles earns its stop on produce specials; ALDI carries the pantry and everyday items; Woolworths only has a handful of sharper specials; IGA only matters if it’s close by. The planned data pipeline should therefore tolerate a store being unavailable or a price being stale, rather than assuming four clean APIs.</p>
+      </section>
+
+      <section class="notes-section">
+        <h3>What I’d love your read on</h3>
+        <ol class="notes-list">
+          <li><strong>Which experience feels closest to how you want to be served?</strong> <br>A — <em>The Weekly Edit</em>: editorial, read-first, “tell me what to buy”. <br>B — <em>The Market Table</em>: dense, comparison-first, “let me see every price”. <br>C — <em>Week, Sorted</em>: guided, menu-first, “walk me through the week”.</li>
+          <li><strong>What should it assume about you?</strong> Household size, foods you avoid, how many nights you actually cook, and which stores are genuinely near you.</li>
+          <li><strong>How much control do you want over the basket?</strong> Fully curated and done, or a first draft you edit every week?</li>
+          <li><strong>What would make this a win after a month?</strong> Less time thinking about food, a lower grocery bill, less waste, or simply nicer dinners?</li>
+        </ol>
+      </section>
+
+      <div class="notes-cta">
+        <button type="button" class="btn btn--ink" data-action="close-notes">Back to the draft</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="notes-modal copy-modal" id="copy-modal" aria-labelledby="copy-title">
+    <div class="notes-modal__inner">
+      <button type="button" class="notes-modal__close" data-action="close-copy" aria-label="Close copy list">×</button>
+      <p class="eyebrow" style="color:#8a5b3e">Copy list</p>
+      <h2 id="copy-title">Here’s your list.</h2>
+      <p class="notes-modal__dek">Your browser blocks clipboard access in this preview, so the list is selected below — copy it with ⌘C / Ctrl+C, or select the part you need.</p>
+      <textarea class="copy-textarea" id="copy-textarea" readonly rows="16" aria-label="Shopping list text"></textarea>
+      <div class="notes-cta">
+        <button type="button" class="btn btn--ink" data-action="close-copy">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
