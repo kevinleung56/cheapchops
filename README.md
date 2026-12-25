@@ -1,50 +1,177 @@
-# cheapchop — weekly basket concept draft
+# cheapchop
 
-A local, no-build prototype of three ways to serve a week of groceries for one person in Sydney: seasonal produce, real specials where available, four dinners, and a per-item price comparison across Coles, ALDI, Woolworths and IGA.
+A catalogue-first grocery price data layer for Australia, plus the original UI concept prototype.
 
-**Open `prototype/index.html` in a browser.** Everything is static — no server, build step or dependencies. Use the top bar to switch between the three concepts and **Prototype notes** for the data and assumptions.
+The v1 backend ingests retailer offers and manual entries into PostgreSQL, normalises pack sizes, records provenance and freshness, and serves a small read-only API for comparing canonical ingredients across retailers.
 
-## The three experiences
+> **Personal project, not affiliated with any retailer.** Data is compiled from public pages and manual entries. Check retailer terms and your local obligations before using it publicly or commercially. See [Data and terms](#data-and-terms) below.
 
-- **A · The Weekly Edit** — editorial, read-first. A short “issue” with what’s good now, four summer dinners, a table-of-contents basket and a recommendation. Feels like being told what to buy.
-- **B · The Market Table** — comparison-first. Every item and every store in one table, with three shopping modes (Smart 2-stop / Cheapest split / One-stop) and expandable price provenance. Feels like a precise shopping worksheet.
-- **C · Week, Sorted** — guided, menu-first. Pick or turn off dinners, get a basket sorted by store, then work through a ticking-off shop list. Feels like a small concierge service.
+## What is in this repository
 
-All three share the same draft basket (24 items, week of 28 Dec 2026, one eater) and update live as you tick items or change modes.
+- `cheapchop/` — Python package: adapters, ingestion pipeline, catalogue queries, FastAPI read API and Typer CLI.
+- `migrations/` — Alembic schema migrations (PostgreSQL 16).
+- `config/` — adapter config, the 24-item seed catalogue and manual price template.
+- `tests/` — unit, adapter fixture, pipeline, replay and API tests (all run offline).
+- `scripts/` — launchd scheduler template and Phase 0 probe.
+- `prototype/` — the original no-build HTML/CSS/JS prototype with three UI concepts (`prototype/index.html`).
+- `docs/superpowers/specs/2026-12-25-cheapchop-catalogue-design.md` — approved design.
+- `docs/superpowers/plans/2026-12-26-cheapchop-catalogue-v1.md` — implementation plan.
+- `docs/phase0-report.md` — live access probe results and coverage notes.
 
-## What the draft data shows
+## Architecture
 
-| Plan | Total | Stops | Verdict |
-| --- | ---: | ---: | --- |
-| Smart 2-stop (Coles + ALDI) | $88.28 | 2 | Recommended |
-| Best one-stop (ALDI) | $93.29 | 1 | $5.01 more |
-| Cheapest every item | $86.61 | 4 | Only $1.67 cheaper than smart, for two extra stops |
+```
+config/sources.yml ─▸ scheduled CLI (`cheapchop ingest run --source all`)
+                         │
+                         ├─ adapters: Coles, ALDI, Manual YAML
+                         ├─ raw snapshots → data/raw/ (content-addressed, local)
+                         ├─ parse → validate → dedupe (product page wins)
+                         └─ PostgreSQL: products, matches, prices, provenance, health
+                                             │
+                                             ▼
+                              read-only FastAPI (`/v1/...`) + CLI
+```
 
-Coles earns its stop on produce specials; ALDI carries most of the pantry and everyday items; Woolworths has a few sharper specials; IGA only matters if it is nearby. The last stops chase small dollars — useful to show, rarely worth a detour.
+- **Stack:** Python 3.12, FastAPI, SQLAlchemy 2, Alembic, psycopg 3, Pydantic v2, httpx, selectolax, Typer, pytest, PostgreSQL 16.
+- **One codebase, two entry points:** API process and CLI. No queue, search cluster, object store or frontend build in v1.
+- **Source isolation:** one adapter per retailer behind `SourceAdapter`. A blocked or broken source fails its own run and is reported in source health.
+- **Catalogue levels:** canonical items (what cheapchop needs) → confirmed `sku_matches` → retailer SKUs → price observations → `current_prices` snapshot.
 
-## Data reality check (captured 25 Dec 2026)
+## Quick start (local)
 
-- **Coles:** online specials and some product searches were reachable. **12 live prices** in the draft (10 produce specials, eggs, pasta).
-- **ALDI:** grocery product listing was reachable. **2 live prices** in the draft (jasmine rice, diced tomatoes). Fresh prices are draft estimates.
-- **Woolworths:** online shop showed a temporary outage notice; catalogue service unavailable at capture time. All prices draft.
-- **IGA:** prices vary by store; catalogue embed returned a maintenance message. All prices draft.
+Requires Python 3.12+ and PostgreSQL 16 (Docker Compose is provided).
 
-**14 of 96 price cells are live captures; 82 are draft estimates** chosen to test the experience. Every live price exposes its source and capture note in the Market Table’s expanded rows. Totals are design material, not shopping advice.
+```bash
+cp .env.example .env
+docker compose up -d db
 
-Assumptions made for the draft: one eater, week of 28 Dec 2026, four dinners with leftovers for two lunches, breakfast and staples included, no loyalty discounts, delivery fees or travel costs.
+python3.12 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
 
-## Files
+.venv/bin/cheapchop db upgrade
+.venv/bin/cheapchop seed load
+```
 
-- `prototype/index.html` — all three concepts and notes dialog
-- `prototype/styles.css` — the three visual systems
-- `prototype/data.js` — basket, recipes and price snapshot
-- `prototype/app.js` — state, price-plan maths, rendering, interactions
-- `docs/superpowers/specs/2026-12-25-cheapchop-catalogue-design.md` — catalogue-first technical design (pending approval)
-- `README.md` — this overview
+Optional manual entries live in `config/manual_prices.yml` (see the commented example). Then run what you want:
 
-## Next decisions
+```bash
+# Safe checks first (fetch + parse + validate, no database writes)
+.venv/bin/cheapchop ingest run --source coles --dry-run
+.venv/bin/cheapchop ingest run --source aldi --dry-run
 
-1. Which experience feels closest — A, B or C, or a mix (e.g. C’s guided flow with B’s comparisons inside the basket)?
-2. What should it assume about the person using it: household size, foods to avoid, how many nights they cook, and which stores are actually nearby?
-3. How much control should the basket have — fully curated each week, or a first draft to edit?
-4. Which data path is worth hardening first: reliable captures from the stores that expose data (Coles/ALDI), manual overrides for the rest, or a mix?
+# Real ingestion
+.venv/bin/cheapchop ingest run --source manual
+.venv/bin/cheapchop ingest run --source coles
+.venv/bin/cheapchop ingest run --source aldi
+.venv/bin/cheapchop ingest run --source all
+```
+
+Inspect what was ingested and confirm mappings:
+
+```bash
+.venv/bin/cheapchop products search mango --retailer coles
+.venv/bin/cheapchop skus list --retailer coles --unmapped
+.venv/bin/cheapchop match add --item mangoes --retailer coles --sku 409499 --base-quantity 1 --base-unit each
+.venv/bin/cheapchop match list --item mangoes
+.venv/bin/cheapchop prices show mangoes
+.venv/bin/cheapchop sources status
+.venv/bin/cheapchop runs list
+```
+
+If a mapped SKU's pack size changes, ingestion suspends its mapping (`pack_size_changed`). Confirm the new conversion to reactivate it:
+
+```bash
+.venv/bin/cheapchop match update --item mangoes --retailer coles --sku 409499 --base-quantity 2 --base-unit each --notes "confirmed 2-pack"
+```
+
+Replay stored raw snapshots with the current parser (old data never gets fresher; corrected observations supersede previous ones):
+
+```bash
+.venv/bin/cheapchop ingest replay <run-id> --dry-run
+.venv/bin/cheapchop ingest replay <run-id>
+```
+
+Run the API locally (binds `127.0.0.1:8000`):
+
+```bash
+.venv/bin/cheapchop serve
+# OpenAPI docs: http://127.0.0.1:8000/docs
+```
+
+## API (v1, read-only)
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /health` | Liveness |
+| `GET /v1/sources` | Health per `(source_id, retailer_id)` row; manual rows are separate |
+| `GET /v1/items` | Canonical ingredient list (`category`, `q`, `limit`, `offset`) |
+| `GET /v1/items/{slug}/prices` | Confirmed offers for an ingredient, with unit price, freshness, store context, multibuy fields and provenance |
+| `GET /v1/compare?items=slug1,slug2` | Cheapest fresh offer per ingredient (unit-price ranking; stale excluded by default) |
+| `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`) |
+
+```bash
+curl 'http://127.0.0.1:8000/v1/items/mangoes/prices'
+curl 'http://127.0.0.1:8000/v1/compare?items=mangoes,truss-tomatoes'
+curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
+```
+
+- Money is integer cents; `unit_price_cents` is normalised per canonical base unit (`kg`, `L`, `each`).
+- `compare` ranks by unit price, then pack price, then fixed retailer order; multibuy offers are returned but ignored.
+- Every offer carries `freshness` (`fresh` / `stale` / `expired` / `unavailable`) and `is_stale`, plus `observed_at`, `last_checked_at`, `raw_document_id`, `run_id`, `source_type` and product URL.
+- Deferred endpoints: product search/list, `/v1/runs`, equivalents, 30-day stats, specials, favourites, price targets. Search and runs are CLI-only for now.
+
+### Freshness rules
+
+- **Automated offers:** fresh while `last_checked_at` is within the source window (default 36 h). A failed run is shown in `/v1/sources`; offers age out after the window.
+- **Manual offers:** fresh through `valid_until` if set, otherwise `observed_at + 14 days`. Re-importing unchanged YAML does not extend freshness; update `observed_at` to re-verify.
+- Campaign promotions without a source end date expire at the next Tuesday 23:59 Australia/Sydney (catalogue-week default).
+- SKUs not returned by a run are not advanced; after 30 days unseen a maintenance step can retire them.
+
+## Adapters
+
+- **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, optional `/search/products?q=...` and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests even if they drop out of listings. Challenge/bot-check pages are parse failures. Store context defaults to `network_default` unless configured.
+- **ALDI** (`cheapchop/adapters/aldi.py`): parses category product tiles (category sitemap URLs) and direct product pages; optional `/results?query=...` search via config. Pack sizes handled for `g`, `kg`, `mL`, `L`, `each`, and per-kg items.
+- **Manual** (`cheapchop/adapters/manual.py`): one YAML run can span retailers; updates only `(manual, retailer_id)` health rows and never overwrites automated health.
+
+Configuration lives in `config/sources.yml`. Search endpoints are disabled by default; enabling them is an explicit accepted-risk choice under the personal-use posture.
+
+### Data and terms
+
+This is a personal, non-commercial project. It is not affiliated with or endorsed by Coles, ALDI, Woolworths, IGA or any other retailer.
+
+- Coles `robots.txt` disallows `/search/`; ALDI disallows `/results`. Retailer terms restrict copying/automated access. This repository treats terms/robots as accepted risk for personal use and records that decision in the design — that is not legal advice and grants no rights to redistribute data.
+- No captcha/bot-check bypass, no login/paywall circumvention. A blocked page fails the request and falls back to configured pages/manual entries.
+- For public or commercial use, use official APIs, licensed data or written consent. The ACCC's 2025 supermarkets inquiry recommended dynamic price APIs from Coles and Woolworths; no public API was available to this project as of December 2026.
+- Prices are catalogue/listing prices with timestamps, not binding offers or guaranteed local stock.
+
+**Public repository hygiene:** `.env`, raw snapshots (`data/raw/`), virtualenvs and local caches are gitignored. No credentials or personal addresses belong in this repo.
+
+## Scheduling
+
+macOS: edit `scripts/com.cheapchop.ingest.plist` (replace `/Users/YOU/cheapchops` and log paths), copy to `~/Library/LaunchAgents/`, then:
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cheapchop.ingest.plist
+```
+
+It schedules 06:00 and 18:00 local time with `StartCalendarInterval`; launchd fires a missed run on wake. On Linux use a systemd timer or cron with the same command `cheapchop ingest run --source all`. The 18:00 run acts as an idempotent retry.
+
+## Tests
+
+```bash
+# Uses TEST_DATABASE_URL (default: cheapchop_test on localhost:5432)
+.venv/bin/pytest -q
+```
+
+CI (`.github/workflows/ci.yml`) runs the same tests against PostgreSQL 16 on free public-repo runners. Live network behaviour is not part of the default suite; see `docs/phase0-report.md` and `scripts/phase0_probe.py`.
+
+## Free / low-cost hosting
+
+- **CI:** GitHub Actions is free for public repositories.
+- **API on Fly.io:** `Dockerfile` and `fly.toml` are included as a template (change the app name; confirm current free/low-cost eligibility on your Fly account). Set `CHEAPCHOP_DATABASE_URL` as a Fly secret pointing at a hosted Postgres such as Neon's free tier, create the volume for `/data`, deploy, then run `fly ssh console -C "cheapchop db upgrade"` and `seed load`.
+- **Raw snapshots:** if ingestion runs on the Fly machine with the `/data` volume mounted, replay works there. Ingestion run from a laptop writes raw snapshots to that laptop's `data/raw/`; the database rows still point at those storage keys, so replay on another machine needs the raw directory copied or an object store added later.
+- **Scheduling on free tiers:** the launchd plist or a small Fly machine cron is the simple path; free app tiers that sleep may not run schedules reliably. Nothing is deployed or billed automatically by this repository.
+
+## Prototype
+
+Open `prototype/index.html` directly in a browser. It remains a static design artifact: three weekly-basket experiences (The Weekly Edit, The Market Table, Week, Sorted) with draft price data. See the design and plan docs for how the real catalogue layer replaces the static snapshot.

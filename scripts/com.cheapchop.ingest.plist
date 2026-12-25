@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.cheapchop.ingest</string>
+
+  <!-- Replace /Users/YOU/cheapchops with your checkout path before installing. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>cd /Users/YOU/cheapchops &amp;&amp; .venv/bin/cheapchop ingest run --source all</string>
+  </array>
+
+  <!-- 06:00 and 18:00 local time. launchd fires missed runs on wake. -->
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict>
+      <key>Hour</key><integer>6</integer>
+      <key>Minute</key><integer>0</integer>
+    </dict>
+    <dict>
+      <key>Hour</key><integer>18</integer>
+      <key>Minute</key><integer>0</integer>
+    </dict>
+  </array>
+
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>/tmp/cheapchop-ingest.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/cheapchop-ingest.err.log</string>
+</dict>
+</plist>

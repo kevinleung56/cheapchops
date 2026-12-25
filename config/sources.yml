@@ -1,0 +1,29 @@
+# Adapter configuration. Search endpoints are optional under the personal-use risk posture:
+# enable per source only when you accept breakage from bot checks and terms/robots risk.
+sources:
+  coles:
+    adapter: coles
+    enabled: true
+    stale_after_minutes: 2160
+    config:
+      base_url: https://www.coles.com.au
+      discovery_paths:
+        - /on-special
+      enable_search: false
+      search_queries: []
+      store_context: network_default
+  aldi:
+    adapter: aldi
+    enabled: true
+    stale_after_minutes: 2160
+    config:
+      base_url: https://www.aldi.com.au
+      category_paths:
+        - /products/fruits-vegetables/k/950000000
+        - /products/dairy-eggs-fridge/k/960000000
+        - /products/pantry/k/970000000
+        - /products/meat-seafood/k/940000000
+        - /products/bakery/k/920000000
+      enable_search: false
+      search_queries: []
+      store_context: catalogue

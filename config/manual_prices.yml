@@ -1,0 +1,24 @@
+# Manual price entries. One run can span retailers (source_id="manual").
+# Copy an entry below and edit it, or keep the list empty.
+#
+# entries:
+#   - retailer: iga
+#     item: sourdough                  # canonical slug (creates external_sku manual:sourdough)
+#     name: Sourdough loaf (manual)
+#     price_cents: 329
+#     pack_quantity: 1
+#     pack_unit: each
+#     observed_at: '2026-12-26T00:00:00+00:00'
+#     valid_until: '2027-01-09'       # optional; manual freshness otherwise observed_at + 14 days
+#     offer_kind: regular             # regular | promotion
+#     note: local bakery special
+#
+# Or use external_sku instead of item for a manual-only SKU:
+#   - retailer: woolworths
+#     external_sku: manual:ww-mango
+#     name: Mangoes (manual)
+#     price_cents: 250
+#     pack_quantity: 1
+#     pack_unit: each
+#     observed_at: '2026-12-26T00:00:00+00:00'
+entries: []
