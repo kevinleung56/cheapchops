@@ -55,16 +55,16 @@ python3.12 -m venv .venv
 Optional manual entries live in `config/manual_prices.yml` (see the commented example). Then run what you want:
 
 ```bash
-# Safe checks first (fetch + parse + validate, no database writes)
-.venv/bin/cheapchop ingest run --source coles --dry-run
+# Safe check first (fetch + parse + validate, no database writes)
 .venv/bin/cheapchop ingest run --source aldi --dry-run
 
-# Real ingestion
+# Real ingestion (ALDI is enabled by default; manual is the empty template)
 .venv/bin/cheapchop ingest run --source manual
-.venv/bin/cheapchop ingest run --source coles
 .venv/bin/cheapchop ingest run --source aldi
 .venv/bin/cheapchop ingest run --source all
 ```
+
+> **Coles is disabled by default.** Phase 0 observed a JS challenge on Coles pages; the Coles adapter is implemented and fixture-tested, but `config/sources.yml` leaves it `enabled: false` until a later probe passes. Set it to `true` there if you accept the behaviour in your environment, then `ingest run --source coles [--dry-run]`.
 
 Inspect what was ingested and confirm mappings:
 
@@ -129,7 +129,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 
 ## Adapters
 
-- **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, optional `/search/products?q=...` and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests even if they drop out of listings. Challenge/bot-check pages are parse failures. Store context defaults to `network_default` unless configured.
+- **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, optional `/search/products?q=...` and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests even if they drop out of listings. Challenge/bot-check pages are parse failures. Store context defaults to `network_default` unless configured. **Disabled in default config after a Phase 0 challenge response**; fixtures/tests pass and it can be enabled in `config/sources.yml`.
 - **ALDI** (`cheapchop/adapters/aldi.py`): parses category product tiles (category sitemap URLs) and direct product pages; optional `/results?query=...` search via config. Pack sizes handled for `g`, `kg`, `mL`, `L`, `each`, and per-kg items.
 - **Manual** (`cheapchop/adapters/manual.py`): one YAML run can span retailers; updates only `(manual, retailer_id)` health rows and never overwrites automated health.
 
