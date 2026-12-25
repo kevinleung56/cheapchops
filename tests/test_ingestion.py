@@ -1,0 +1,343 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from sqlalchemy import func, select
+
+from cheapchop.adapters.manual import ManualAdapter
+from cheapchop.catalogue.queries import get_item_prices
+from cheapchop.catalogue.seed import load_seed
+from cheapchop.ingestion.runner import IngestionService
+from cheapchop.models import (
+    CanonicalItem,
+    CurrentPrice,
+    IngestionRun,
+    Location,
+    PriceObservation,
+    RawDocument,
+    RetailerSku,
+    SkuMatch,
+    SourceHealth,
+)
+from cheapchop.settings import Settings
+from cheapchop.timeutil import default_promotion_end, utcnow
+
+from .fakes import FakeAdapter, coles_offer, make_http_client
+
+SEED = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+
+
+def make_settings(tmp_path):
+    return Settings(
+        raw_data_dir=tmp_path / "raw",
+        fetch_min_delay_seconds=0,
+        fetch_max_retries=0,
+        config_dir=tmp_path / "config",
+    )
+
+
+def seed_db(session_factory):
+    with session_factory() as session:
+        load_seed(session, SEED)
+
+
+def test_manual_import_spans_retailers_and_does_not_touch_automated_health(session_factory, tmp_path):
+    seed_db(session_factory)
+    with session_factory() as session:
+        session.add(
+            SourceHealth(
+                source_id="coles",
+                retailer_id="coles",
+                last_status="succeeded",
+                last_attempt_at=datetime(2026, 12, 26, 1, 0, tzinfo=timezone.utc),
+                last_success_at=datetime(2026, 12, 26, 1, 0, tzinfo=timezone.utc),
+                stale_after_minutes=2160,
+            )
+        )
+        session.commit()
+
+    manual_file = tmp_path / "manual.yml"
+    manual_file.write_text(
+        """
+entries:
+  - retailer: iga
+    item: sourdough
+    name: Sourdough loaf (manual)
+    price_cents: 329
+    pack_quantity: 1
+    pack_unit: each
+    observed_at: '2026-12-26T00:00:00+00:00'
+    valid_until: '2027-01-09'
+    note: local bakery special
+  - retailer: woolworths
+    external_sku: manual:ww-mango
+    name: Mangoes (manual)
+    price_cents: 250
+    pack_quantity: 1
+    pack_unit: each
+    observed_at: '2026-12-26T00:00:00+00:00'
+"""
+    )
+    service = IngestionService(session_factory, settings=make_settings(tmp_path))
+    service.register(ManualAdapter(manual_file))
+    report = service.run_source("manual")
+
+    assert report.status == "succeeded"
+    assert report.offer_count == 2
+    assert report.run_id is not None
+    with session_factory() as session:
+        skus = session.scalars(select(RetailerSku).order_by(RetailerSku.retailer_id)).all()
+        assert [(s.retailer_id, s.external_sku) for s in skus] == [
+            ("iga", "manual:sourdough"),
+            ("woolworths", "manual:ww-mango"),
+        ]
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 2
+        current = session.scalars(select(CurrentPrice)).all()
+        assert {c.current_price_cents for c in current} == {329, 250}
+        health = {
+            (h.source_id, h.retailer_id): h for h in session.scalars(select(SourceHealth)).all()
+        }
+        assert set(health) == {("manual", "iga"), ("manual", "woolworths"), ("coles", "coles")}
+        assert health[("manual", "iga")].last_status == "succeeded"
+        assert health[("manual", "iga")].stale_after_minutes is None
+        # Automated health was not overwritten.
+        assert health[("coles", "coles")].last_run_id is None
+        assert health[("coles", "coles")].last_status == "succeeded"
+        assert health[("coles", "coles")].last_success_at == datetime(
+            2026, 12, 26, 1, 0, tzinfo=timezone.utc
+        )
+
+
+def test_identical_rerun_is_noop_and_price_change_appends_one_observation(session_factory, tmp_path):
+    seed_db(session_factory)
+    adapter = FakeAdapter(payloads={"specials": [coles_offer(750, multibuy_quantity=2, multibuy_total_cents=1300)]})
+    service = IngestionService(
+        session_factory,
+        settings=make_settings(tmp_path),
+        http_client=make_http_client(),
+    )
+    service.register(adapter)
+
+    first = service.run_source("fake")
+    assert (first.status, first.offer_count, first.observations_added) == ("succeeded", 1, 1)
+
+    second = service.run_source("fake")
+    assert (second.status, second.offer_count, second.observations_added) == ("succeeded", 1, 0)
+
+    with session_factory() as session:
+        sku = session.scalars(select(RetailerSku)).one()
+        loc = session.scalars(select(Location).where(Location.retailer_id == "coles")).one()
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 1
+        current = session.get(CurrentPrice, (sku.id, loc.id))
+        assert current is not None
+        assert current.current_price_cents == 750
+        assert current.multibuy_quantity == 2
+        assert current.multibuy_total_cents == 1300
+        assert session.scalar(select(func.count()).select_from(RawDocument)) == 2
+        assert session.scalar(select(func.count()).select_from(IngestionRun)) == 2
+
+    adapter.payloads = {"specials": [coles_offer(780)]}
+    third = service.run_source("fake")
+    assert (third.status, third.observations_added) == ("succeeded", 1)
+    with session_factory() as session:
+        sku = session.scalars(select(RetailerSku)).one()
+        loc = session.scalars(select(Location).where(Location.retailer_id == "coles")).one()
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 2
+        current = session.get(CurrentPrice, (sku.id, loc.id))
+        assert current.current_price_cents == 780
+        assert current.last_observation_id == session.scalars(
+            select(PriceObservation.id).order_by(PriceObservation.id.desc()).limit(1)
+        ).one()
+
+
+def test_parse_challenge_page_is_failure_and_keeps_last_snapshot(session_factory, tmp_path):
+    seed_db(session_factory)
+    adapter = FakeAdapter(payloads={"specials": [coles_offer(750)]})
+    service = IngestionService(
+        session_factory, settings=make_settings(tmp_path), http_client=make_http_client()
+    )
+    service.register(adapter)
+    first = service.run_source("fake")
+    assert first.status == "succeeded"
+
+    adapter.errors = {"specials": "bot-check page detected"}
+    second = service.run_source("fake")
+    assert second.status == "failed"
+    assert second.error_count == 1
+    assert "bot-check" in second.errors[0]
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 1
+        current = session.scalars(select(CurrentPrice)).one()
+        assert current.current_price_cents == 750
+        raw = session.scalars(select(RawDocument).order_by(RawDocument.fetched_at.desc()).limit(1)).one()
+        assert raw.parse_status == "failed"
+        health = session.get(SourceHealth, ("fake", "coles"))
+        assert health is not None
+        assert health.last_status == "failed"
+        assert health.last_success_at is not None
+
+
+def test_promotion_without_end_date_gets_tuesday_default(session_factory, tmp_path):
+    seed_db(session_factory)
+    adapter = FakeAdapter(
+        payloads={"specials": [coles_offer(250, offer_kind="promotion", promotion_type="SPECIAL")]}
+    )
+    service = IngestionService(
+        session_factory, settings=make_settings(tmp_path), http_client=make_http_client()
+    )
+    service.register(adapter)
+    report = service.run_source("fake")
+    assert report.status == "succeeded"
+    with session_factory() as session:
+        raw = session.scalars(select(RawDocument)).one()
+        current = session.scalars(select(CurrentPrice)).one()
+        assert current.valid_until == default_promotion_end(raw.fetched_at)
+    # Tuesday is the expiry day; Saturday/Sunday map to the coming Tuesday.
+    assert default_promotion_end(datetime(2026, 12, 26, 2, 0, tzinfo=timezone.utc)) == date(2026, 12, 29)
+    assert default_promotion_end(datetime(2026, 12, 23, 2, 0, tzinfo=timezone.utc)) == date(2026, 12, 29)
+    assert default_promotion_end(datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)) == date(2026, 12, 22)
+
+
+def test_pack_size_change_suspends_mapping(session_factory, tmp_path):
+    seed_db(session_factory)
+    adapter = FakeAdapter(payloads={"specials": [coles_offer(750)]})
+    service = IngestionService(
+        session_factory, settings=make_settings(tmp_path), http_client=make_http_client()
+    )
+    service.register(adapter)
+    assert service.run_source("fake").status == "succeeded"
+
+    with session_factory() as session:
+        sku = session.scalars(select(RetailerSku)).one()
+        item = session.scalars(select(CanonicalItem).where(CanonicalItem.slug == "mangoes")).one()
+        session.add(
+            SkuMatch(
+                canonical_item_id=item.id,
+                retailer_sku_id=sku.id,
+                base_quantity=Decimal("1"),
+                base_unit="each",
+                match_source="manual",
+                active=True,
+            )
+        )
+        session.commit()
+
+    adapter.payloads = {
+        "specials": [
+            coles_offer(
+                1400,
+                name="Kensington Pride Mangoes 2 Pack",
+                size_text="2 Each",
+                pack_quantity=2,
+            )
+        ]
+    }
+    second = service.run_source("fake")
+    assert second.status == "succeeded"
+    with session_factory() as session:
+        match = session.scalars(select(SkuMatch)).one()
+        assert match.active is False
+        assert match.suspended_reason == "pack_size_changed"
+        sku = session.scalars(select(RetailerSku)).one()
+        assert sku.pack_quantity == Decimal("2")
+        prices = get_item_prices(session, "mangoes")
+        assert prices is not None
+        assert prices.offers == []
+
+
+def test_mapped_sku_refreshes_via_product_page_even_when_missing_from_discovery(session_factory, tmp_path):
+    seed_db(session_factory)
+    adapter = FakeAdapter(payloads={"specials": [coles_offer(750)]})
+    service = IngestionService(
+        session_factory,
+        settings=make_settings(tmp_path),
+        http_client=make_http_client(
+            {"https://example.test/product/409499": (200, "<html>product page</html>")}
+        ),
+    )
+    service.register(adapter)
+    assert service.run_source("fake").status == "succeeded"
+
+    with session_factory() as session:
+        sku = session.scalars(select(RetailerSku)).one()
+        item = session.scalars(select(CanonicalItem).where(CanonicalItem.slug == "mangoes")).one()
+        sku.product_url = "https://example.test/product/409499"
+        current = session.scalars(select(CurrentPrice)).one()
+        old_checked = utcnow() - timedelta(hours=40)
+        current.last_checked_at = old_checked
+        session.add(
+            SkuMatch(
+                canonical_item_id=item.id,
+                retailer_sku_id=sku.id,
+                base_quantity=Decimal("1"),
+                base_unit="each",
+                match_source="manual",
+                active=True,
+            )
+        )
+        session.commit()
+
+    adapter.requests = []  # no discovery/listing requests on this run
+    adapter.payloads = {"product:409499": [coles_offer(760)]}
+    report = service.run_source("fake")
+    assert report.status == "succeeded"
+    assert report.request_count == 1
+    assert adapter.planned_contexts[-1].mapped_skus[0].product_url == "https://example.test/product/409499"
+    with session_factory() as session:
+        current = session.scalars(select(CurrentPrice)).one()
+        assert current.current_price_cents == 760
+        assert current.last_checked_at > old_checked
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 2
+
+
+def test_unknown_location_is_quarantined_as_validation_error(session_factory, tmp_path):
+    seed_db(session_factory)
+    adapter = FakeAdapter(
+        payloads={"specials": [coles_offer(750, location_external_id="missing-store")]}
+    )
+    service = IngestionService(
+        session_factory, settings=make_settings(tmp_path), http_client=make_http_client()
+    )
+    service.register(adapter)
+    report = service.run_source("fake")
+    assert report.status == "partial"
+    assert report.offer_count == 0
+    assert any("unknown location" in e for e in report.errors)
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(RetailerSku)) == 0
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 0
+
+
+def test_manual_reimport_only_extends_freshness_when_observed_at_changes(session_factory, tmp_path):
+    seed_db(session_factory)
+    manual_file = tmp_path / "manual.yml"
+    text = """
+entries:
+  - retailer: iga
+    item: sourdough
+    name: Sourdough loaf (manual)
+    price_cents: 329
+    pack_quantity: 1
+    pack_unit: each
+    observed_at: '2026-12-20T00:00:00+00:00'
+"""
+    manual_file.write_text(text)
+    service = IngestionService(session_factory, settings=make_settings(tmp_path))
+    service.register(ManualAdapter(manual_file))
+    assert service.run_source("manual").observations_added == 1
+    assert service.run_source("manual").observations_added == 0
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 1
+        current = session.scalars(select(CurrentPrice)).one()
+        assert current.observed_at == datetime(2026, 12, 20, tzinfo=timezone.utc)
+
+    manual_file.write_text(text.replace("2026-12-20", "2026-12-26"))
+    report = service.run_source("manual")
+    assert report.observations_added == 1
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 2
+        current = session.scalars(select(CurrentPrice)).one()
+        assert current.observed_at == datetime(2026, 12, 26, tzinfo=timezone.utc)
+        assert current.current_price_cents == 329

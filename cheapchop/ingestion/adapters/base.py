@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any
+
+from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
+from cheapchop.timeutil import default_promotion_end
+
+
+class ParseError(Exception):
+    """The response was not the page/data shape the adapter expected."""
+
+
+@dataclass(frozen=True)
+class MappedSku:
+    external_sku: str
+    product_url: str | None
+    canonical_slug: str | None = None
+
+
+@dataclass
+class PlanContext:
+    mapped_skus: list[MappedSku] = field(default_factory=list)
+    config: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class RawResponse:
+    request: FetchRequest
+    url: str
+    status_code: int | None
+    content_type: str | None
+    body: bytes
+    fetched_at: datetime
+
+    @property
+    def text(self) -> str:
+        return self.body.decode("utf-8", errors="replace")
+
+
+class SourceAdapter(ABC):
+    source_id: str
+    retailer_id: str | None
+    source_type: str
+    adapter_version: str = "1.0"
+    parser_version: int = 1
+    stale_after_minutes: int | None = None
+
+    @abstractmethod
+    def plan_requests(self, context: PlanContext) -> list[FetchRequest]:
+        """Return the requests this source run should make."""
+
+    @abstractmethod
+    def parse(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
+        """Deterministically parse one raw response. Raise ParseError on unexpected pages."""
+
+    def default_valid_until(self, fetched_at: datetime) -> date:
+        return default_promotion_end(fetched_at)

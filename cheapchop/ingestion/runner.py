@@ -1,0 +1,961 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import httpx
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import aliased
+
+from cheapchop.ingestion.adapters.base import (
+    MappedSku,
+    ParseError,
+    PlanContext,
+    RawResponse,
+    SourceAdapter,
+)
+from cheapchop.ingestion.blob import LocalBlobStore, StoredBlob
+from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
+from cheapchop.models import (
+    CanonicalItem,
+    CurrentPrice,
+    IngestionRun,
+    Location,
+    PriceObservation,
+    RawDocument,
+    Retailer,
+    RetailerSku,
+    SkuMatch,
+    SourceHealth,
+)
+from cheapchop.settings import Settings
+from cheapchop.timeutil import ensure_aware, utcnow
+
+
+class OfferValidationError(Exception):
+    pass
+
+
+@dataclass
+class RunReport:
+    run_id: UUID | None
+    source_id: str
+    status: str
+    request_count: int
+    raw_document_count: int
+    offer_count: int
+    error_count: int
+    errors: list[str] = field(default_factory=list)
+    observations_added: int = 0
+    observations_superseded: int = 0
+    dry_run: bool = False
+
+
+@dataclass
+class Fetched:
+    request: FetchRequest
+    response: RawResponse | None
+    error: str | None
+
+
+@dataclass
+class PreparedOffer:
+    offer: SourceOffer
+    raw_fetched_at: datetime
+    request_key: str
+    request_kind: str
+    raw_document_id: UUID | None = None
+    rank: int = 1
+
+
+@dataclass
+class Outcome:
+    fetched: Fetched
+    stored: StoredBlob | None = None
+    parse_status: str = "failed"
+    error_text: str | None = None
+    offers: list[SourceOffer] = field(default_factory=list)
+    raw_document_id: UUID | None = None
+    raw_document: RawDocument | None = None
+
+
+def _truncate(text: str, limit: int = 500) -> str:
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _extension_for(content_type: str | None, url: str = "") -> str:
+    ct = (content_type or "").lower()
+    if "json" in ct:
+        return ".json"
+    if "yaml" in ct or "yml" in ct or url.endswith((".yml", ".yaml")):
+        return ".yaml"
+    if "html" in ct:
+        return ".html"
+    if "text/plain" in ct:
+        return ".txt"
+    return ".bin"
+
+
+def _offer_fields(offer: SourceOffer) -> dict[str, Any]:
+    return {
+        "price_cents": offer.price_cents,
+        "regular_price_cents": offer.regular_price_cents,
+        "currency": "AUD",
+        "offer_kind": offer.offer_kind,
+        "promotion_type": offer.promotion_type,
+        "promotion_label": offer.promotion_label,
+        "valid_from": offer.valid_from,
+        "valid_until": offer.valid_until,
+        "availability": offer.availability,
+        "multibuy_quantity": offer.multibuy_quantity,
+        "multibuy_total_cents": offer.multibuy_total_cents,
+        "retailer_store_id": offer.retailer_store_id,
+        "store_context": offer.store_context,
+    }
+
+
+class IngestionService:
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        settings: Settings | None = None,
+        blob_store: LocalBlobStore | None = None,
+        http_client: httpx.Client | None = None,
+        sleep=time.sleep,
+    ):
+        self.session_factory = session_factory
+        self.settings = settings or Settings()
+        self.blob_store = blob_store or LocalBlobStore(self.settings.raw_data_dir)
+        self.http_client = http_client
+        self.sleep = sleep
+        self.adapters: dict[str, SourceAdapter] = {}
+        self.source_configs: dict[str, dict[str, Any]] = {}
+
+    def register(self, adapter: SourceAdapter, config: dict[str, Any] | None = None) -> None:
+        self.adapters[adapter.source_id] = adapter
+        self.source_configs[adapter.source_id] = config or {}
+
+    # ── fetching ───────────────────────────────────────────────────────────
+
+    def _fetch_one(self, adapter: SourceAdapter, request: FetchRequest) -> Fetched:
+        if adapter.source_type == "manual" or request.kind == "manual":
+            raw_path = request.url[7:] if request.url.startswith("file://") else request.url
+            path = Path(raw_path)
+            if not path.exists():
+                return Fetched(request=request, response=None, error=f"manual file not found: {path}")
+            body = path.read_bytes()
+            return Fetched(
+                request=request,
+                response=RawResponse(
+                    request=request,
+                    url=f"file://{path}",
+                    status_code=200,
+                    content_type="application/yaml",
+                    body=body,
+                    fetched_at=utcnow(),
+                ),
+                error=None,
+            )
+
+        headers = {
+            "User-Agent": self.settings.user_agent,
+            "Accept-Language": "en-AU,en;q=0.9",
+            **request.headers,
+        }
+        max_retries = max(0, self.settings.fetch_max_retries)
+        last_error: str | None = None
+        last_response: RawResponse | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                if self.http_client is not None:
+                    response = self.http_client.get(request.url, headers=headers)
+                else:
+                    with httpx.Client(
+                        timeout=self.settings.fetch_timeout_seconds,
+                        follow_redirects=True,
+                        headers=headers,
+                    ) as client:
+                        response = client.get(request.url)
+                fetched_at = utcnow()
+                last_response = RawResponse(
+                    request=request,
+                    url=str(response.url),
+                    status_code=response.status_code,
+                    content_type=response.headers.get("content-type"),
+                    body=response.content,
+                    fetched_at=fetched_at,
+                )
+                if response.status_code >= 500 or response.status_code == 429:
+                    last_error = f"HTTP {response.status_code}"
+                    if attempt < max_retries:
+                        self.sleep(min(5.0, 0.5 * (2**attempt)))
+                        continue
+                if response.status_code >= 400:
+                    last_error = f"HTTP {response.status_code}"
+                    return Fetched(request=request, response=last_response, error=last_error)
+                return Fetched(request=request, response=last_response, error=None)
+            except httpx.HTTPError as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                if attempt < max_retries:
+                    self.sleep(min(5.0, 0.5 * (2**attempt)))
+                    continue
+                return Fetched(request=request, response=None, error=last_error)
+        if last_response is not None:
+            return Fetched(request=request, response=last_response, error=last_error or "request failed")
+        return Fetched(request=request, response=None, error=last_error or "request failed")
+
+    # ── planning / parsing ─────────────────────────────────────────────────
+
+    def _mapped_skus(self, session: Session, adapter: SourceAdapter) -> list[MappedSku]:
+        if not adapter.retailer_id:
+            return []
+        rows = session.execute(
+            select(RetailerSku.external_sku, RetailerSku.product_url, CanonicalItem.slug)
+            .join(SkuMatch, SkuMatch.retailer_sku_id == RetailerSku.id)
+            .join(CanonicalItem, CanonicalItem.id == SkuMatch.canonical_item_id)
+            .where(
+                RetailerSku.retailer_id == adapter.retailer_id,
+                RetailerSku.active.is_(True),
+                SkuMatch.active.is_(True),
+                CanonicalItem.active.is_(True),
+            )
+            .distinct()
+        ).all()
+        return [MappedSku(external_sku=row[0], product_url=row[1], canonical_slug=row[2]) for row in rows]
+
+    def _parse_outcome(self, adapter: SourceAdapter, fetched: Fetched) -> Outcome:
+        outcome = Outcome(fetched=fetched)
+        if fetched.response is None:
+            outcome.error_text = _truncate(fetched.error or "request failed")
+            return outcome
+        if fetched.error is not None:
+            outcome.error_text = _truncate(fetched.error)
+            return outcome
+        try:
+            offers = adapter.parse(fetched.response, fetched.request)
+            validated: list[SourceOffer] = []
+            for item in offers:
+                offer = item if isinstance(item, SourceOffer) else SourceOffer.model_validate(item)
+                if adapter.retailer_id is not None and offer.retailer_id != adapter.retailer_id:
+                    raise ValueError(
+                        f"offer retailer {offer.retailer_id!r} does not match adapter {adapter.retailer_id!r}"
+                    )
+                if offer.offer_kind == "promotion" and offer.valid_until is None:
+                    offer = offer.model_copy(
+                        update={"valid_until": adapter.default_valid_until(fetched.response.fetched_at)}
+                    )
+                validated.append(offer)
+            outcome.offers = validated
+            outcome.parse_status = "parsed"
+        except ParseError as exc:
+            outcome.error_text = _truncate(str(exc))
+        except ValidationError as exc:
+            outcome.error_text = _truncate(f"offer validation failed: {exc}")
+        except Exception as exc:  # source isolation: a broken parser must not abort the run
+            outcome.error_text = _truncate(f"parse failed: {type(exc).__name__}: {exc}")
+        return outcome
+
+    def _prepared_offers(self, outcomes: list[Outcome]) -> tuple[list[PreparedOffer], list[str]]:
+        prepared: list[PreparedOffer] = []
+        errors: list[str] = []
+        for outcome in outcomes:
+            if outcome.error_text:
+                errors.append(f"{outcome.fetched.request.key}: {outcome.error_text}")
+            for offer in outcome.offers:
+                prepared.append(
+                    PreparedOffer(
+                        offer=offer,
+                        raw_fetched_at=outcome.fetched.response.fetched_at if outcome.fetched.response else utcnow(),
+                        request_key=outcome.fetched.request.key,
+                        request_kind=outcome.fetched.request.kind,
+                        raw_document_id=outcome.raw_document_id,
+                        rank=2 if outcome.fetched.request.kind == "product" else 1,
+                    )
+                )
+        deduped: dict[tuple[str, str, str], PreparedOffer] = {}
+        for item in prepared:
+            offer = item.offer
+            key = (offer.retailer_id, offer.external_sku, offer.location_external_id or "catalogue")
+            existing = deduped.get(key)
+            if existing is None or item.rank >= existing.rank:
+                deduped[key] = item
+        return list(deduped.values()), errors
+
+    # ── persistence helpers ────────────────────────────────────────────────
+
+    def _resolve_location(self, session: Session, offer: SourceOffer) -> tuple[Retailer, Location]:
+        retailer = session.get(Retailer, offer.retailer_id)
+        if retailer is None:
+            raise OfferValidationError(f"unknown retailer {offer.retailer_id!r}")
+        if offer.location_external_id:
+            location = session.scalars(
+                select(Location).where(
+                    Location.retailer_id == offer.retailer_id,
+                    Location.external_id == offer.location_external_id,
+                )
+            ).first()
+        else:
+            location = session.scalars(
+                select(Location).where(
+                    Location.retailer_id == offer.retailer_id,
+                    Location.is_default.is_(True),
+                )
+            ).first()
+        if location is None:
+            raise OfferValidationError(
+                f"unknown location {offer.location_external_id or 'default'!r} for {offer.retailer_id}"
+            )
+        return retailer, location
+
+    def _upsert_sku(
+        self,
+        session: Session,
+        adapter: SourceAdapter,
+        prepared: PreparedOffer,
+        now: datetime,
+    ) -> tuple[RetailerSku, int]:
+        offer = prepared.offer
+        existing = session.scalars(
+            select(RetailerSku).where(
+                RetailerSku.retailer_id == offer.retailer_id,
+                RetailerSku.external_sku == offer.external_sku,
+            )
+        ).first()
+        incoming_pack_q = Decimal(offer.pack_quantity) if offer.pack_quantity is not None else None
+        pack_changed = False
+        if existing is not None:
+            if (
+                incoming_pack_q is not None
+                and offer.pack_unit is not None
+                and existing.pack_quantity is not None
+                and existing.pack_unit is not None
+                and (
+                    Decimal(existing.pack_quantity) != incoming_pack_q
+                    or existing.pack_unit != offer.pack_unit
+                )
+            ):
+                pack_changed = True
+            attrs = dict(existing.attributes or {})
+            sku = existing
+        else:
+            sku = RetailerSku(
+                retailer_id=offer.retailer_id,
+                external_sku=offer.external_sku,
+                name=offer.name,
+                first_seen_at=prepared.raw_fetched_at,
+                last_seen_at=prepared.raw_fetched_at,
+                attributes={},
+            )
+            session.add(sku)
+            attrs = {}
+
+        sku.name = offer.name
+        if offer.brand is not None:
+            sku.brand = offer.brand
+        if offer.size_text is not None:
+            sku.size_text = offer.size_text
+        if incoming_pack_q is not None:
+            sku.pack_quantity = incoming_pack_q
+            if offer.pack_unit is not None:
+                sku.pack_unit = offer.pack_unit
+        if offer.unit_price_cents is not None:
+            sku.unit_price_cents = Decimal(offer.unit_price_cents)
+        if offer.unit_price_measure is not None:
+            sku.unit_price_measure = offer.unit_price_measure
+        if offer.category_path is not None:
+            sku.category_path = offer.category_path
+        if offer.image_url is not None:
+            sku.image_url = offer.image_url
+        if offer.product_url is not None:
+            sku.product_url = offer.product_url
+        if offer.gtin is not None:
+            sku.gtin = offer.gtin
+        attrs.update(offer.attributes or {})
+        attrs["last_request_key"] = prepared.request_key
+        attrs["last_request_kind"] = prepared.request_kind
+        attrs["last_source_type"] = adapter.source_type
+        if offer.canonical_hint:
+            attrs["canonical_hint"] = offer.canonical_hint
+        sku.attributes = attrs
+        sku.active = True
+        if existing is not None:
+            sku.last_seen_at = max(ensure_aware(existing.last_seen_at), prepared.raw_fetched_at)
+        session.flush()
+
+        suspended = 0
+        if pack_changed:
+            matches = session.scalars(
+                select(SkuMatch).where(
+                    SkuMatch.retailer_sku_id == sku.id, SkuMatch.active.is_(True)
+                )
+            ).all()
+            for match in matches:
+                match.active = False
+                match.suspended_reason = "pack_size_changed"
+                match.suspended_at = now
+                suspended += 1
+        return sku, suspended
+
+    @staticmethod
+    def _current_matches(
+        current: CurrentPrice,
+        fields: dict[str, Any],
+        source_type: str,
+        observed_at: datetime,
+    ) -> bool:
+        for key, value in fields.items():
+            if key == "price_cents":
+                if current.current_price_cents != value:
+                    return False
+            elif getattr(current, key) != value:
+                return False
+        if source_type == "manual" and current.observed_at != observed_at:
+            return False
+        return True
+
+    @staticmethod
+    def _mirror_current(current: CurrentPrice, obs: PriceObservation) -> None:
+        current.last_observation_id = obs.id
+        current.current_price_cents = obs.price_cents
+        current.regular_price_cents = obs.regular_price_cents
+        current.currency = obs.currency
+        current.offer_kind = obs.offer_kind
+        current.promotion_type = obs.promotion_type
+        current.promotion_label = obs.promotion_label
+        current.valid_from = obs.valid_from
+        current.valid_until = obs.valid_until
+        current.availability = obs.availability
+        current.multibuy_quantity = obs.multibuy_quantity
+        current.multibuy_total_cents = obs.multibuy_total_cents
+        current.retailer_store_id = obs.retailer_store_id
+        current.store_context = obs.store_context
+        current.source_type = obs.source_type
+        current.observed_at = obs.observed_at
+        current.parser_version = obs.parser_version
+
+    def _persist_live_offer(
+        self,
+        session: Session,
+        adapter: SourceAdapter,
+        run: IngestionRun,
+        prepared: PreparedOffer,
+        now: datetime,
+    ) -> tuple[RetailerSku, bool]:
+        offer = prepared.offer
+        _retailer, location = self._resolve_location(session, offer)
+        sku, _suspended = self._upsert_sku(session, adapter, prepared, now)
+        fields = _offer_fields(offer)
+        observed_at = offer.observed_at if offer.observed_at is not None else prepared.raw_fetched_at
+        checked_at = observed_at if adapter.source_type == "manual" else prepared.raw_fetched_at
+        current = session.get(CurrentPrice, (sku.id, location.id))
+        if current is not None and self._current_matches(current, fields, adapter.source_type, observed_at):
+            current.last_checked_at = max(ensure_aware(current.last_checked_at), checked_at)
+            current.last_run_id = run.id
+            return sku, False
+
+        obs = PriceObservation(
+            retailer_sku_id=sku.id,
+            location_id=location.id,
+            run_id=run.id,
+            raw_document_id=prepared.raw_document_id,
+            parser_version=adapter.parser_version,
+            source_type=adapter.source_type,
+            observed_at=observed_at,
+            attributes=offer.attributes or {},
+            **fields,
+        )
+        session.add(obs)
+        session.flush()
+        if current is None:
+            current = CurrentPrice(
+                retailer_sku_id=sku.id,
+                location_id=location.id,
+                last_observation_id=obs.id,
+                last_run_id=run.id,
+                current_price_cents=obs.price_cents,
+                regular_price_cents=obs.regular_price_cents,
+                currency=obs.currency,
+                offer_kind=obs.offer_kind,
+                promotion_type=obs.promotion_type,
+                promotion_label=obs.promotion_label,
+                valid_from=obs.valid_from,
+                valid_until=obs.valid_until,
+                availability=obs.availability,
+                multibuy_quantity=obs.multibuy_quantity,
+                multibuy_total_cents=obs.multibuy_total_cents,
+                retailer_store_id=obs.retailer_store_id,
+                store_context=obs.store_context,
+                source_type=obs.source_type,
+                observed_at=observed_at,
+                last_checked_at=checked_at,
+                parser_version=adapter.parser_version,
+            )
+            session.add(current)
+        else:
+            self._mirror_current(current, obs)
+            current.last_checked_at = max(ensure_aware(current.last_checked_at), checked_at)
+            current.last_run_id = run.id
+        session.flush()
+        return sku, True
+
+    def _source_health(
+        self,
+        session: Session,
+        *,
+        source_id: str,
+        retailer_id: str,
+        run: IngestionRun,
+        started_at: datetime,
+        finished_at: datetime,
+        status: str,
+        stale_after_minutes: int | None,
+        message: str | None,
+    ) -> None:
+        health = session.get(SourceHealth, (source_id, retailer_id))
+        if health is None:
+            health = SourceHealth(
+                source_id=source_id,
+                retailer_id=retailer_id,
+                last_status=status,
+                last_attempt_at=started_at,
+                stale_after_minutes=stale_after_minutes,
+            )
+            session.add(health)
+        health.last_run_id = run.id
+        health.last_status = status
+        health.last_attempt_at = started_at
+        if status == "succeeded":
+            health.last_success_at = finished_at
+        if stale_after_minutes is not None:
+            health.stale_after_minutes = stale_after_minutes
+        health.message = _truncate(message, 500) if message else None
+        session.flush()
+
+    @staticmethod
+    def _run_status(
+        *,
+        request_count: int,
+        failed_requests: int,
+        errors: list[str],
+    ) -> str:
+        if request_count == 0:
+            return "failed"
+        if failed_requests >= request_count:
+            return "failed"
+        if failed_requests > 0 or errors:
+            return "partial"
+        return "succeeded"
+
+    # ── live ingestion ─────────────────────────────────────────────────────
+
+    def run_source(self, source_id: str, *, dry_run: bool = False) -> RunReport:
+        adapter = self.adapters.get(source_id)
+        if adapter is None:
+            raise KeyError(f"adapter not registered: {source_id}")
+        started_at = utcnow()
+        with self.session_factory() as session:
+            mapped = self._mapped_skus(session, adapter)
+        context = PlanContext(mapped_skus=mapped, config=self.source_configs.get(source_id, {}))
+        requests = adapter.plan_requests(context)
+
+        fetched: list[Fetched] = []
+        for index, request in enumerate(requests):
+            if index > 0 and self.settings.fetch_min_delay_seconds > 0:
+                self.sleep(self.settings.fetch_min_delay_seconds)
+            fetched.append(self._fetch_one(adapter, request))
+
+        outcomes: list[Outcome] = []
+        for item in fetched:
+            outcome = self._parse_outcome(adapter, item)
+            if item.response is not None and not dry_run:
+                outcome.stored = self.blob_store.put(
+                    item.response.body,
+                    extension=_extension_for(item.response.content_type, item.request.url),
+                )
+            outcomes.append(outcome)
+
+        prepared, errors = self._prepared_offers(outcomes)
+        failed_requests = sum(
+            1 for o in outcomes if o.fetched.error is not None or o.parse_status != "parsed"
+        )
+        status_if_no_persist_errors = self._run_status(
+            request_count=len(requests), failed_requests=failed_requests, errors=errors
+        )
+
+        if dry_run:
+            return RunReport(
+                run_id=None,
+                source_id=source_id,
+                status=status_if_no_persist_errors,
+                request_count=len(requests),
+                raw_document_count=sum(1 for o in outcomes if o.fetched.response is not None),
+                offer_count=len(prepared),
+                error_count=len(errors),
+                errors=errors,
+                dry_run=True,
+            )
+
+        finished_at: datetime | None = None
+        with self.session_factory() as session:
+            run = IngestionRun(
+                source_id=adapter.source_id,
+                adapter_version=adapter.adapter_version,
+                parser_version=adapter.parser_version,
+                source_type=adapter.source_type,
+                started_at=started_at,
+                status="running",
+            )
+            session.add(run)
+            session.flush()
+
+            for outcome in outcomes:
+                response = outcome.fetched.response
+                if response is None or outcome.stored is None:
+                    continue
+                raw_doc = RawDocument(
+                    run_id=run.id,
+                    retailer_id=adapter.retailer_id,
+                    request_key=outcome.fetched.request.key,
+                    request_kind=outcome.fetched.request.kind,
+                    url=response.url,
+                    fetched_at=response.fetched_at,
+                    http_status=response.status_code,
+                    content_type=response.content_type,
+                    content_sha256=outcome.stored.sha256,
+                    storage_key=outcome.stored.storage_key,
+                    byte_size=outcome.stored.byte_size,
+                    parser_version=adapter.parser_version,
+                    parse_status=outcome.parse_status,
+                    error_text=outcome.error_text,
+                )
+                session.add(raw_doc)
+                session.flush()
+                outcome.raw_document_id = raw_doc.id
+                outcome.raw_document = raw_doc
+
+            # Attach raw document ids after rows exist.
+            for item in prepared:
+                if item.raw_document_id is None:
+                    # find the outcome whose request key matches and batch has offers
+                    for outcome in outcomes:
+                        if outcome.fetched.request.key == item.request_key and outcome.raw_document_id:
+                            item.raw_document_id = outcome.raw_document_id
+                            break
+
+            persisted = 0
+            obs_added = 0
+            touched_retailers: set[str] = set()
+            now = utcnow()
+            for item in prepared:
+                try:
+                    _sku, added = self._persist_live_offer(session, adapter, run, item, now)
+                except (OfferValidationError, ValueError) as exc:
+                    errors.append(f"{item.request_key}/{item.offer.external_sku}: {exc}")
+                    continue
+                persisted += 1
+                touched_retailers.add(item.offer.retailer_id)
+                if added:
+                    obs_added += 1
+
+            failed_requests = sum(
+                1 for o in outcomes if o.fetched.error is not None or o.parse_status != "parsed"
+            )
+            status = self._run_status(
+                request_count=len(requests), failed_requests=failed_requests, errors=errors
+            )
+            finished_at = utcnow()
+            run.finished_at = finished_at
+            run.status = status
+            run.request_count = len(requests)
+            run.raw_document_count = sum(1 for o in outcomes if o.raw_document_id is not None)
+            run.offer_count = persisted
+            run.error_count = len(errors)
+            run.error_summary = {"errors": errors[:50], "total_errors": len(errors)} if errors else None
+
+            message = errors[0] if errors else None
+            if adapter.retailer_id is not None:
+                self._source_health(
+                    session,
+                    source_id=adapter.source_id,
+                    retailer_id=adapter.retailer_id,
+                    run=run,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    status=status,
+                    stale_after_minutes=adapter.stale_after_minutes or self.settings.stale_after_minutes,
+                    message=message,
+                )
+            else:
+                for retailer_id in sorted(touched_retailers):
+                    self._source_health(
+                        session,
+                        source_id=adapter.source_id,
+                        retailer_id=retailer_id,
+                        run=run,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                        status=status,
+                        stale_after_minutes=None,
+                        message=message,
+                    )
+            session.commit()
+            run_id = run.id
+
+        return RunReport(
+            run_id=run_id,
+            source_id=source_id,
+            status=status,
+            request_count=len(requests),
+            raw_document_count=sum(1 for o in outcomes if o.raw_document_id is not None),
+            offer_count=persisted,
+            error_count=len(errors),
+            errors=errors,
+            observations_added=obs_added,
+        )
+
+    # ── replay ─────────────────────────────────────────────────────────────
+
+    def _recompute_current(
+        self,
+        session: Session,
+        sku_id: UUID,
+        location_id: UUID,
+        *,
+        raw_fetched_at: datetime,
+        replay_run_id: UUID,
+    ) -> None:
+        sup = aliased(PriceObservation)
+        latest = session.scalars(
+            select(PriceObservation)
+            .where(
+                PriceObservation.retailer_sku_id == sku_id,
+                PriceObservation.location_id == location_id,
+                ~select(sup.id)
+                .where(sup.supersedes_observation_id == PriceObservation.id)
+                .exists(),
+            )
+            .order_by(
+                PriceObservation.observed_at.desc(),
+                PriceObservation.parser_version.desc(),
+                PriceObservation.id.desc(),
+            )
+            .limit(1)
+        ).first()
+        if latest is None:
+            return
+        current = session.get(CurrentPrice, (sku_id, location_id))
+        if current is None:
+            current = CurrentPrice(
+                retailer_sku_id=sku_id,
+                location_id=location_id,
+                last_observation_id=latest.id,
+                last_run_id=latest.run_id,
+                last_checked_at=max(latest.observed_at, raw_fetched_at),
+                currency=latest.currency,
+                current_price_cents=latest.price_cents,
+                regular_price_cents=latest.regular_price_cents,
+                offer_kind=latest.offer_kind,
+                promotion_type=latest.promotion_type,
+                promotion_label=latest.promotion_label,
+                valid_from=latest.valid_from,
+                valid_until=latest.valid_until,
+                availability=latest.availability,
+                multibuy_quantity=latest.multibuy_quantity,
+                multibuy_total_cents=latest.multibuy_total_cents,
+                retailer_store_id=latest.retailer_store_id,
+                store_context=latest.store_context,
+                source_type=latest.source_type,
+                observed_at=latest.observed_at,
+                parser_version=latest.parser_version,
+            )
+            session.add(current)
+        else:
+            self._mirror_current(current, latest)
+            current.last_checked_at = max(ensure_aware(current.last_checked_at), raw_fetched_at)
+            current.last_run_id = latest.run_id or replay_run_id
+        session.flush()
+
+    def replay_run(self, run_id: UUID | str, *, dry_run: bool = False) -> RunReport:
+        run_uuid = run_id if isinstance(run_id, UUID) else UUID(str(run_id))
+        started_at = utcnow()
+        with self.session_factory() as session:
+            original = session.get(IngestionRun, run_uuid)
+            if original is None:
+                raise ValueError(f"run not found: {run_id}")
+            adapter = self.adapters.get(original.source_id)
+            if adapter is None:
+                raise ValueError(f"no current adapter registered for source {original.source_id!r}")
+            raw_docs = session.scalars(
+                select(RawDocument)
+                .where(RawDocument.run_id == original.id)
+                .order_by(RawDocument.fetched_at, RawDocument.id)
+            ).all()
+            raw_specs = [
+                (
+                    doc.id,
+                    FetchRequest(
+                        key=doc.request_key, url=doc.url, kind=doc.request_kind
+                    ),
+                    doc.http_status,
+                    doc.content_type,
+                    doc.fetched_at,
+                    doc.storage_key,
+                )
+                for doc in raw_docs
+            ]
+
+        outcomes: list[Outcome] = []
+        for raw_doc_id, request, http_status, content_type, fetched_at, storage_key in raw_specs:
+            body = self.blob_store.read(storage_key)
+            response = RawResponse(
+                request=request,
+                url=request.url,
+                status_code=http_status,
+                content_type=content_type,
+                body=body,
+                fetched_at=ensure_aware(fetched_at),
+            )
+            fetched = Fetched(request=request, response=response, error=None)
+            if http_status is not None and http_status >= 400:
+                fetched.error = f"HTTP {http_status}"
+            outcome = self._parse_outcome(adapter, fetched)
+            outcome.raw_document_id = raw_doc_id
+            outcomes.append(outcome)
+
+        prepared, errors = self._prepared_offers(outcomes)
+        failed_requests = sum(
+            1 for o in outcomes if o.fetched.error is not None or o.parse_status != "parsed"
+        )
+        if dry_run:
+            return RunReport(
+                run_id=None,
+                source_id=adapter.source_id,
+                status=self._run_status(
+                    request_count=len(outcomes), failed_requests=failed_requests, errors=errors
+                ),
+                request_count=len(outcomes),
+                raw_document_count=0,
+                offer_count=len(prepared),
+                error_count=len(errors),
+                errors=errors,
+                dry_run=True,
+            )
+
+        with self.session_factory() as session:
+            replay = IngestionRun(
+                source_id=adapter.source_id,
+                adapter_version=adapter.adapter_version,
+                parser_version=adapter.parser_version,
+                source_type=adapter.source_type,
+                started_at=started_at,
+                replay_of_run_id=run_uuid,
+                status="running",
+            )
+            session.add(replay)
+            session.flush()
+            added = 0
+            superseded = 0
+            persisted = 0
+            now = utcnow()
+            for item in prepared:
+                offer = item.offer
+                try:
+                    _retailer, location = self._resolve_location(session, offer)
+                    sku, _suspended = self._upsert_sku(session, adapter, item, now)
+                except (OfferValidationError, ValueError) as exc:
+                    errors.append(f"{item.request_key}/{offer.external_sku}: {exc}")
+                    continue
+                fields = _offer_fields(offer)
+                observed_at = offer.observed_at if offer.observed_at is not None else item.raw_fetched_at
+                previous = session.scalars(
+                    select(PriceObservation)
+                    .where(
+                        PriceObservation.raw_document_id == item.raw_document_id,
+                        PriceObservation.retailer_sku_id == sku.id,
+                        PriceObservation.location_id == location.id,
+                    )
+                    .order_by(PriceObservation.id.desc())
+                    .limit(1)
+                ).first()
+                same = False
+                if previous is not None:
+                    same = all(
+                        getattr(previous, "price_cents" if k == "price_cents" else k) == v
+                        for k, v in fields.items()
+                    ) and (adapter.source_type != "manual" or previous.observed_at == observed_at)
+                if not same:
+                    obs = PriceObservation(
+                        retailer_sku_id=sku.id,
+                        location_id=location.id,
+                        run_id=replay.id,
+                        raw_document_id=item.raw_document_id,
+                        parser_version=adapter.parser_version,
+                        supersedes_observation_id=previous.id if previous is not None else None,
+                        source_type=adapter.source_type,
+                        observed_at=observed_at,
+                        attributes=offer.attributes or {},
+                        **fields,
+                    )
+                    session.add(obs)
+                    session.flush()
+                    added += 1
+                    if previous is not None:
+                        superseded += 1
+                    self._recompute_current(
+                        session,
+                        sku.id,
+                        location.id,
+                        raw_fetched_at=item.raw_fetched_at,
+                        replay_run_id=replay.id,
+                    )
+                else:
+                    current = session.get(CurrentPrice, (sku.id, location.id))
+                    if current is not None:
+                        current.last_checked_at = max(
+                            ensure_aware(current.last_checked_at), item.raw_fetched_at
+                        )
+                persisted += 1
+
+            status = self._run_status(
+                request_count=len(outcomes), failed_requests=failed_requests, errors=errors
+            )
+            finished_at = utcnow()
+            replay.finished_at = finished_at
+            replay.status = status
+            replay.request_count = len(outcomes)
+            replay.raw_document_count = 0
+            replay.offer_count = persisted
+            replay.error_count = len(errors)
+            replay.error_summary = (
+                {
+                    "errors": errors[:50],
+                    "total_errors": len(errors),
+                    "observations_added": added,
+                    "observations_superseded": superseded,
+                }
+                if errors or added
+                else {"observations_added": added, "observations_superseded": superseded}
+            )
+            session.commit()
+            replay_id = replay.id
+
+        return RunReport(
+            run_id=replay_id,
+            source_id=adapter.source_id,
+            status=status,
+            request_count=len(outcomes),
+            raw_document_count=0,
+            offer_count=persisted,
+            error_count=len(errors),
+            errors=errors,
+            observations_added=added,
+            observations_superseded=superseded,
+        )

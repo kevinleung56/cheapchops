@@ -33,8 +33,12 @@ def clean_db(engine):
 
 
 @pytest.fixture
-def session(engine):
-    factory = create_session_factory(engine)
-    with factory() as s:
+def session_factory(engine):
+    return create_session_factory(engine)
+
+
+@pytest.fixture
+def session(session_factory):
+    with session_factory() as s:
         yield s
         s.rollback()
