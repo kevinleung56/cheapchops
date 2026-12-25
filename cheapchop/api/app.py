@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any, Iterator
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from cheapchop.catalogue.queries import (
+    ItemComparison,
+    ItemView,
+    OfferView,
+    ProductDetail,
+    ProductPriceView,
+    compare_items,
+    get_item_prices,
+    get_product,
+    list_items,
+)
+from cheapchop.db import create_db_engine, create_session_factory
+from cheapchop.models import SourceHealth
+from cheapchop.settings import Settings, get_settings
+
+
+def _dt(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _date(value: date | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _float(value: Decimal | None) -> float | None:
+    return float(value) if value is not None else None
+
+
+def _item_json(item: ItemView) -> dict[str, Any]:
+    return {
+        "slug": item.slug,
+        "name": item.name,
+        "category": item.category,
+        "default_unit": item.default_unit,
+        "search_terms": item.search_terms,
+        "active": item.active,
+    }
+
+
+def _offer_json(offer: OfferView) -> dict[str, Any]:
+    return {
+        "public_id": offer.public_id,
+        "retailer_id": offer.retailer_id,
+        "retailer_name": offer.retailer_name,
+        "name": offer.name,
+        "brand": offer.brand,
+        "size_text": offer.size_text,
+        "product_url": offer.product_url,
+        "image_url": offer.image_url,
+        "pack_quantity": _float(offer.pack_quantity),
+        "pack_unit": offer.pack_unit,
+        "base_quantity": _float(offer.base_quantity),
+        "base_unit": offer.base_unit,
+        "location_id": str(offer.location_id),
+        "location_name": offer.location_name,
+        "price_cents": offer.price_cents,
+        "regular_price_cents": offer.regular_price_cents,
+        "unit_price_cents": offer.unit_price_cents,
+        "currency": offer.currency,
+        "offer_kind": offer.offer_kind,
+        "promotion_type": offer.promotion_type,
+        "promotion_label": offer.promotion_label,
+        "valid_from": _date(offer.valid_from),
+        "valid_until": _date(offer.valid_until),
+        "availability": offer.availability,
+        "multibuy_quantity": offer.multibuy_quantity,
+        "multibuy_total_cents": offer.multibuy_total_cents,
+        "retailer_store_id": offer.retailer_store_id,
+        "store_context": offer.store_context,
+        "source_type": offer.source_type,
+        "observed_at": _dt(offer.observed_at),
+        "last_checked_at": _dt(offer.last_checked_at),
+        "freshness": offer.freshness,
+        "is_stale": offer.is_stale,
+        "raw_document_id": str(offer.raw_document_id) if offer.raw_document_id else None,
+        "run_id": str(offer.run_id) if offer.run_id else None,
+    }
+
+
+def _comparison_json(result: ItemComparison) -> dict[str, Any]:
+    return {
+        "item": _item_json(result.item),
+        "offers": [_offer_json(o) for o in result.offers],
+        "cheapest": _offer_json(result.cheapest) if result.cheapest else None,
+    }
+
+
+def _product_price_json(price: ProductPriceView) -> dict[str, Any]:
+    return {
+        "location_id": str(price.location_id),
+        "location_name": price.location_name,
+        "price_cents": price.price_cents,
+        "regular_price_cents": price.regular_price_cents,
+        "currency": price.currency,
+        "offer_kind": price.offer_kind,
+        "promotion_type": price.promotion_type,
+        "promotion_label": price.promotion_label,
+        "valid_from": _date(price.valid_from),
+        "valid_until": _date(price.valid_until),
+        "availability": price.availability,
+        "multibuy_quantity": price.multibuy_quantity,
+        "multibuy_total_cents": price.multibuy_total_cents,
+        "retailer_store_id": price.retailer_store_id,
+        "store_context": price.store_context,
+        "source_type": price.source_type,
+        "observed_at": _dt(price.observed_at),
+        "last_checked_at": _dt(price.last_checked_at),
+        "freshness": price.freshness,
+        "is_stale": price.is_stale,
+        "raw_document_id": str(price.raw_document_id) if price.raw_document_id else None,
+        "run_id": str(price.run_id) if price.run_id else None,
+    }
+
+
+def _product_json(product: ProductDetail) -> dict[str, Any]:
+    return {
+        "public_id": product.public_id,
+        "retailer_id": product.retailer_id,
+        "retailer_name": product.retailer_name,
+        "name": product.name,
+        "brand": product.brand,
+        "size_text": product.size_text,
+        "pack_quantity": _float(product.pack_quantity),
+        "pack_unit": product.pack_unit,
+        "product_url": product.product_url,
+        "image_url": product.image_url,
+        "gtin": product.gtin,
+        "active": product.active,
+        "current": _product_price_json(product.current) if product.current else None,
+    }
+
+
+def _source_json(row: SourceHealth) -> dict[str, Any]:
+    return {
+        "source_id": row.source_id,
+        "retailer_id": row.retailer_id,
+        "last_run_id": str(row.last_run_id) if row.last_run_id else None,
+        "last_status": row.last_status,
+        "last_attempt_at": _dt(row.last_attempt_at),
+        "last_success_at": _dt(row.last_success_at),
+        "stale_after_minutes": row.stale_after_minutes,
+        "message": row.message,
+        "updated_at": _dt(row.updated_at),
+    }
+
+
+def get_session(request: Request) -> Iterator[Session]:
+    factory: sessionmaker[Session] = request.app.state.session_factory
+    with factory() as session:
+        yield session
+
+
+def create_app(
+    settings: Settings | None = None,
+    session_factory: sessionmaker[Session] | None = None,
+) -> FastAPI:
+    settings = settings or get_settings()
+    if session_factory is None:
+        engine = create_db_engine(settings.database_url)
+        session_factory = create_session_factory(engine)
+
+    app = FastAPI(
+        title="cheapchop API",
+        version="0.1.0",
+        description=(
+            "Read-only catalogue API for tracked Australian grocery prices. "
+            "Prices are catalogue prices with provenance and freshness, not binding offers."
+        ),
+    )
+    app.state.settings = settings
+    app.state.session_factory = session_factory
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error_handler(_request: Request, exc: StarletteHTTPException):
+        code = {400: "bad_request", 404: "not_found", 422: "validation_error"}.get(
+            exc.status_code, "http_error"
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": code, "message": str(exc.detail)}},
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(_request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"error": {"code": "validation_error", "message": str(exc.errors())}},
+        )
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/v1/sources")
+    def sources(
+        request: Request, session: Session = Depends(get_session)
+    ) -> dict[str, Any]:
+        rows = session.scalars(
+            select(SourceHealth).order_by(SourceHealth.source_id, SourceHealth.retailer_id)
+        ).all()
+        return {"sources": [_source_json(row) for row in rows]}
+
+    @app.get("/v1/items")
+    def items(
+        request: Request,
+        category: str | None = None,
+        q: str | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        all_items = list_items(session, category=category, q=q)
+        page = all_items[offset : offset + limit]
+        return {"items": [_item_json(i) for i in page], "count": len(page), "total": len(all_items)}
+
+    @app.get("/v1/items/{slug}/prices")
+    def item_prices(
+        slug: str,
+        request: Request,
+        location_id: UUID | None = None,
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        settings_ = request.app.state.settings
+        result = get_item_prices(
+            session, slug, location_id=location_id, settings=settings_
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"item not found: {slug}")
+        return {
+            "item": _item_json(result.item),
+            "offers": [_offer_json(o) for o in result.offers],
+        }
+
+    @app.get("/v1/compare")
+    def compare(
+        request: Request,
+        items: str = Query(..., description="Comma-separated canonical item slugs"),
+        include_stale: bool = False,
+        location_id: UUID | None = None,
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        slugs = [s.strip() for s in items.split(",") if s.strip()]
+        if not slugs:
+            raise HTTPException(status_code=400, detail="items must contain at least one slug")
+        settings_ = request.app.state.settings
+        results = compare_items(
+            session,
+            slugs,
+            include_stale=include_stale,
+            location_id=location_id,
+            settings=settings_,
+        )
+        return {
+            "include_stale": include_stale,
+            "comparisons": [_comparison_json(r) for r in results],
+        }
+
+    @app.get("/v1/products/{public_id}")
+    def product(
+        public_id: str,
+        request: Request,
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        settings_ = request.app.state.settings
+        detail = get_product(session, public_id, settings=settings_)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
+        return _product_json(detail)
+
+    return app
+
+
+app = create_app()

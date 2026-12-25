@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cheapchop.api.app import create_app
+from cheapchop.models import SourceHealth
+from cheapchop.settings import Settings
+
+from .helpers import add_offer
+
+
+@pytest.fixture
+def client(session_factory, tmp_path):
+    settings = Settings(raw_data_dir=tmp_path / "raw", config_dir=tmp_path / "config")
+    app = create_app(settings=settings, session_factory=session_factory)
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def seeded_client(client, session_factory, tmp_path):
+    now = datetime.now(timezone.utc)
+    # Reuse the test session fixture via add_offer with an explicit session.
+    with session_factory() as session:
+        # 500 g at $3.90 = $7.80/kg; 1 kg at $4.50 = $4.50/kg.
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="tom-500",
+            name="Truss Tomatoes 500g",
+            item_slug="truss-tomatoes",
+            canonical_unit="kg",
+            pack_quantity=0.5,
+            pack_unit="kg",
+            base_quantity=0.5,
+            base_unit="kg",
+            price_cents=390,
+            observed_at=now,
+            last_checked_at=now,
+            product_url="https://example.test/coles/tom-500",
+        )
+        add_offer(
+            session,
+            retailer_id="aldi",
+            external_sku="tom-1kg",
+            name="Truss Tomatoes 1kg",
+            item_slug="truss-tomatoes",
+            canonical_unit="kg",
+            pack_quantity=1,
+            pack_unit="kg",
+            base_quantity=1,
+            base_unit="kg",
+            price_cents=450,
+            observed_at=now,
+            last_checked_at=now,
+        )
+        # Stale cheaper offer: should be listed but not used for cheapest by default.
+        add_offer(
+            session,
+            retailer_id="woolworths",
+            external_sku="tom-stale",
+            name="Truss Tomatoes 250g",
+            item_slug="truss-tomatoes",
+            canonical_unit="kg",
+            pack_quantity=0.25,
+            pack_unit="kg",
+            base_quantity=0.25,
+            base_unit="kg",
+            price_cents=150,
+            observed_at=now - timedelta(hours=40),
+            last_checked_at=now - timedelta(hours=40),
+        )
+        # Manual valid_until offer on mangoes, only in this channel.
+        add_offer(
+            session,
+            retailer_id="iga",
+            external_sku="manual:manual-mangoes",
+            name="Mangoes (manual)",
+            item_slug="mangoes",
+            canonical_unit="each",
+            pack_quantity=1,
+            pack_unit="each",
+            base_quantity=1,
+            base_unit="each",
+            price_cents=200,
+            source_type="manual",
+            observed_at=now,
+            last_checked_at=now,
+            valid_until=(now + timedelta(days=7)).astimezone(timezone.utc).date(),
+        )
+        session.add_all(
+            [
+                SourceHealth(
+                    source_id="coles",
+                    retailer_id="coles",
+                    last_status="succeeded",
+                    last_attempt_at=now,
+                    last_success_at=now,
+                    stale_after_minutes=2160,
+                ),
+                SourceHealth(
+                    source_id="manual",
+                    retailer_id="iga",
+                    last_status="succeeded",
+                    last_attempt_at=now,
+                    last_success_at=now,
+                    stale_after_minutes=None,
+                ),
+            ]
+        )
+        session.commit()
+    return client
+
+
+def test_health(client):
+    assert client.get("/health").json() == {"status": "ok"}
+
+
+def test_items_lists_seeded_items(seeded_client):
+    response = seeded_client.get("/v1/items")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["count"] == 2
+    assert {item["slug"] for item in body["items"]} == {"truss-tomatoes", "mangoes"}
+
+
+def test_item_prices_returns_units_freshness_and_provenance(seeded_client):
+    response = seeded_client.get("/v1/items/truss-tomatoes/prices")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["item"]["slug"] == "truss-tomatoes"
+    offers = {o["retailer_id"]: o for o in body["offers"]}
+    assert offers["coles"]["price_cents"] == 390
+    assert offers["coles"]["unit_price_cents"] == 780.0
+    assert offers["coles"]["base_quantity"] == 0.5
+    assert offers["coles"]["base_unit"] == "kg"
+    assert offers["coles"]["freshness"] == "fresh"
+    assert offers["coles"]["is_stale"] is False
+    assert offers["coles"]["product_url"] == "https://example.test/coles/tom-500"
+    assert offers["woolworths"]["freshness"] == "stale"
+    assert offers["woolworths"]["is_stale"] is True
+    assert "raw_document_id" in offers["coles"]
+    assert offers["coles"]["currency"] == "AUD"
+
+
+def test_compare_uses_unit_price_and_excludes_stale_by_default(seeded_client):
+    response = seeded_client.get("/v1/compare", params={"items": "truss-tomatoes"})
+    assert response.status_code == 200
+    result = response.json()["comparisons"][0]
+    assert [o["retailer_id"] for o in result["offers"]] == ["aldi", "coles"]
+    assert result["cheapest"]["retailer_id"] == "aldi"
+    assert result["cheapest"]["unit_price_cents"] == 450.0
+
+    with_stale = seeded_client.get(
+        "/v1/compare", params={"items": "truss-tomatoes", "include_stale": "true"}
+    )
+    assert with_stale.status_code == 200
+    result2 = with_stale.json()["comparisons"][0]
+    assert len(result2["offers"]) == 3
+    assert {o["retailer_id"]: o["freshness"] for o in result2["offers"]}["woolworths"] == "stale"
+    assert result2["cheapest"]["retailer_id"] == "aldi"
+
+
+def test_compare_works_for_manual_offer(seeded_client):
+    response = seeded_client.get("/v1/compare", params={"items": "mangoes"})
+    assert response.status_code == 200
+    result = response.json()["comparisons"][0]
+    assert result["cheapest"]["retailer_id"] == "iga"
+    assert result["cheapest"]["offer_kind"] == "regular"
+    assert result["cheapest"]["source_type"] == "manual"
+
+
+def test_product_by_public_id(seeded_client):
+    response = seeded_client.get("/v1/products/coles_tom-500")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["public_id"] == "coles_tom-500"
+    assert body["name"] == "Truss Tomatoes 500g"
+    assert body["current"]["price_cents"] == 390
+    assert body["current"]["freshness"] == "fresh"
+    assert body["current"]["raw_document_id"] is not None or body["current"]["run_id"] is None
+
+
+def test_sources_includes_manual_and_automated_rows(seeded_client):
+    response = seeded_client.get("/v1/sources")
+    assert response.status_code == 200
+    rows = {(r["source_id"], r["retailer_id"]): r for r in response.json()["sources"]}
+    assert ("coles", "coles") in rows
+    assert ("manual", "iga") in rows
+    assert rows[("manual", "iga")]["stale_after_minutes"] is None
+    assert rows[("coles", "coles")]["stale_after_minutes"] == 2160
+
+
+def test_unknown_item_and_product_return_error_envelope(seeded_client):
+    r1 = seeded_client.get("/v1/items/not-a-thing/prices")
+    assert r1.status_code == 404
+    assert r1.json()["error"]["code"] == "not_found"
+    r2 = seeded_client.get("/v1/products/coles_missing")
+    assert r2.status_code == 404
+    assert r2.json()["error"]["code"] == "not_found"
