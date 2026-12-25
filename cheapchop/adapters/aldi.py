@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+import re
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any
+from urllib.parse import quote_plus, urljoin, urlparse
+
+from selectolax.lexbor import LexborHTMLParser
+
+from cheapchop.ingestion.adapters.base import (
+    ParseError,
+    PlanContext,
+    RawResponse,
+    SourceAdapter,
+)
+from cheapchop.ingestion.packsize import parse_pack_size
+from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
+
+DEFAULT_BASE_URL = "https://www.aldi.com.au"
+_MONEY_RE = re.compile(r"\$\s*(\d+(?:\.\d{1,2})?)")
+_COMPARISON_RE = re.compile(
+    r"\(\s*\$\s*(\d+(?:\.\d+)?)\s+(?:per|/)\s*([^)]+?)\s*\)", re.IGNORECASE
+)
+_CHALLENGE_MARKERS = (
+    "access denied",
+    "verify you are",
+    "captcha",
+    "unusual traffic",
+    "bot-check",
+    "just a moment",
+)
+
+
+def _to_cents(text: str) -> int | None:
+    match = _MONEY_RE.search(text or "")
+    if not match:
+        return None
+    try:
+        amount = Decimal(match.group(1)) * 100
+    except InvalidOperation:
+        return None
+    return int(amount.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _comparison(text: str | None) -> tuple[Decimal | None, str | None]:
+    if not text:
+        return None, None
+    match = _COMPARISON_RE.search(text)
+    if not match:
+        return None, None
+    try:
+        cents = Decimal(match.group(1)) * 100
+    except InvalidOperation:
+        return None, None
+    return cents.quantize(Decimal("1")), match.group(2).strip()
+
+
+def _origin(url: str) -> str:
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else DEFAULT_BASE_URL
+
+
+def _sku_from_url(url: str) -> str:
+    path = urlparse(url).path.rstrip("/")
+    segment = path.rsplit("/", 1)[-1]
+    match = re.search(r"-(\d{6,})$", segment)
+    return match.group(1) if match else segment
+
+
+def _is_challenge(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _CHALLENGE_MARKERS)
+
+
+def _pack_from(name: str, unit_text: str | None) -> tuple[Decimal | None, str | None]:
+    quantity, unit = parse_pack_size(unit_text)
+    if quantity is not None:
+        return quantity, unit
+    quantity, unit = parse_pack_size(name)
+    if quantity is not None:
+        return quantity, unit
+    if "per kg" in name.lower():
+        return Decimal("1"), "kg"
+    return None, None
+
+
+class AldiAdapter(SourceAdapter):
+    source_id = "aldi"
+    retailer_id = "aldi"
+    source_type = "retailer_page"
+    adapter_version = "aldi-1"
+    parser_version = 1
+    stale_after_minutes = None
+
+    def __init__(self, config: dict[str, Any] | None = None):
+        self.config = config or {}
+        self.base_url = str(self.config.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        self.store_context = str(self.config.get("store_context") or "catalogue")
+        self.store_id = self.config.get("store_id")
+
+    def plan_requests(self, context: PlanContext) -> list[FetchRequest]:
+        requests: list[FetchRequest] = []
+        for entry in self.config.get("category_paths") or []:
+            if isinstance(entry, dict):
+                path = str(entry["path"])
+                hint = entry.get("canonical_hint")
+            else:
+                path = str(entry)
+                hint = None
+            requests.append(
+                FetchRequest(
+                    key=f"category:{path}",
+                    url=urljoin(self.base_url + "/", path.lstrip("/")),
+                    kind="category",
+                    canonical_hint=hint,
+                )
+            )
+        if self.config.get("enable_search"):
+            template = str(
+                self.config.get("search_url_template") or "{base_url}/results?query={query}"
+            )
+            for entry in self.config.get("search_queries") or []:
+                if isinstance(entry, dict):
+                    slug = str(entry.get("slug") or entry.get("query") or "").strip()
+                    query = str(entry.get("query") or slug)
+                else:
+                    query = str(entry)
+                    slug = re.sub(r"\W+", "-", query.strip().lower()).strip("-")
+                if not slug or not query:
+                    continue
+                url = template.format(base_url=self.base_url, query=quote_plus(query))
+                requests.append(
+                    FetchRequest(
+                        key=f"search:{slug}",
+                        url=url,
+                        kind="search",
+                        canonical_hint=slug,
+                    )
+                )
+        for mapped in context.mapped_skus:
+            if mapped.product_url:
+                requests.append(
+                    FetchRequest(
+                        key=f"product:{mapped.external_sku}",
+                        url=mapped.product_url,
+                        kind="product",
+                        canonical_hint=mapped.canonical_slug,
+                    )
+                )
+        return requests
+
+    def parse(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
+        if request.kind == "product":
+            return [self._parse_product(response, request)]
+        if request.kind in ("category", "search"):
+            return self._parse_tiles(response, request)
+        raise ParseError(f"ALDI adapter does not support request kind {request.kind!r}")
+
+    def _parse_tiles(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
+        tree = LexborHTMLParser(response.text)
+        tiles = tree.css("div.product-tile")
+        if not tiles:
+            if _is_challenge(response.text):
+                raise ParseError("ALDI bot-check/challenge page (no product tiles)")
+            raise ParseError("ALDI category page has no product tiles")
+        origin = _origin(response.url or request.url)
+        offers: list[SourceOffer] = []
+        for tile in tiles:
+            link = tile.css_first("a.product-tile__link")
+            href = link.attributes.get("href") if link is not None else None
+            name_node = tile.css_first('[data-test="product-tile__name"]')
+            name = (
+                name_node.text(strip=True)
+                if name_node is not None and name_node.text(strip=True)
+                else tile.attributes.get("title")
+            )
+            if not href or not name:
+                continue
+            price_node = tile.css_first('[data-test="product-tile__price"]')
+            price_cents = _to_cents(price_node.text(strip=True) if price_node else "")
+            if price_cents is None:
+                continue
+            unit_node = tile.css_first('[data-test="product-tile__unit-of-measurement"]')
+            unit_text = unit_node.text(strip=True) if unit_node is not None else None
+            comp_node = tile.css_first('[data-test="product-tile__comparison-price"]')
+            comp_text = comp_node.text(strip=True) if comp_node is not None else None
+            brand_node = tile.css_first('[data-test="product-tile__brandname"]')
+            brand_text = brand_node.text(strip=True) if brand_node is not None else ""
+            was_node = tile.css_first(".base-price__was")
+            was_cents = _to_cents(was_node.text(strip=True) if was_node is not None else "")
+            regular_price_cents = (
+                was_cents if was_cents is not None and was_cents > price_cents else None
+            )
+            pack_quantity, pack_unit = _pack_from(str(name), unit_text)
+            unit_price_cents, unit_price_measure = _comparison(comp_text)
+            product_url = urljoin(origin + "/", href.lstrip("/"))
+            image_node = tile.css_first("img.base-image")
+            image_url = image_node.attributes.get("src") if image_node is not None else None
+            tile_text = tile.text().lower()
+            if tile.attributes.get("is-disabled") == "true" or "out of stock" in tile_text:
+                availability = "unavailable"
+            else:
+                availability = "in_stock"
+            offers.append(
+                SourceOffer(
+                    retailer_id="aldi",
+                    external_sku=_sku_from_url(product_url),
+                    name=str(name),
+                    brand=brand_text or None,
+                    size_text=unit_text or None,
+                    pack_quantity=pack_quantity,
+                    pack_unit=pack_unit,  # type: ignore[arg-type]
+                    price_cents=price_cents,
+                    regular_price_cents=regular_price_cents,
+                    offer_kind="promotion" if regular_price_cents is not None else "regular",
+                    promotion_type="SPECIAL" if regular_price_cents is not None else None,
+                    availability=availability,  # type: ignore[arg-type]
+                    retailer_store_id=str(self.store_id) if self.store_id else None,
+                    store_context=self.store_context,  # type: ignore[arg-type]
+                    product_url=product_url,
+                    image_url=image_url,
+                    unit_price_cents=unit_price_cents,
+                    unit_price_measure=unit_price_measure,
+                    attributes={"tile_title": tile.attributes.get("title")}
+                    if tile.attributes.get("title")
+                    else {},
+                    canonical_hint=request.canonical_hint,
+                )
+            )
+        if not offers:
+            raise ParseError("ALDI category page produced no valid offers")
+        return offers
+
+    def _parse_product(self, response: RawResponse, request: FetchRequest) -> SourceOffer:
+        tree = LexborHTMLParser(response.text)
+        h1 = tree.css_first("h1")
+        name = h1.text(strip=True) if h1 is not None else ""
+        price_node = tree.css_first(".base-price__regular")
+        price_text = price_node.text(strip=True) if price_node is not None else ""
+        price_cents = _to_cents(price_text)
+        if not name or price_cents is None:
+            if _is_challenge(response.text):
+                raise ParseError("ALDI bot-check/challenge page (no product details)")
+            raise ParseError("ALDI product page missing name or price")
+        unit_node = tree.css_first(".product-details__unit-of-measurement")
+        unit_text = unit_node.text(strip=True) if unit_node is not None else None
+        comp_node = tree.css_first(".product-details__comparison-price")
+        comp_text = comp_node.text(strip=True) if comp_node is not None else None
+        was_node = tree.css_first(".base-price__was")
+        was_cents = _to_cents(was_node.text(strip=True) if was_node is not None else "")
+        regular_price_cents = (
+            was_cents if was_cents is not None and was_cents > price_cents else None
+        )
+        pack_quantity, pack_unit = _pack_from(name, unit_text)
+        unit_price_cents, unit_price_measure = _comparison(comp_text)
+        product_url = response.url or request.url
+        image_node = tree.css_first("img.base-image")
+        image_url = image_node.attributes.get("src") if image_node is not None else None
+        size_text = unit_text.split("(")[0].strip() if unit_text else None
+        return SourceOffer(
+            retailer_id="aldi",
+            external_sku=_sku_from_url(product_url),
+            name=name,
+            brand=None,
+            size_text=size_text or None,
+            pack_quantity=pack_quantity,
+            pack_unit=pack_unit,  # type: ignore[arg-type]
+            price_cents=price_cents,
+            regular_price_cents=regular_price_cents,
+            offer_kind="promotion" if regular_price_cents is not None else "regular",
+            promotion_type="SPECIAL" if regular_price_cents is not None else None,
+            availability="in_stock",
+            retailer_store_id=str(self.store_id) if self.store_id else None,
+            store_context=self.store_context,  # type: ignore[arg-type]
+            product_url=product_url,
+            image_url=image_url,
+            unit_price_cents=unit_price_cents,
+            unit_price_measure=unit_price_measure,
+            attributes={},
+            canonical_hint=request.canonical_hint,
+        )
