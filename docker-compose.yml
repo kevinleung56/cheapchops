@@ -2,11 +2,12 @@ services:
   db:
     image: postgres:16
     environment:
-      POSTGRES_USER: cheapchop
-      POSTGRES_PASSWORD: cheapchop
-      POSTGRES_DB: cheapchop
+      POSTGRES_USER: ${POSTGRES_USER:-cheapchop}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cheapchop}
+      POSTGRES_DB: ${POSTGRES_DB:-cheapchop}
     ports:
-      - "5432:5432"
+      # Loopback only: never expose the dev database on the LAN.
+      - "127.0.0.1:5432:5432"
     volumes:
       - cheapchop_pgdata:/var/lib/postgresql/data
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro

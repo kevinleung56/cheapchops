@@ -4,12 +4,15 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
 from sqlalchemy import func, select
+from pydantic import ValidationError
 
 from cheapchop.adapters.manual import ManualAdapter
 from cheapchop.catalogue.queries import get_item_prices
 from cheapchop.catalogue.seed import load_seed
 from cheapchop.ingestion.runner import IngestionService
+from cheapchop.ingestion.schemas import SourceOffer
 from cheapchop.models import (
     CanonicalItem,
     CurrentPrice,
@@ -308,6 +311,176 @@ def test_unknown_location_is_quarantined_as_validation_error(session_factory, tm
     with session_factory() as session:
         assert session.scalar(select(func.count()).select_from(RetailerSku)) == 0
         assert session.scalar(select(func.count()).select_from(PriceObservation)) == 0
+
+
+def test_older_manual_observed_at_does_not_replace_newer_current(session_factory, tmp_path):
+    seed_db(session_factory)
+    manual_file = tmp_path / "manual.yml"
+    newer = """
+entries:
+  - retailer: iga
+    item: sourdough
+    name: Sourdough loaf (manual)
+    price_cents: 329
+    pack_quantity: 1
+    pack_unit: each
+    observed_at: '2026-12-26T00:00:00+00:00'
+"""
+    older = newer.replace("price_cents: 329", "price_cents: 199").replace(
+        "2026-12-26T00:00:00+00:00", "2026-12-24T00:00:00+00:00"
+    )
+    manual_file.write_text(newer)
+    service = IngestionService(session_factory, settings=make_settings(tmp_path))
+    service.register(ManualAdapter(manual_file))
+    assert service.run_source("manual").observations_added == 1
+
+    manual_file.write_text(older)
+    second = service.run_source("manual")
+    assert second.status == "succeeded"
+    assert second.observations_added == 1  # historical observation recorded
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 2
+        current = session.scalars(select(CurrentPrice)).one()
+        assert current.current_price_cents == 329
+        assert current.observed_at == datetime(2026, 12, 26, tzinfo=timezone.utc)
+
+
+def test_pack_size_loss_suspends_mapping_instead_of_keeping_stale_conversion(
+    session_factory, tmp_path
+):
+    seed_db(session_factory)
+    adapter = FakeAdapter(payloads={"specials": [coles_offer(750)]})
+    service = IngestionService(
+        session_factory, settings=make_settings(tmp_path), http_client=make_http_client()
+    )
+    service.register(adapter)
+    assert service.run_source("fake").status == "succeeded"
+    with session_factory() as session:
+        sku = session.scalars(select(RetailerSku)).one()
+        item = session.scalars(select(CanonicalItem).where(CanonicalItem.slug == "mangoes")).one()
+        session.add(
+            SkuMatch(
+                canonical_item_id=item.id,
+                retailer_sku_id=sku.id,
+                base_quantity=Decimal("1"),
+                base_unit="each",
+                match_source="manual",
+                active=True,
+            )
+        )
+        session.commit()
+
+    adapter.payloads = {
+        "specials": [
+            coles_offer(750, name="Mangoes Family Size", size_text="Family Size", pack_quantity=None, pack_unit=None)
+        ]
+    }
+    report = service.run_source("fake")
+    assert report.status == "succeeded"
+    with session_factory() as session:
+        match = session.scalars(select(SkuMatch)).one()
+        assert match.active is False
+        assert match.suspended_reason == "pack_size_changed"
+        sku = session.scalars(select(RetailerSku)).one()
+        # Old pack metadata is retained for review, but the match is suspended.
+        assert sku.pack_quantity == Decimal("1")
+        assert sku.pack_unit == "each"
+        prices = get_item_prices(session, "mangoes")
+        assert prices is not None and prices.offers == []
+
+
+def test_source_offer_requires_pack_quantity_and_unit_together():
+    with pytest.raises(ValidationError):
+        SourceOffer.model_validate(
+            {
+                "retailer_id": "coles",
+                "external_sku": "1",
+                "name": "Mangoes",
+                "price_cents": 250,
+                "pack_quantity": 500,
+                "pack_unit": None,
+            }
+        )
+    offer = SourceOffer.model_validate(
+        {
+            "retailer_id": "coles",
+            "external_sku": "2",
+            "name": "Mangoes",
+            "price_cents": 250,
+            "pack_quantity": None,
+            "pack_unit": None,
+        }
+    )
+    assert offer.pack_quantity is None and offer.pack_unit is None
+
+
+def test_manual_bad_entry_is_quarantined_without_dropping_valid_entries_or_health(
+    session_factory, tmp_path
+):
+    seed_db(session_factory)
+    manual_file = tmp_path / "manual.yml"
+    manual_file.write_text(
+        """
+entries:
+  - retailer: iga
+    item: sourdough
+    name: Sourdough loaf (manual)
+    price_cents: 329
+    pack_quantity: 1
+    pack_unit: each
+    observed_at: '2026-12-26T00:00:00+00:00'
+  - retailer: woolworths
+    item: mangoes
+    name: Broken manual entry
+    observed_at: '2026-12-26T00:00:00+00:00'
+  - retailer: woolworths
+    item: mangoes
+    name: Mangoes (manual)
+    price_cents: 250
+    pack_quantity: 1
+    pack_unit: each
+    observed_at: '2026-12-26T00:00:00+00:00'
+"""
+    )
+    service = IngestionService(session_factory, settings=make_settings(tmp_path))
+    service.register(ManualAdapter(manual_file))
+    report = service.run_source("manual")
+    assert report.status == "partial"
+    assert report.offer_count == 2
+    assert report.error_count >= 1
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(RetailerSku)) == 2
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 2
+        health = {
+            (h.source_id, h.retailer_id): h for h in session.scalars(select(SourceHealth)).all()
+        }
+        assert health[("manual", "iga")].last_status == "partial"
+        assert health[("manual", "woolworths")].last_status == "partial"
+
+
+def test_manual_all_invalid_records_failed_health_for_attempted_retailer(session_factory, tmp_path):
+    seed_db(session_factory)
+    manual_file = tmp_path / "manual.yml"
+    manual_file.write_text(
+        """
+entries:
+  - retailer: woolworths
+    item: mangoes
+    name: Broken manual entry
+    observed_at: '2026-12-26T00:00:00+00:00'
+"""
+    )
+    service = IngestionService(session_factory, settings=make_settings(tmp_path))
+    service.register(ManualAdapter(manual_file))
+    report = service.run_source("manual")
+    assert report.status == "failed"
+    assert report.offer_count == 0
+    with session_factory() as session:
+        health = {
+            (h.source_id, h.retailer_id): h for h in session.scalars(select(SourceHealth)).all()
+        }
+        assert health[("manual", "woolworths")].last_status == "failed"
+        assert session.scalar(select(func.count()).select_from(RetailerSku)) == 0
 
 
 def test_manual_reimport_only_extends_freshness_when_observed_at_changes(session_factory, tmp_path):

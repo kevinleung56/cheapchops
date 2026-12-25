@@ -1,19 +1,23 @@
 from __future__ import annotations
 
+import time
 from datetime import timedelta
 from pathlib import Path
 
 from sqlalchemy import func, select
 
+from cheapchop.catalogue.matching import upsert_match
 from cheapchop.catalogue.seed import load_seed
 from cheapchop.ingestion.runner import IngestionService
 from cheapchop.models import (
+    CanonicalItem,
     CurrentPrice,
     IngestionRun,
     Location,
     PriceObservation,
     RawDocument,
     RetailerSku,
+    SkuMatch,
     SourceHealth,
 )
 from cheapchop.settings import Settings
@@ -150,6 +154,90 @@ def test_old_replay_cannot_override_newer_observation_or_move_last_checked_back(
         assert corrected.raw_document_id == raw1_id
         assert corrected.observed_at == raw1_fetched_at
         assert corrected.supersedes_observation_id is not None
+
+
+def test_replay_of_noop_run_adds_no_observations(session_factory, tmp_path):
+    adapter = FakeAdapter(payloads={"specials": [coles_offer(750)]})
+    service = make_service(session_factory, tmp_path, adapter)
+    first = service.run_source("fake")
+    second = service.run_source("fake")  # unchanged price: raw doc only, no observation
+    assert first.observations_added == 1
+    assert second.observations_added == 0
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 1
+        raw_count = session.scalar(select(func.count()).select_from(RawDocument))
+        assert raw_count == 2
+
+    replay = service.replay_run(second.run_id)
+    assert replay.status == "succeeded"
+    assert replay.observations_added == 0
+    assert replay.observations_superseded == 0
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 1
+        current = session.scalars(select(CurrentPrice)).one()
+        assert current.current_price_cents == 750
+
+
+def test_replay_of_older_raw_cannot_clobber_newer_metadata_or_suspend_confirmed_match(
+    session_factory, tmp_path
+):
+    adapter = FakeAdapter(payloads={"specials": [coles_offer(750)]})
+    service = make_service(session_factory, tmp_path, adapter)
+    first = service.run_source("fake")
+    assert first.run_id is not None
+    with session_factory() as session:
+        upsert_match(
+            session,
+            item_slug="mangoes",
+            retailer_id="coles",
+            external_sku="409499",
+            base_quantity=1,
+            base_unit="each",
+        )
+
+    time.sleep(0.02)
+    adapter.payloads = {
+        "specials": [
+            coles_offer(
+                1400,
+                name="Kensington Pride Mangoes 2 Pack",
+                size_text="2 Each",
+                pack_quantity=2,
+            )
+        ]
+    }
+    second = service.run_source("fake")
+    assert second.status == "succeeded"
+    # Pack change suspended the old mapping; operator confirms the 2-pack conversion.
+    with session_factory() as session:
+        suspended = session.scalars(select(SkuMatch)).one()
+        assert suspended.active is False
+        upsert_match(
+            session,
+            item_slug="mangoes",
+            retailer_id="coles",
+            external_sku="409499",
+            base_quantity=2,
+            base_unit="each",
+            notes="confirmed 2-pack",
+        )
+
+    # Replay the older run with its old 1-pack payload and a newer parser version.
+    adapter.parser_version = 2
+    adapter.payloads = {"specials": [coles_offer(750)]}
+    replay = service.replay_run(first.run_id)
+    assert replay.status == "succeeded"
+    with session_factory() as session:
+        sku = session.scalars(select(RetailerSku)).one()
+        assert sku.name == "Kensington Pride Mangoes 2 Pack"
+        assert sku.size_text == "2 Each"
+        assert sku.pack_quantity == 2
+        match = session.scalars(select(SkuMatch)).one()
+        assert match.active is True
+        assert match.base_quantity == 2
+        assert match.suspended_reason is None
+        current = session.scalars(select(CurrentPrice)).one()
+        assert current.current_price_cents == 1400
 
 
 def test_replay_dry_run_writes_nothing(session_factory, tmp_path):

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
 
 from cheapchop.api.app import create_app
-from cheapchop.models import SourceHealth
+from cheapchop.models import IngestionRun, SourceHealth
 from cheapchop.settings import Settings
 
 from .helpers import add_offer
@@ -41,6 +42,8 @@ def seeded_client(client, session_factory, tmp_path):
             observed_at=now,
             last_checked_at=now,
             product_url="https://example.test/coles/tom-500",
+            unit_price_cents=Decimal("780"),
+            unit_price_measure="1kg",
         )
         add_offer(
             session,
@@ -91,11 +94,27 @@ def seeded_client(client, session_factory, tmp_path):
             last_checked_at=now,
             valid_until=(now + timedelta(days=7)).astimezone(timezone.utc).date(),
         )
+        run = IngestionRun(
+            source_id="coles",
+            adapter_version="coles-1",
+            parser_version=1,
+            source_type="retailer_page",
+            started_at=now - timedelta(minutes=1),
+            finished_at=now,
+            status="succeeded",
+            request_count=1,
+            raw_document_count=1,
+            offer_count=1,
+            error_count=0,
+        )
+        session.add(run)
+        session.flush()
         session.add_all(
             [
                 SourceHealth(
                     source_id="coles",
                     retailer_id="coles",
+                    last_run_id=run.id,
                     last_status="succeeded",
                     last_attempt_at=now,
                     last_success_at=now,
@@ -124,7 +143,10 @@ def test_items_lists_seeded_items(seeded_client):
     assert response.status_code == 200
     body = response.json()
     assert body["count"] == 2
-    assert {item["slug"] for item in body["items"]} == {"truss-tomatoes", "mangoes"}
+    items = {item["slug"]: item for item in body["items"]}
+    assert set(items) == {"truss-tomatoes", "mangoes"}
+    assert items["truss-tomatoes"]["mapped_offer_count"] == 3
+    assert items["mangoes"]["mapped_offer_count"] == 1
 
 
 def test_item_prices_returns_units_freshness_and_provenance(seeded_client):
@@ -179,6 +201,8 @@ def test_product_by_public_id(seeded_client):
     body = response.json()
     assert body["public_id"] == "coles_tom-500"
     assert body["name"] == "Truss Tomatoes 500g"
+    assert body["unit_price_cents"] == 780.0
+    assert body["unit_price_measure"] == "1kg"
     assert body["current"]["price_cents"] == 390
     assert body["current"]["freshness"] == "fresh"
     assert body["current"]["raw_document_id"] is not None or body["current"]["run_id"] is None
@@ -191,7 +215,32 @@ def test_sources_includes_manual_and_automated_rows(seeded_client):
     assert ("coles", "coles") in rows
     assert ("manual", "iga") in rows
     assert rows[("manual", "iga")]["stale_after_minutes"] is None
-    assert rows[("coles", "coles")]["stale_after_minutes"] == 2160
+    assert rows[("manual", "iga")]["latest_run"] is None
+    coles = rows[("coles", "coles")]
+    assert coles["stale_after_minutes"] == 2160
+    assert coles["latest_run"]["status"] == "succeeded"
+    assert coles["latest_run"]["offer_count"] == 1
+    assert coles["latest_run"]["request_count"] == 1
+
+
+def test_api_requires_bearer_token_when_configured(session_factory, tmp_path):
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        config_dir=tmp_path / "config",
+        api_token="top-secret-token",
+    )
+    app = create_app(settings=settings, session_factory=session_factory)
+    with TestClient(app) as protected:
+        assert protected.get("/health").status_code == 200
+        missing = protected.get("/v1/items")
+        assert missing.status_code == 401
+        assert missing.json()["error"]["code"] == "unauthorized"
+        wrong = protected.get("/v1/items", headers={"Authorization": "Bearer nope"})
+        assert wrong.status_code == 401
+        ok = protected.get(
+            "/v1/items", headers={"Authorization": "Bearer top-secret-token"}
+        )
+        assert ok.status_code == 200
 
 
 def test_unknown_item_and_product_return_error_envelope(seeded_client):

@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 FetchKind = Literal["specials", "search", "category", "product", "sitemap", "manual"]
 PackUnit = Literal["g", "kg", "mL", "L", "each"]
@@ -28,7 +28,7 @@ class SourceOffer(BaseModel):
     pack_quantity: Decimal | None = Field(default=None, gt=0)
     pack_unit: PackUnit | None = None
     category_path: str | None = None
-    price_cents: int = Field(ge=0)
+    price_cents: int = Field(gt=0)
     regular_price_cents: int | None = Field(default=None, ge=0)
     offer_kind: Literal["regular", "promotion"] = "regular"
     promotion_type: str | None = None
@@ -83,3 +83,9 @@ class SourceOffer(BaseModel):
         if value is not None and value.tzinfo is None:
             return value.replace(tzinfo=timezone.utc)
         return value
+
+    @model_validator(mode="after")
+    def _pack_quantity_and_unit_together(self) -> "SourceOffer":
+        if (self.pack_quantity is None) != (self.pack_unit is None):
+            raise ValueError("pack_quantity and pack_unit must both be present or both be absent")
+        return self

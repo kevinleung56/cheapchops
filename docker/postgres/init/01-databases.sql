@@ -1,1 +1,1 @@
-CREATE DATABASE cheapchop_test OWNER cheapchop;
+CREATE DATABASE cheapchop_test;

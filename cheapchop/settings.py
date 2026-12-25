@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     fetch_min_delay_seconds: float = 1.5
     fetch_timeout_seconds: float = 30.0
     fetch_max_retries: int = 2
+    api_token: str | None = None
     user_agent: str = (
         "cheapchop/0.1 (personal grocery catalogue; "
         "+https://github.com/kevinleung56/cheapchops)"

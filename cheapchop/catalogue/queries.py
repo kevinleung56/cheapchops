@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Sequence
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from cheapchop.models import (
@@ -49,6 +49,7 @@ class ItemView:
     default_unit: str
     search_terms: list[str]
     active: bool
+    mapped_offer_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -145,10 +146,12 @@ class ProductDetail:
     image_url: str | None
     gtin: str | None
     active: bool
+    unit_price_cents: Decimal | None
+    unit_price_measure: str | None
     current: ProductPriceView | None
 
 
-def _item_view(item: CanonicalItem) -> ItemView:
+def _item_view(item: CanonicalItem, mapped_offer_count: int = 0) -> ItemView:
     return ItemView(
         id=item.id,
         slug=item.slug,
@@ -157,6 +160,7 @@ def _item_view(item: CanonicalItem) -> ItemView:
         default_unit=item.default_unit,
         search_terms=list(item.search_terms or []),
         active=item.active,
+        mapped_offer_count=mapped_offer_count,
     )
 
 
@@ -207,6 +211,22 @@ def _offer_sort_key(offer: OfferView) -> tuple:
     )
 
 
+def _active_match_counts(session: Session, item_ids: list[UUID]) -> dict[UUID, int]:
+    if not item_ids:
+        return {}
+    rows = session.execute(
+        select(SkuMatch.canonical_item_id, func.count(SkuMatch.id))
+        .join(RetailerSku, SkuMatch.retailer_sku_id == RetailerSku.id)
+        .where(
+            SkuMatch.canonical_item_id.in_(item_ids),
+            SkuMatch.active.is_(True),
+            RetailerSku.active.is_(True),
+        )
+        .group_by(SkuMatch.canonical_item_id)
+    ).all()
+    return {row[0]: int(row[1]) for row in rows}
+
+
 def list_items(session: Session, *, category: str | None = None, q: str | None = None) -> list[ItemView]:
     stmt = select(CanonicalItem).where(CanonicalItem.active.is_(True))
     if category:
@@ -217,7 +237,9 @@ def list_items(session: Session, *, category: str | None = None, q: str | None =
             or_(CanonicalItem.name.ilike(pattern), CanonicalItem.slug.ilike(pattern))
         )
     stmt = stmt.order_by(CanonicalItem.category, CanonicalItem.name)
-    return [_item_view(item) for item in session.scalars(stmt).all()]
+    items = list(session.scalars(stmt).all())
+    counts = _active_match_counts(session, [item.id for item in items])
+    return [_item_view(item, counts.get(item.id, 0)) for item in items]
 
 
 def get_item_prices(
@@ -451,6 +473,8 @@ def get_product(
         image_url=sku.image_url,
         gtin=sku.gtin,
         active=sku.active,
+        unit_price_cents=sku.unit_price_cents,
+        unit_price_measure=sku.unit_price_measure,
         current=current,
     )
 

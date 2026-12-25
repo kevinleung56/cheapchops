@@ -21,6 +21,8 @@
   - Truss tomatoes (Gourmet Tomatoes 500 g): **$4.49 pack = $8.98/kg**, fresh.
   - Strawberries 250 g (0.25 kg base), olive oil 500 ml (0.5 L base), jasmine rice 1 kg, diced tomatoes 400 g (0.4 kg base) mapped as well.
 - **Coverage limitation:** ALDI category pages returned 30 tiles per category in this pass; pagination/deeper category coverage and full 24-item mapping are not complete. Coles remained challenge-blocked and the Coles adapter is disabled in `config/sources.yml`.
+- **Repeat live check:** a second real `ingest run --source aldi` later in the same session succeeded with 11 requests (5 categories + 6 direct mapped product pages), 150 offers, 0 errors, and 2 new observations. This confirms category-identity validation and direct product-page SKU matching against live pages, but it is still not the full time-separated second Phase 0 pass.
+- **Gate ruling:** ALDI is left enabled for development use on the strength of pass 1 + repeat live ingestion; a second probe several hours later is still required before relying on unattended scheduling. Cost if wrong: a transient page change could fail a scheduled run, which shows in source health and ages prices stale — it cannot invent or refresh prices without a successful fetch.
 - Raw snapshots live under local `data/raw/` (gitignored) and are not part of the public repository.
 
 ## Request results

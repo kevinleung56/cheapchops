@@ -24,7 +24,7 @@ from cheapchop.catalogue.queries import (
     list_items,
 )
 from cheapchop.db import create_db_engine, create_session_factory
-from cheapchop.models import SourceHealth
+from cheapchop.models import IngestionRun, SourceHealth
 from cheapchop.settings import Settings, get_settings
 
 
@@ -48,6 +48,7 @@ def _item_json(item: ItemView) -> dict[str, Any]:
         "default_unit": item.default_unit,
         "search_terms": item.search_terms,
         "active": item.active,
+        "mapped_offer_count": item.mapped_offer_count,
     }
 
 
@@ -140,11 +141,30 @@ def _product_json(product: ProductDetail) -> dict[str, Any]:
         "image_url": product.image_url,
         "gtin": product.gtin,
         "active": product.active,
+        "unit_price_cents": _float(product.unit_price_cents),
+        "unit_price_measure": product.unit_price_measure,
         "current": _product_price_json(product.current) if product.current else None,
     }
 
 
-def _source_json(row: SourceHealth) -> dict[str, Any]:
+def _run_stats_json(run: IngestionRun | None) -> dict[str, Any] | None:
+    if run is None:
+        return None
+    return {
+        "id": str(run.id),
+        "status": run.status,
+        "started_at": _dt(run.started_at),
+        "finished_at": _dt(run.finished_at),
+        "parser_version": run.parser_version,
+        "request_count": run.request_count,
+        "raw_document_count": run.raw_document_count,
+        "offer_count": run.offer_count,
+        "error_count": run.error_count,
+        "replay_of_run_id": str(run.replay_of_run_id) if run.replay_of_run_id else None,
+    }
+
+
+def _source_json(row: SourceHealth, latest_run: IngestionRun | None = None) -> dict[str, Any]:
     return {
         "source_id": row.source_id,
         "retailer_id": row.retailer_id,
@@ -155,6 +175,7 @@ def _source_json(row: SourceHealth) -> dict[str, Any]:
         "stale_after_minutes": row.stale_after_minutes,
         "message": row.message,
         "updated_at": _dt(row.updated_at),
+        "latest_run": _run_stats_json(latest_run),
     }
 
 
@@ -184,6 +205,23 @@ def create_app(
     app.state.settings = settings
     app.state.session_factory = session_factory
 
+    if settings.api_token:
+        @app.middleware("http")
+        async def require_bearer_token(request: Request, call_next):
+            if request.url.path.startswith("/v1/"):
+                expected = f"Bearer {settings.api_token}"
+                if request.headers.get("authorization") != expected:
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "error": {
+                                "code": "unauthorized",
+                                "message": "A valid bearer token is required for /v1 endpoints",
+                            }
+                        },
+                    )
+            return await call_next(request)
+
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(_request: Request, exc: StarletteHTTPException):
         code = {400: "bad_request", 404: "not_found", 422: "validation_error"}.get(
@@ -212,7 +250,20 @@ def create_app(
         rows = session.scalars(
             select(SourceHealth).order_by(SourceHealth.source_id, SourceHealth.retailer_id)
         ).all()
-        return {"sources": [_source_json(row) for row in rows]}
+        runs = {
+            run.id: run
+            for run in session.scalars(
+                select(IngestionRun).where(
+                    IngestionRun.id.in_([row.last_run_id for row in rows if row.last_run_id])
+                )
+            ).all()
+        }
+        return {
+            "sources": [
+                _source_json(row, runs.get(row.last_run_id) if row.last_run_id else None)
+                for row in rows
+            ]
+        }
 
     @app.get("/v1/items")
     def items(

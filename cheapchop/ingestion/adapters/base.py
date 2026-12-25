@@ -13,6 +13,23 @@ class ParseError(Exception):
     """The response was not the page/data shape the adapter expected."""
 
 
+class PartialParseError(ParseError):
+    """Some entries parsed, some were invalid; valid offers should still be kept."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        offers: list["SourceOffer"] | None = None,
+        errors: list[str] | None = None,
+        retailers: set[str] | None = None,
+    ):
+        super().__init__(message)
+        self.offers = list(offers or [])
+        self.errors = list(errors or [])
+        self.retailers = set(retailers or set())
+
+
 @dataclass(frozen=True)
 class MappedSku:
     external_sku: str

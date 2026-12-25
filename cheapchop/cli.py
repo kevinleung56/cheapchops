@@ -106,6 +106,21 @@ def _report_line(report: RunReport) -> str:
     )
 
 
+def _migration_root(settings: Settings) -> Path:
+    """Find the directory holding alembic.ini + migrations in dev, installed and Docker layouts."""
+    candidates = [
+        Path.cwd(),
+        Path(__file__).resolve().parents[1],
+        Path(settings.config_dir).resolve().parent,
+    ]
+    for candidate in candidates:
+        if (candidate / "alembic.ini").is_file() and (
+            candidate / "migrations" / "versions"
+        ).is_dir():
+            return candidate
+    return candidates[1]
+
+
 @app.callback()
 def _root() -> None:
     """cheapchop catalogue commands."""
@@ -118,10 +133,10 @@ def db_upgrade() -> None:
     from alembic.config import Config
 
     settings = _settings()
-    root = Path(__file__).resolve().parents[1]
+    root = _migration_root(settings)
     ini = root / "alembic.ini"
     if not ini.exists():
-        typer.echo(f"alembic.ini not found at {ini}", err=True)
+        typer.echo(f"alembic.ini not found under {root}", err=True)
         raise typer.Exit(1)
     cfg = Config(str(ini))
     cfg.set_main_option("script_location", str(root / "migrations"))
@@ -500,12 +515,19 @@ def serve(
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8000, "--port"),
 ) -> None:
-    """Run the read-only FastAPI app (default localhost only)."""
+    """Run the read-only FastAPI app (default localhost only; bearer token required off-loopback)."""
     import uvicorn
 
     from cheapchop.api.app import create_app
 
     settings = _settings()
+    if host not in ("127.0.0.1", "localhost", "::1") and not settings.api_token:
+        typer.echo(
+            "Refusing to bind beyond localhost without CHEAPCHOP_API_TOKEN configured. "
+            "Set a bearer token or bind 127.0.0.1.",
+            err=True,
+        )
+        raise typer.Exit(1)
     fastapi_app = create_app(settings=settings, session_factory=_session_factory(settings))
     uvicorn.run(fastapi_app, host=host, port=port)
 

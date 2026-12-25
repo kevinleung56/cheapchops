@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ from pydantic import ValidationError
 
 from cheapchop.ingestion.adapters.base import (
     ParseError,
+    PartialParseError,
     PlanContext,
     RawResponse,
     SourceAdapter,
@@ -48,13 +50,25 @@ class ManualAdapter(SourceAdapter):
             raise ParseError("manual YAML must be a list or a mapping with an `entries` list")
 
         offers: list[SourceOffer] = []
+        errors: list[str] = []
+        retailers: set[str] = set()
         for index, entry in enumerate(entries):
+            if isinstance(entry, dict) and entry.get("retailer"):
+                retailers.add(str(entry["retailer"]))
             if not isinstance(entry, dict):
-                raise ParseError(f"manual entry {index} must be a mapping")
+                errors.append(f"manual entry {index}: must be a mapping")
+                continue
             try:
                 offers.append(self._entry_to_offer(entry))
-            except (ValidationError, KeyError, ValueError) as exc:
-                raise ParseError(f"manual entry {index} invalid: {exc}") from exc
+            except (ValidationError, KeyError, ValueError, InvalidOperation) as exc:
+                errors.append(f"manual entry {index}: {exc}")
+        if errors:
+            raise PartialParseError(
+                "; ".join(errors),
+                offers=offers,
+                errors=errors,
+                retailers=retailers,
+            )
         return offers
 
     @staticmethod
@@ -67,16 +81,23 @@ class ManualAdapter(SourceAdapter):
         if not external_sku:
             raise ValueError("manual entry needs `item` or `external_sku`")
         if "price_cents" in entry:
-            price_cents = int(entry["price_cents"])
+            price = Decimal(str(entry["price_cents"]))
+            if price != price.to_integral_value():
+                raise ValueError("price_cents must be an integer number of cents")
+            price_cents = int(price)
         elif "price" in entry:
-            price_cents = int(round(float(entry["price"]) * 100))
+            price_cents = int(
+                (Decimal(str(entry["price"])) * 100).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            )
         else:
             raise KeyError("price_cents or price")
 
         observed_at = entry.get("observed_at")
         if isinstance(observed_at, str):
             observed_at = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
-        elif isinstance(observed_at, datetime) is False:
+        elif not isinstance(observed_at, datetime):
             raise ValueError("manual entry needs an ISO `observed_at`")
         if observed_at.tzinfo is None:
             observed_at = observed_at.replace(tzinfo=timezone.utc)

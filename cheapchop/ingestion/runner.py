@@ -17,6 +17,7 @@ from sqlalchemy.orm import aliased
 from cheapchop.ingestion.adapters.base import (
     MappedSku,
     ParseError,
+    PartialParseError,
     PlanContext,
     RawResponse,
     SourceAdapter,
@@ -84,6 +85,7 @@ class Outcome:
     offers: list[SourceOffer] = field(default_factory=list)
     raw_document_id: UUID | None = None
     raw_document: RawDocument | None = None
+    attempted_retailers: set[str] = field(default_factory=set)
 
 
 def _truncate(text: str, limit: int = 500) -> str:
@@ -240,9 +242,26 @@ class IngestionService:
             outcome.error_text = _truncate(fetched.error)
             return outcome
         try:
-            offers = adapter.parse(fetched.response, fetched.request)
+            raw_offers = adapter.parse(fetched.response, fetched.request)
+            outcome.parse_status = "parsed"
+        except PartialParseError as exc:
+            raw_offers = exc.offers
+            outcome.attempted_retailers = set(exc.retailers)
+            outcome.error_text = _truncate("; ".join(exc.errors) or str(exc))
+            outcome.parse_status = "partial" if raw_offers else "failed"
+        except ParseError as exc:
+            outcome.error_text = _truncate(str(exc))
+            return outcome
+        except ValidationError as exc:
+            outcome.error_text = _truncate(f"offer validation failed: {exc}")
+            return outcome
+        except Exception as exc:  # source isolation: a broken parser must not abort the run
+            outcome.error_text = _truncate(f"parse failed: {type(exc).__name__}: {exc}")
+            return outcome
+
+        try:
             validated: list[SourceOffer] = []
-            for item in offers:
+            for item in raw_offers:
                 offer = item if isinstance(item, SourceOffer) else SourceOffer.model_validate(item)
                 if adapter.retailer_id is not None and offer.retailer_id != adapter.retailer_id:
                     raise ValueError(
@@ -254,13 +273,12 @@ class IngestionService:
                     )
                 validated.append(offer)
             outcome.offers = validated
-            outcome.parse_status = "parsed"
-        except ParseError as exc:
-            outcome.error_text = _truncate(str(exc))
-        except ValidationError as exc:
+            if outcome.parse_status == "partial" and not validated:
+                outcome.parse_status = "failed"
+        except (ParseError, ValueError, ValidationError) as exc:
+            outcome.offers = []
+            outcome.parse_status = "failed"
             outcome.error_text = _truncate(f"offer validation failed: {exc}")
-        except Exception as exc:  # source isolation: a broken parser must not abort the run
-            outcome.error_text = _truncate(f"parse failed: {type(exc).__name__}: {exc}")
         return outcome
 
     def _prepared_offers(self, outcomes: list[Outcome]) -> tuple[list[PreparedOffer], list[str]]:
@@ -321,7 +339,7 @@ class IngestionService:
         adapter: SourceAdapter,
         prepared: PreparedOffer,
         now: datetime,
-    ) -> tuple[RetailerSku, int]:
+    ) -> tuple[RetailerSku, int, str | None]:
         offer = prepared.offer
         existing = session.scalars(
             select(RetailerSku).where(
@@ -329,20 +347,43 @@ class IngestionService:
                 RetailerSku.external_sku == offer.external_sku,
             )
         ).first()
+        incoming_ts = ensure_aware(prepared.raw_fetched_at)
+        if existing is not None and incoming_ts < ensure_aware(existing.last_seen_at):
+            # Older raw data (typically a replay) must never rewrite newer SKU metadata
+            # or suspend a mapping that an operator has since confirmed.
+            return existing, 0, None
+
         incoming_pack_q = Decimal(offer.pack_quantity) if offer.pack_quantity is not None else None
+        incoming_known_pack = incoming_pack_q is not None and offer.pack_unit is not None
+        existing_known_pack = (
+            existing is not None
+            and existing.pack_quantity is not None
+            and existing.pack_unit is not None
+        )
         pack_changed = False
+        pack_warning: str | None = None
+        if existing_known_pack and not incoming_known_pack:
+            pack_changed = True
+            pack_warning = (
+                f"{offer.retailer_id}/{offer.external_sku}: pack size missing/unparseable; "
+                "existing pack kept for review and mapping suspended"
+            )
+        elif (
+            existing_known_pack
+            and incoming_known_pack
+            and (
+                Decimal(existing.pack_quantity) != incoming_pack_q
+                or existing.pack_unit != offer.pack_unit
+            )
+        ):
+            pack_changed = True
+            pack_warning = (
+                f"{offer.retailer_id}/{offer.external_sku}: pack size changed "
+                f"{existing.pack_quantity}{existing.pack_unit} -> "
+                f"{incoming_pack_q}{offer.pack_unit}; mapping suspended"
+            )
+
         if existing is not None:
-            if (
-                incoming_pack_q is not None
-                and offer.pack_unit is not None
-                and existing.pack_quantity is not None
-                and existing.pack_unit is not None
-                and (
-                    Decimal(existing.pack_quantity) != incoming_pack_q
-                    or existing.pack_unit != offer.pack_unit
-                )
-            ):
-                pack_changed = True
             attrs = dict(existing.attributes or {})
             sku = existing
         else:
@@ -362,10 +403,9 @@ class IngestionService:
             sku.brand = offer.brand
         if offer.size_text is not None:
             sku.size_text = offer.size_text
-        if incoming_pack_q is not None:
+        if incoming_known_pack:
             sku.pack_quantity = incoming_pack_q
-            if offer.pack_unit is not None:
-                sku.pack_unit = offer.pack_unit
+            sku.pack_unit = offer.pack_unit
         if offer.unit_price_cents is not None:
             sku.unit_price_cents = Decimal(offer.unit_price_cents)
         if offer.unit_price_measure is not None:
@@ -387,7 +427,7 @@ class IngestionService:
         sku.attributes = attrs
         sku.active = True
         if existing is not None:
-            sku.last_seen_at = max(ensure_aware(existing.last_seen_at), prepared.raw_fetched_at)
+            sku.last_seen_at = max(ensure_aware(existing.last_seen_at), incoming_ts)
         session.flush()
 
         suspended = 0
@@ -402,7 +442,7 @@ class IngestionService:
                 match.suspended_reason = "pack_size_changed"
                 match.suspended_at = now
                 suspended += 1
-        return sku, suspended
+        return sku, suspended, pack_warning
 
     @staticmethod
     def _current_matches(
@@ -441,6 +481,29 @@ class IngestionService:
         current.observed_at = obs.observed_at
         current.parser_version = obs.parser_version
 
+    @staticmethod
+    def _observation_wins(
+        session: Session,
+        obs: PriceObservation,
+        current: CurrentPrice | None,
+    ) -> bool:
+        if current is None:
+            return True
+        existing_obs = session.get(PriceObservation, current.last_observation_id)
+        if existing_obs is None:
+            return True
+        new_key = (
+            ensure_aware(obs.observed_at),
+            obs.parser_version,
+            obs.id,
+        )
+        old_key = (
+            ensure_aware(existing_obs.observed_at),
+            existing_obs.parser_version,
+            existing_obs.id,
+        )
+        return new_key > old_key
+
     def _persist_live_offer(
         self,
         session: Session,
@@ -448,10 +511,10 @@ class IngestionService:
         run: IngestionRun,
         prepared: PreparedOffer,
         now: datetime,
-    ) -> tuple[RetailerSku, bool]:
+    ) -> tuple[RetailerSku, bool, str | None]:
         offer = prepared.offer
         _retailer, location = self._resolve_location(session, offer)
-        sku, _suspended = self._upsert_sku(session, adapter, prepared, now)
+        sku, _suspended, warning = self._upsert_sku(session, adapter, prepared, now)
         fields = _offer_fields(offer)
         observed_at = offer.observed_at if offer.observed_at is not None else prepared.raw_fetched_at
         checked_at = observed_at if adapter.source_type == "manual" else prepared.raw_fetched_at
@@ -459,7 +522,7 @@ class IngestionService:
         if current is not None and self._current_matches(current, fields, adapter.source_type, observed_at):
             current.last_checked_at = max(ensure_aware(current.last_checked_at), checked_at)
             current.last_run_id = run.id
-            return sku, False
+            return sku, False, warning
 
         obs = PriceObservation(
             retailer_sku_id=sku.id,
@@ -499,12 +562,15 @@ class IngestionService:
                 parser_version=adapter.parser_version,
             )
             session.add(current)
-        else:
+        elif self._observation_wins(session, obs, current):
             self._mirror_current(current, obs)
             current.last_checked_at = max(ensure_aware(current.last_checked_at), checked_at)
             current.last_run_id = run.id
+        else:
+            # Keep older observations in history without regressing the current snapshot.
+            current.last_checked_at = max(ensure_aware(current.last_checked_at), checked_at)
         session.flush()
-        return sku, True
+        return sku, True, warning
 
     def _source_health(
         self,
@@ -584,7 +650,7 @@ class IngestionService:
 
         prepared, errors = self._prepared_offers(outcomes)
         failed_requests = sum(
-            1 for o in outcomes if o.fetched.error is not None or o.parse_status != "parsed"
+            1 for o in outcomes if o.fetched.error is not None or o.parse_status == "failed"
         )
         status_if_no_persist_errors = self._run_status(
             request_count=len(requests), failed_requests=failed_requests, errors=errors
@@ -652,21 +718,30 @@ class IngestionService:
 
             persisted = 0
             obs_added = 0
+            warnings: list[str] = []
             touched_retailers: set[str] = set()
+            for outcome in outcomes:
+                touched_retailers.update(outcome.attempted_retailers)
+            for item in prepared:
+                touched_retailers.add(item.offer.retailer_id)
             now = utcnow()
             for item in prepared:
                 try:
-                    _sku, added = self._persist_live_offer(session, adapter, run, item, now)
+                    _sku, added, warning = self._persist_live_offer(
+                        session, adapter, run, item, now
+                    )
                 except (OfferValidationError, ValueError) as exc:
                     errors.append(f"{item.request_key}/{item.offer.external_sku}: {exc}")
                     continue
+                if warning:
+                    warnings.append(warning)
                 persisted += 1
                 touched_retailers.add(item.offer.retailer_id)
                 if added:
                     obs_added += 1
 
             failed_requests = sum(
-                1 for o in outcomes if o.fetched.error is not None or o.parse_status != "parsed"
+                1 for o in outcomes if o.fetched.error is not None or o.parse_status == "failed"
             )
             status = self._run_status(
                 request_count=len(requests), failed_requests=failed_requests, errors=errors
@@ -678,7 +753,14 @@ class IngestionService:
             run.raw_document_count = sum(1 for o in outcomes if o.raw_document_id is not None)
             run.offer_count = persisted
             run.error_count = len(errors)
-            run.error_summary = {"errors": errors[:50], "total_errors": len(errors)} if errors else None
+            if errors or warnings:
+                run.error_summary = {
+                    "errors": errors[:50],
+                    "total_errors": len(errors),
+                    "warnings": warnings[:50],
+                }
+            else:
+                run.error_summary = None
 
             message = errors[0] if errors else None
             if adapter.retailer_id is not None:
@@ -723,17 +805,11 @@ class IngestionService:
 
     # ── replay ─────────────────────────────────────────────────────────────
 
-    def _recompute_current(
-        self,
-        session: Session,
-        sku_id: UUID,
-        location_id: UUID,
-        *,
-        raw_fetched_at: datetime,
-        replay_run_id: UUID,
-    ) -> None:
+    def _latest_observation(
+        self, session: Session, sku_id: UUID, location_id: UUID
+    ) -> PriceObservation | None:
         sup = aliased(PriceObservation)
-        latest = session.scalars(
+        return session.scalars(
             select(PriceObservation)
             .where(
                 PriceObservation.retailer_sku_id == sku_id,
@@ -749,6 +825,17 @@ class IngestionService:
             )
             .limit(1)
         ).first()
+
+    def _recompute_current(
+        self,
+        session: Session,
+        sku_id: UUID,
+        location_id: UUID,
+        *,
+        raw_fetched_at: datetime,
+        replay_run_id: UUID,
+    ) -> None:
+        latest = self._latest_observation(session, sku_id, location_id)
         if latest is None:
             return
         current = session.get(CurrentPrice, (sku_id, location_id))
@@ -832,7 +919,7 @@ class IngestionService:
 
         prepared, errors = self._prepared_offers(outcomes)
         failed_requests = sum(
-            1 for o in outcomes if o.fetched.error is not None or o.parse_status != "parsed"
+            1 for o in outcomes if o.fetched.error is not None or o.parse_status == "failed"
         )
         if dry_run:
             return RunReport(
@@ -864,18 +951,21 @@ class IngestionService:
             added = 0
             superseded = 0
             persisted = 0
+            warnings: list[str] = []
             now = utcnow()
             for item in prepared:
                 offer = item.offer
                 try:
                     _retailer, location = self._resolve_location(session, offer)
-                    sku, _suspended = self._upsert_sku(session, adapter, item, now)
+                    sku, _suspended, warning = self._upsert_sku(session, adapter, item, now)
                 except (OfferValidationError, ValueError) as exc:
                     errors.append(f"{item.request_key}/{offer.external_sku}: {exc}")
                     continue
+                if warning:
+                    warnings.append(warning)
                 fields = _offer_fields(offer)
                 observed_at = offer.observed_at if offer.observed_at is not None else item.raw_fetched_at
-                previous = session.scalars(
+                previous_raw = session.scalars(
                     select(PriceObservation)
                     .where(
                         PriceObservation.raw_document_id == item.raw_document_id,
@@ -885,12 +975,17 @@ class IngestionService:
                     .order_by(PriceObservation.id.desc())
                     .limit(1)
                 ).first()
+                latest = self._latest_observation(session, sku.id, location.id)
+                baseline = previous_raw or latest
                 same = False
-                if previous is not None:
+                if baseline is not None:
                     same = all(
-                        getattr(previous, "price_cents" if k == "price_cents" else k) == v
+                        getattr(baseline, "price_cents" if k == "price_cents" else k) == v
                         for k, v in fields.items()
-                    ) and (adapter.source_type != "manual" or previous.observed_at == observed_at)
+                    ) and (
+                        adapter.source_type != "manual"
+                        or ensure_aware(baseline.observed_at) == ensure_aware(observed_at)
+                    )
                 if not same:
                     obs = PriceObservation(
                         retailer_sku_id=sku.id,
@@ -898,7 +993,7 @@ class IngestionService:
                         run_id=replay.id,
                         raw_document_id=item.raw_document_id,
                         parser_version=adapter.parser_version,
-                        supersedes_observation_id=previous.id if previous is not None else None,
+                        supersedes_observation_id=previous_raw.id if previous_raw is not None else None,
                         source_type=adapter.source_type,
                         observed_at=observed_at,
                         attributes=offer.attributes or {},
@@ -907,7 +1002,7 @@ class IngestionService:
                     session.add(obs)
                     session.flush()
                     added += 1
-                    if previous is not None:
+                    if previous_raw is not None:
                         superseded += 1
                     self._recompute_current(
                         session,
@@ -922,6 +1017,14 @@ class IngestionService:
                         current.last_checked_at = max(
                             ensure_aware(current.last_checked_at), item.raw_fetched_at
                         )
+                    elif latest is not None:
+                        self._recompute_current(
+                            session,
+                            sku.id,
+                            location.id,
+                            raw_fetched_at=item.raw_fetched_at,
+                            replay_run_id=replay.id,
+                        )
                 persisted += 1
 
             status = self._run_status(
@@ -934,16 +1037,13 @@ class IngestionService:
             replay.raw_document_count = 0
             replay.offer_count = persisted
             replay.error_count = len(errors)
-            replay.error_summary = (
-                {
-                    "errors": errors[:50],
-                    "total_errors": len(errors),
-                    "observations_added": added,
-                    "observations_superseded": superseded,
-                }
-                if errors or added
-                else {"observations_added": added, "observations_superseded": superseded}
-            )
+            replay.error_summary = {
+                "errors": errors[:50],
+                "total_errors": len(errors),
+                "warnings": warnings[:50],
+                "observations_added": added,
+                "observations_superseded": superseded,
+            }
             session.commit()
             replay_id = replay.id
 

@@ -7,13 +7,13 @@ from sqlalchemy import engine_from_config, pool
 
 import cheapchop.models  # noqa: F401
 from cheapchop.db import Base
-from cheapchop.settings import get_settings
+from cheapchop.settings import Settings
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+config.set_main_option("sqlalchemy.url", Settings().database_url)
 target_metadata = Base.metadata
 
 

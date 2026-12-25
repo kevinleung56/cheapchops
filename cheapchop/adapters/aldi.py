@@ -24,8 +24,9 @@ _COMPARISON_RE = re.compile(
 _CHALLENGE_MARKERS = (
     "access denied",
     "verify you are",
-    "captcha",
+    "pardon our interruption",
     "unusual traffic",
+    "are you a human",
     "bot-check",
     "just a moment",
 )
@@ -70,6 +71,48 @@ def _sku_from_url(url: str) -> str:
 def _is_challenge(text: str) -> bool:
     lowered = text.lower()
     return any(marker in lowered for marker in _CHALLENGE_MARKERS)
+
+
+def _has_visible_challenge(tree: LexborHTMLParser) -> bool:
+    if tree.body is None:
+        return False
+    return _is_challenge(tree.body.text(separator=" "))
+
+
+def _page_identity_text(tree: LexborHTMLParser) -> str:
+    parts: list[str] = []
+    title = tree.css_first("title")
+    if title is not None:
+        parts.append(title.text(separator=" "))
+    for node in tree.css("h1, .breadcrumbs, nav[aria-label*='readcrumb']"):
+        parts.append(node.text(separator=" "))
+    return " ".join(parts)
+
+
+def _normalise_words(text: str) -> set[str]:
+    words = set()
+    for raw in re.findall(r"[a-z0-9]+", text.lower()):
+        words.add(raw)
+        if len(raw) > 3 and raw.endswith("s"):
+            words.add(raw[:-1])
+    return words
+
+
+def _category_slug(url: str) -> str | None:
+    match = re.search(r"/products/([^/]+)/", urlparse(url).path)
+    return match.group(1) if match else None
+
+
+def _validate_category_page(tree: LexborHTMLParser, response: RawResponse, request: FetchRequest) -> None:
+    expected_slug = _category_slug(response.url or request.url) or _category_slug(request.url)
+    if expected_slug is None:
+        raise ParseError("ALDI category request URL has no /products/<category>/ segment")
+    expected_words = _normalise_words(expected_slug.replace("-", " "))
+    page_words = _normalise_words(_page_identity_text(tree))
+    if not expected_words or not expected_words <= page_words:
+        raise ParseError(
+            f"ALDI category page does not match requested category {expected_slug!r}"
+        )
 
 
 def _pack_from(name: str, unit_text: str | None) -> tuple[Decimal | None, str | None]:
@@ -158,10 +201,12 @@ class AldiAdapter(SourceAdapter):
 
     def _parse_tiles(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
         tree = LexborHTMLParser(response.text)
+        if _has_visible_challenge(tree):
+            raise ParseError("ALDI bot-check/challenge page")
+        if request.kind == "category":
+            _validate_category_page(tree, response, request)
         tiles = tree.css("div.product-tile")
         if not tiles:
-            if _is_challenge(response.text):
-                raise ParseError("ALDI bot-check/challenge page (no product tiles)")
             raise ParseError("ALDI category page has no product tiles")
         origin = _origin(response.url or request.url)
         offers: list[SourceOffer] = []
@@ -233,15 +278,22 @@ class AldiAdapter(SourceAdapter):
 
     def _parse_product(self, response: RawResponse, request: FetchRequest) -> SourceOffer:
         tree = LexborHTMLParser(response.text)
+        if _has_visible_challenge(tree):
+            raise ParseError("ALDI bot-check/challenge page")
         h1 = tree.css_first("h1")
         name = h1.text(strip=True) if h1 is not None else ""
         price_node = tree.css_first(".base-price__regular")
         price_text = price_node.text(strip=True) if price_node is not None else ""
         price_cents = _to_cents(price_text)
         if not name or price_cents is None:
-            if _is_challenge(response.text):
-                raise ParseError("ALDI bot-check/challenge page (no product details)")
             raise ParseError("ALDI product page missing name or price")
+        product_url = response.url or request.url
+        actual_sku = _sku_from_url(product_url)
+        expected_sku = request.key[len("product:") :] if request.key.startswith("product:") else _sku_from_url(request.url)
+        if expected_sku and actual_sku != expected_sku:
+            raise ParseError(
+                f"ALDI product page SKU mismatch: expected {expected_sku}, got {actual_sku}"
+            )
         unit_node = tree.css_first(".product-details__unit-of-measurement")
         unit_text = unit_node.text(strip=True) if unit_node is not None else None
         comp_node = tree.css_first(".product-details__comparison-price")

@@ -92,6 +92,51 @@ def test_product_page_parses_price_and_pack_size():
     assert offer.image_url == "https://example.test/garlic.jpg"
 
 
+def test_aldi_category_page_with_wrong_category_heading_is_rejected():
+    adapter = AldiAdapter()
+    request = FetchRequest(
+        key="category:/products/pantry/k/970000000",
+        url=f"{BASE}/products/pantry/k/970000000",
+        kind="category",
+    )
+    with pytest.raises(ParseError, match="does not match requested category"):
+        adapter.parse(_response("category.html", request, request.url), request)
+
+
+def test_aldi_challenge_marker_alongside_tiles_is_rejected():
+    adapter = AldiAdapter()
+    request = FetchRequest(
+        key="category:/products/fruits-vegetables/k/950000000",
+        url=f"{BASE}/products/fruits-vegetables/k/950000000",
+        kind="category",
+    )
+    text = (FIXTURES / "category.html").read_text().replace(
+        "</body>", "<p>Verify you are a human.</p></body>"
+    )
+    response = RawResponse(
+        request=request,
+        url=request.url,
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body=text.encode(),
+        fetched_at=FETCHED,
+    )
+    with pytest.raises(ParseError, match="bot-check|challenge"):
+        adapter.parse(response, request)
+
+
+def test_aldi_product_redirected_to_other_sku_is_rejected():
+    adapter = AldiAdapter()
+    request = FetchRequest(
+        key="product:000000000000380071",
+        url=f"{BASE}/product/no-brand-garlic-3-pack-000000000000380071",
+        kind="product",
+    )
+    other_url = f"{BASE}/product/no-brand-other-product-000000000000999999"
+    with pytest.raises(ParseError, match="SKU mismatch"):
+        adapter.parse(_response("product.html", request, other_url), request)
+
+
 def test_challenge_or_unrelated_page_is_parse_error():
     adapter = AldiAdapter()
     request = FetchRequest(

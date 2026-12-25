@@ -116,6 +116,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 ```
 
 - Money is integer cents; `unit_price_cents` is normalised per canonical base unit (`kg`, `L`, `each`).
+- If `CHEAPCHOP_API_TOKEN` is set, every `/v1/*` request requires `Authorization: Bearer <token>`; `/health` stays open. `cheapchop serve` refuses to bind beyond localhost without a token.
 - `compare` ranks by unit price, then pack price, then fixed retailer order; multibuy offers are returned but ignored.
 - Every offer carries `freshness` (`fresh` / `stale` / `expired` / `unavailable`) and `is_stale`, plus `observed_at`, `last_checked_at`, `raw_document_id`, `run_id`, `source_type` and product URL.
 - Deferred endpoints: product search/list, `/v1/runs`, equivalents, 30-day stats, specials, favourites, price targets. Search and runs are CLI-only for now.
@@ -156,6 +157,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cheapchop.ingest.pli
 
 It schedules 06:00 and 18:00 local time with `StartCalendarInterval`; launchd fires a missed run on wake. On Linux use a systemd timer or cron with the same command `cheapchop ingest run --source all`. The 18:00 run acts as an idempotent retry.
 
+**Gate note before unattended scheduling:** Phase 0 pass 1 plus repeated live ALDI ingestion succeeded (see `docs/phase0-report.md`), so ALDI is enabled for development use. A second probe several hours later is still required before treating the one-day stability gate as complete; run `.venv/bin/python scripts/phase0_probe.py --delay 1.5` before enabling the scheduler. Coles remains disabled after a challenge response.
+
 ## Tests
 
 ```bash
@@ -168,7 +171,9 @@ CI (`.github/workflows/ci.yml`) runs the same tests against PostgreSQL 16 on fre
 ## Free / low-cost hosting
 
 - **CI:** GitHub Actions is free for public repositories.
-- **API on Fly.io:** `Dockerfile` and `fly.toml` are included as a template (change the app name; confirm current free/low-cost eligibility on your Fly account). Set `CHEAPCHOP_DATABASE_URL` as a Fly secret pointing at a hosted Postgres such as Neon's free tier, create the volume for `/data`, deploy, then run `fly ssh console -C "cheapchop db upgrade"` and `seed load`.
+- **API on Fly.io:** `Dockerfile` and `fly.toml` are included as a template (change the app name; confirm current free/low-cost eligibility on your Fly account). Set secrets before deploying:
+  `fly secrets set CHEAPCHOP_DATABASE_URL='postgresql+psycopg://...' CHEAPCHOP_API_TOKEN='<long-random-token>'`
+  Then `fly deploy`, `fly ssh console -C "cheapchop db upgrade"`, and `seed load`. The API requires the bearer token when bound off-loopback. `docker-compose.yml` binds Postgres to `127.0.0.1` only; change `POSTGRES_*` and `CHEAPCHOP_DATABASE_URL` together if you alter local credentials.
 - **Raw snapshots:** if ingestion runs on the Fly machine with the `/data` volume mounted, replay works there. Ingestion run from a laptop writes raw snapshots to that laptop's `data/raw/`; the database rows still point at those storage keys, so replay on another machine needs the raw directory copied or an object store added later.
 - **Scheduling on free tiers:** the launchd plist or a small Fly machine cron is the simple path; free app tiers that sleep may not run schedules reliably. Nothing is deployed or billed automatically by this repository.
 
