@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+import pytest
+from sqlalchemy import func, select
+
+from cheapchop.adapters.coles import ColesAdapter
+from cheapchop.catalogue.seed import load_seed
+from cheapchop.ingestion.adapters.base import MappedSku, ParseError, PlanContext, RawResponse
+from cheapchop.ingestion.runner import IngestionService
+from cheapchop.ingestion.schemas import FetchRequest
+from cheapchop.models import CurrentPrice, RawDocument, RetailerSku, SourceHealth
+from cheapchop.settings import Settings
+from cheapchop.timeutil import default_promotion_end
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "coles"
+BASE = "https://www.coles.com.au"
+FETCHED = datetime(2026, 12, 26, 2, 0, tzinfo=timezone.utc)
+
+
+def _response(name: str, request: FetchRequest, url: str) -> RawResponse:
+    return RawResponse(
+        request=request,
+        url=url,
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body=(FIXTURES / name).read_bytes(),
+        fetched_at=FETCHED,
+    )
+
+
+def test_listing_parses_products_prices_pack_sizes_urls_and_multibuy():
+    adapter = ColesAdapter(config={"store_context": "network_default"})
+    request = FetchRequest(key="discovery:/on-special", url=f"{BASE}/on-special", kind="specials")
+    offers = adapter.parse(_response("listing.html", request, request.url), request)
+    by_id = {o.external_sku: o for o in offers}
+    assert set(by_id) == {"5191256", "5485993"}
+    straw = by_id["5191256"]
+    assert straw.retailer_id == "coles"
+    assert straw.name == "Strawberries"
+    assert straw.brand == "Coles"
+    assert straw.size_text == "250g"
+    assert straw.pack_quantity == Decimal("250")
+    assert straw.pack_unit == "g"
+    assert straw.price_cents == 220
+    assert straw.regular_price_cents is None
+    assert straw.offer_kind == "promotion"
+    assert straw.promotion_type == "SPECIAL"
+    assert straw.product_url == f"{BASE}/product/strawberries-5191256"
+    assert straw.store_context == "network_default"
+    assert straw.availability == "in_stock"
+    assert straw.product_url and "strawberries" in straw.product_url
+
+    slaw = by_id["5485993"]
+    assert slaw.pack_quantity == Decimal("500")
+    assert slaw.pack_unit == "g"
+    assert slaw.multibuy_quantity == 2
+    assert slaw.multibuy_total_cents == 900  # 2 x $4.50 reward
+
+
+def test_product_page_parses_price_was_size_and_gtin():
+    adapter = ColesAdapter()
+    request = FetchRequest(
+        key="product:2710131",
+        url=f"{BASE}/product/1800-coconut-tequila-liqueur-700ml-1-each-2710131",
+        kind="product",
+    )
+    offers = adapter.parse(_response("product.html", request, request.url), request)
+    assert len(offers) == 1
+    offer = offers[0]
+    assert offer.external_sku == "2710131"
+    assert offer.name == "Coconut Tequila Liqueur 700ml"
+    assert offer.price_cents == 7500
+    assert offer.regular_price_cents == 8600
+    assert offer.offer_kind == "promotion"
+    assert offer.pack_quantity == Decimal("1")
+    assert offer.pack_unit == "each"
+    assert offer.gtin == "7501035013742"
+    assert offer.product_url == request.url
+    assert offer.unit_price_cents == Decimal("10714")
+    assert offer.unit_price_measure == "1L"
+
+
+def test_challenge_page_is_a_parse_error():
+    adapter = ColesAdapter()
+    request = FetchRequest(key="discovery:/on-special", url=f"{BASE}/on-special", kind="specials")
+    with pytest.raises(ParseError, match="bot-check|unexpected|challenge"):
+        adapter.parse(_response("challenge.html", request, request.url), request)
+
+
+def test_plan_requests_adds_specials_search_and_mapped_product_pages():
+    adapter = ColesAdapter(
+        config={
+            "base_url": BASE,
+            "discovery_paths": ["/on-special"],
+            "enable_search": True,
+            "search_queries": [{"slug": "mangoes", "query": "mangoes"}],
+        }
+    )
+    context = PlanContext(
+        mapped_skus=[
+            MappedSku(
+                external_sku="5191256",
+                product_url=f"{BASE}/product/strawberries-5191256",
+                canonical_slug="strawberries",
+            )
+        ]
+    )
+    requests = adapter.plan_requests(context)
+    by_key = {r.key: r for r in requests}
+    assert by_key["discovery:/on-special"].kind == "specials"
+    assert by_key["search:mangoes"].kind == "search"
+    assert by_key["search:mangoes"].url == f"{BASE}/search/products?q=mangoes"
+    product = by_key["product:5191256"]
+    assert product.kind == "product"
+    assert product.url == f"{BASE}/product/strawberries-5191256"
+    assert product.canonical_hint == "strawberries"
+
+
+def test_search_is_optional():
+    adapter = ColesAdapter(
+        config={
+            "base_url": BASE,
+            "discovery_paths": ["/on-special"],
+            "enable_search": False,
+            "search_queries": [{"slug": "mangoes", "query": "mangoes"}],
+        }
+    )
+    keys = [r.key for r in adapter.plan_requests(PlanContext())]
+    assert keys == ["discovery:/on-special"]
+
+
+def test_coles_run_end_to_end_with_mock_transport(session_factory, tmp_path):
+    seed_path = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+    with session_factory() as session:
+        load_seed(session, seed_path)
+
+    listing = (FIXTURES / "listing.html").read_text()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"{BASE}/on-special"
+        return httpx.Response(200, text=listing, headers={"content-type": "text/html"})
+
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        fetch_min_delay_seconds=0,
+        fetch_max_retries=0,
+        config_dir=tmp_path / "config",
+    )
+    service = IngestionService(
+        session_factory,
+        settings=settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    adapter = ColesAdapter(config={"base_url": BASE, "discovery_paths": ["/on-special"], "enable_search": False})
+    service.register(adapter)
+    report = service.run_source("coles")
+    assert report.status == "succeeded"
+    assert report.offer_count == 2
+    with session_factory() as session:
+        skus = {s.external_sku: s for s in session.scalars(select(RetailerSku)).all()}
+        assert skus["5191256"].product_url == f"{BASE}/product/strawberries-5191256"
+        current = {
+            c.retailer_sku_id: c for c in session.scalars(select(CurrentPrice)).all()
+        }
+        straw_current = current[skus["5191256"].id]
+        assert straw_current.current_price_cents == 220
+        assert straw_current.offer_kind == "promotion"
+        assert straw_current.valid_until == default_promotion_end(FETCHED)
+        assert straw_current.store_context == "network_default"
+        slaw_current = current[skus["5485993"].id]
+        assert slaw_current.multibuy_quantity == 2
+        assert slaw_current.multibuy_total_cents == 900
+        raw = session.scalars(select(RawDocument)).one()
+        assert raw.request_key == "discovery:/on-special"
+        assert raw.retailer_id == "coles"
+        health = session.get(SourceHealth, ("coles", "coles"))
+        assert health is not None and health.last_status == "succeeded"
+        assert session.scalar(select(func.count()).select_from(SourceHealth)) == 1

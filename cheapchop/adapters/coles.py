@@ -1,0 +1,344 @@
+from __future__ import annotations
+
+import json
+import re
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any
+from urllib.parse import quote_plus, urljoin
+
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
+
+from cheapchop.ingestion.adapters.base import (
+    ParseError,
+    PlanContext,
+    RawResponse,
+    SourceAdapter,
+)
+from cheapchop.ingestion.packsize import parse_pack_size
+from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
+
+DEFAULT_BASE_URL = "https://www.coles.com.au"
+_PRODUCT_ANCHOR_RE = re.compile(r"/product/[^?#]+-(\d+)(?:[?#]|$)")
+_COMPARABLE_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*/\s*(.+)")
+
+
+def _to_cents(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        amount = Decimal(str(value)) * 100
+    except (InvalidOperation, ValueError):
+        return None
+    return int(amount.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _extract_next_data(text: str) -> dict[str, Any]:
+    tree = HTMLParser(text)
+    node = tree.css_first("script#__NEXT_DATA__")
+    if node is None:
+        lowered = text.lower()
+        challenge_markers = (
+            "pardon our interruption",
+            "verify you are",
+            "access denied",
+            "captcha",
+            "bot-check",
+            "unusual traffic",
+        )
+        if any(marker in lowered for marker in challenge_markers):
+            raise ParseError("Coles bot-check/challenge page (no product data)")
+        raise ParseError("Coles page missing __NEXT_DATA__ (unexpected page shape)")
+    try:
+        payload = json.loads(node.text())
+    except (TypeError, ValueError) as exc:
+        raise ParseError(f"Coles __NEXT_DATA__ is not valid JSON: {type(exc).__name__}") from exc
+    if not isinstance(payload, dict):
+        raise ParseError("Coles __NEXT_DATA__ payload is not an object")
+    return payload
+
+
+def _page_props(payload: dict[str, Any]) -> dict[str, Any]:
+    props = (payload.get("props") or {}).get("pageProps")
+    if not isinstance(props, dict):
+        raise ParseError("Coles payload missing props.pageProps")
+    return props
+
+
+class ColesAdapter(SourceAdapter):
+    source_id = "coles"
+    retailer_id = "coles"
+    source_type = "retailer_page"
+    adapter_version = "coles-1"
+    parser_version = 1
+    stale_after_minutes = None
+
+    def __init__(self, config: dict[str, Any] | None = None):
+        self.config = config or {}
+        self.base_url = str(self.config.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        self.store_context = str(self.config.get("store_context") or "network_default")
+        self.store_id = self.config.get("store_id")
+
+    # ── planning ───────────────────────────────────────────────────────────
+
+    def plan_requests(self, context: PlanContext) -> list[FetchRequest]:
+        requests: list[FetchRequest] = []
+        paths = self.config.get("discovery_paths") or ["/on-special"]
+        for entry in paths:
+            if isinstance(entry, dict):
+                path = str(entry["path"])
+                kind = str(entry.get("kind") or "specials")
+                hint = entry.get("canonical_hint")
+            else:
+                path = str(entry)
+                kind = "specials"
+                hint = None
+            url = urljoin(self.base_url + "/", path.lstrip("/"))
+            requests.append(
+                FetchRequest(
+                    key=f"discovery:{path}",
+                    url=url,
+                    kind=kind,  # type: ignore[arg-type]
+                    canonical_hint=hint,
+                )
+            )
+        if self.config.get("enable_search"):
+            for entry in self.config.get("search_queries") or []:
+                if isinstance(entry, dict):
+                    slug = str(entry.get("slug") or entry.get("query") or "").strip()
+                    query = str(entry.get("query") or slug)
+                else:
+                    query = str(entry)
+                    slug = re.sub(r"\W+", "-", query.strip().lower()).strip("-")
+                if not slug or not query:
+                    continue
+                requests.append(
+                    FetchRequest(
+                        key=f"search:{slug}",
+                        url=f"{self.base_url}/search/products?q={quote_plus(query)}",
+                        kind="search",
+                        canonical_hint=slug,
+                    )
+                )
+        for mapped in context.mapped_skus:
+            if mapped.product_url:
+                requests.append(
+                    FetchRequest(
+                        key=f"product:{mapped.external_sku}",
+                        url=mapped.product_url,
+                        kind="product",
+                        canonical_hint=mapped.canonical_slug,
+                    )
+                )
+        return requests
+
+    # ── parsing ────────────────────────────────────────────────────────────
+
+    def parse(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
+        if request.kind == "product":
+            return self._parse_product_page(response, request)
+        if request.kind in ("specials", "search", "category"):
+            return self._parse_listing(response, request)
+        raise ParseError(f"Coles adapter does not support request kind {request.kind!r}")
+
+    def _parse_listing(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
+        data = _extract_next_data(response.text)
+        props = _page_props(data)
+        search = props.get("searchResults")
+        if not isinstance(search, dict) or not isinstance(search.get("results"), list):
+            raise ParseError("Coles listing missing searchResults.results")
+        links = self._product_links(response.text, response.url or request.url)
+        offers: list[SourceOffer] = []
+        for item in search["results"]:
+            if not isinstance(item, dict) or item.get("_type") != "PRODUCT":
+                continue
+            offer = self._item_to_offer(
+                item,
+                response=response,
+                request=request,
+                product_url=links.get(str(item.get("id"))),
+            )
+            if offer is not None:
+                offers.append(offer)
+        return offers
+
+    def _parse_product_page(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
+        data = _extract_next_data(response.text)
+        props = _page_props(data)
+        item = props.get("product")
+        if not isinstance(item, dict):
+            raise ParseError("Coles product page missing props.pageProps.product")
+        offer = self._item_to_offer(
+            item,
+            response=response,
+            request=request,
+            product_url=response.url or request.url,
+            require_pricing=True,
+        )
+        if offer is None:
+            raise ParseError("Coles product page has no usable pricing")
+        return [offer]
+
+    @staticmethod
+    def _product_links(text: str, page_url: str) -> dict[str, str]:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(page_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else DEFAULT_BASE_URL
+        tree = HTMLParser(text)
+        links: dict[str, str] = {}
+        for anchor in tree.css("a[href]"):
+            href = anchor.attributes.get("href") or ""
+            match = _PRODUCT_ANCHOR_RE.search(href)
+            if match:
+                product_id = match.group(1)
+                links[product_id] = urljoin(origin + "/", href.split("?")[0].lstrip("/"))
+        return links
+
+    def _item_to_offer(
+        self,
+        item: dict[str, Any],
+        *,
+        response: RawResponse,
+        request: FetchRequest,
+        product_url: str | None,
+        require_pricing: bool = False,
+    ) -> SourceOffer | None:
+        product_id = item.get("id")
+        name = item.get("name")
+        pricing = item.get("pricing")
+        if product_id is None or not name or not isinstance(pricing, dict):
+            if require_pricing:
+                raise ParseError("Coles product missing id/name/pricing")
+            return None
+        price_cents = _to_cents(pricing.get("now"))
+        if price_cents is None:
+            if require_pricing:
+                raise ParseError("Coles product has no current price")
+            return None
+
+        was_cents = _to_cents(pricing.get("was")) if pricing.get("was") else None
+        regular_price_cents: int | None = None
+        if was_cents is not None and was_cents > price_cents:
+            regular_price_cents = was_cents
+        promotion_type = pricing.get("promotionType") or None
+        is_promotion = bool(promotion_type) or regular_price_cents is not None
+        offer_kind = "promotion" if is_promotion else "regular"
+
+        size_text = item.get("size")
+        pack_quantity, pack_unit = parse_pack_size(size_text)
+        if pack_quantity is None:
+            pack_quantity, pack_unit = parse_pack_size(item.get("description"))
+
+        unit_price_cents: Decimal | None = None
+        unit_price_measure: str | None = None
+        pricing_unit = pricing.get("unit") if isinstance(pricing.get("unit"), dict) else {}
+        if pricing_unit.get("price") is not None:
+            cents = _to_cents(pricing_unit.get("price"))
+            if cents is not None:
+                unit_price_cents = Decimal(cents)
+        comparable = pricing.get("comparable")
+        if isinstance(comparable, str):
+            match = _COMPARABLE_RE.search(comparable)
+            if match:
+                if unit_price_cents is None:
+                    cents = _to_cents(match.group(1))
+                    if cents is not None:
+                        unit_price_cents = Decimal(cents)
+                unit_price_measure = match.group(2).strip()
+        if unit_price_measure is None and pricing_unit:
+            qty = pricing_unit.get("ofMeasureQuantity")
+            units = pricing_unit.get("ofMeasureUnits")
+            if qty and units:
+                unit_price_measure = f"{qty}{units}"
+
+        multi = pricing.get("multiBuyPromotion")
+        multibuy_quantity: int | None = None
+        multibuy_total_cents: int | None = None
+        if isinstance(multi, dict):
+            qty_value = multi.get("minQuantity") or multi.get("quantity")
+            try:
+                qty_int = int(qty_value) if qty_value is not None else None
+            except (TypeError, ValueError):
+                qty_int = None
+            if qty_int and qty_int > 0:
+                total_price_cents: int | None = None
+                if multi.get("reward") is not None:
+                    reward_cents = _to_cents(multi.get("reward"))
+                    if reward_cents is not None:
+                        total_price_cents = reward_cents * qty_int
+                elif multi.get("price") is not None:
+                    total_price_cents = _to_cents(multi.get("price"))
+                if total_price_cents is not None:
+                    multibuy_quantity = qty_int
+                    multibuy_total_cents = total_price_cents
+
+        availability_raw = item.get("availability")
+        if availability_raw is True:
+            availability = "in_stock"
+        elif availability_raw is False:
+            availability = "unavailable"
+        else:
+            status_text = str(item.get("availabilityStatus") or "").lower()
+            if any(word in status_text for word in ("unavail", "out of stock", "sold out")):
+                availability = "unavailable"
+            elif status_text:
+                availability = "in_stock"
+            else:
+                availability = "unknown"
+
+        category_path = None
+        heirs = item.get("onlineHeirs") or []
+        if heirs and isinstance(heirs[0], dict):
+            parts = [
+                heirs[0].get("subCategory"),
+                heirs[0].get("category"),
+                heirs[0].get("aisle"),
+            ]
+            category_path = " > ".join(str(p) for p in parts if p) or None
+
+        image_url = None
+        image_uris = item.get("imageUris") or []
+        if image_uris and isinstance(image_uris[0], dict):
+            uri = image_uris[0].get("uri")
+            if isinstance(uri, str) and uri.startswith("http"):
+                image_url = uri
+
+        attributes: dict[str, Any] = {}
+        if item.get("description"):
+            attributes["description"] = item["description"]
+        if pricing.get("saveStatement"):
+            attributes["save_statement"] = pricing["saveStatement"]
+        if pricing.get("comparable"):
+            attributes["comparable"] = pricing["comparable"]
+
+        return SourceOffer(
+            retailer_id="coles",
+            external_sku=str(product_id),
+            name=str(name),
+            brand=str(item["brand"]) if item.get("brand") else None,
+            size_text=str(size_text) if size_text else None,
+            pack_quantity=pack_quantity,
+            pack_unit=pack_unit,  # type: ignore[arg-type]
+            category_path=category_path,
+            price_cents=price_cents,
+            regular_price_cents=regular_price_cents,
+            offer_kind=offer_kind,  # type: ignore[arg-type]
+            promotion_type=str(promotion_type) if promotion_type else None,
+            promotion_label=(
+                str(pricing.get("priceDescription"))
+                if pricing.get("priceDescription")
+                else (str(pricing.get("saveStatement")) if pricing.get("saveStatement") else None)
+            ),
+            availability=availability,  # type: ignore[arg-type]
+            multibuy_quantity=multibuy_quantity,
+            multibuy_total_cents=multibuy_total_cents,
+            retailer_store_id=str(self.store_id) if self.store_id else None,
+            store_context=self.store_context,  # type: ignore[arg-type]
+            product_url=product_url,
+            image_url=image_url,
+            unit_price_cents=unit_price_cents,
+            unit_price_measure=unit_price_measure,
+            gtin=str(item["gtin"]) if item.get("gtin") else None,
+            attributes=attributes,
+            canonical_hint=request.canonical_hint,
+        )
