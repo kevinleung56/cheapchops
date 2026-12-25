@@ -1,0 +1,468 @@
+{
+  "probe": "phase0",
+  "generated_at": "2026-12-25T22:58:45.969050+00:00",
+  "delay_seconds": 1.5,
+  "method": "plain HTTP GET, polite delay, personal-use risk posture, no challenge bypass",
+  "checks": [
+    {
+      "name": "coles_robots",
+      "url": "https://www.coles.com.au/robots.txt",
+      "status": 200,
+      "bytes": 1561,
+      "content_type": "text/plain;charset=iso-8859-1",
+      "fetched_at": "2026-12-25T22:58:32.000310+00:00",
+      "challenge": false,
+      "error": null,
+      "notes": [
+        "User-agent: *\r\n\r\nDisallow: /content/dam/coles/excel/*\r\nDisallow: /new\r\nDisallow: /search/\r\nDisallow: /checkout/*\r\nDisallow: /order-confirmation/*\r\nDisallow: /auth/*\r\nDisallow: /*/*/*/on-special*\r\nDisallow: /*/*/*/half-price-specials*\r\nDisallow: /brand/*\r\nDisallow: /citrus-preview/*\r\nDisallow: /preview-iframe/*\r\nDisallow: /server-error/*\r\nDisallow: /images/*\r\nDisallow: /logout*\r\nDisallow: /test-page*\r\nDisallow: /*/*/*/test-page*\r\nDisallow: /remote-spa-xf/*\r\nDisallow: /3ds-callback/*\r\nDisallow: /a"
+      ],
+      "robots_text": "User-agent: *\r\n\r\nDisallow: /content/dam/coles/excel/*\r\nDisallow: /new\r\nDisallow: /search/\r\nDisallow: /checkout/*\r\nDisallow: /order-confirmation/*\r\nDisallow: /auth/*\r\nDisallow: /*/*/*/on-special*\r\nDisallow: /*/*/*/half-price-specials*\r\nDisallow: /brand/*\r\nDisallow: /citrus-preview/*\r\nDisallow: /preview-iframe/*\r\nDisallow: /server-error/*\r\nDisallow: /images/*\r\nDisallow: /logout*\r\nDisallow: /test-page*\r\nDisallow: /*/*/*/test-page*\r\nDisallow: /remote-spa-xf/*\r\nDisallow: /3ds-callback/*\r\nDisallow: /about/coles-app/download?*\r\nDisallow: /about/test-page*\r\nDisallow: /help/search*\r\nDisallow: *?cid=cdc_edm*\r\nDisallow: *?CID=CDC_eDM*\r\nDisallow: *?CID=CDC_EDM*\r\nDisallow: *?cid=Lasoo*\r\nDisallow: *?cid=digicat*\r\nDisallow: *?cid=lasoo_catalogue*\r\nDisallow: *?pid=*\r\nDisallow: *?utm_source*\r\nAllow: /on-special?filter_Special=halfprice\r\nDisallow: *?filter_Special=*\r\nDisallow: *?filter_ingredients_fruit=*\r\nDisallow: *?fm=*\r\nAllow: *?pid=homepage_catnav_footy-finals*\r\nAllow: *?cid=col_cpc*\r\nDisallow: /product/*$\r\nAllow: /product/*-*\r\nDisallow: /store-locator/\r\nDisallow: /lists/\r\nDisallow: /account/\r\nDisallow: /stores/storedetail\r\n\r\n\r\nUser-agent: AdsBot-Google\r\n\r\nDisallow:\r\n\r\n# Sitemaps\r\nSitemap: https://www.coles.com.au/cusp-sitemap.xml\r\nSitemap: https://www.coles.com.au/sitemap/sitemap-index-products.xml\r\nSitemap: https://www.coles.com.au/sitemap/sitemap-brands.xml\r\nSitemap: https://www.coles.com.au/sitemap/sitemap-specials.xml\r\nSitemap: https://www.coles.com.au/sitemap/sitemap-categories.xml\r"
+    },
+    {
+      "name": "coles_on_special",
+      "url": "https://www.coles.com.au/on-special",
+      "status": 200,
+      "bytes": 757312,
+      "content_type": "text/html; charset=utf-8",
+      "fetched_at": "2026-12-25T22:58:34.118090+00:00",
+      "challenge": false,
+      "error": null,
+      "has_next_data": true,
+      "notes": [],
+      "product_links": [
+        "https://www.coles.com.au/product/coles-strawberries-250g-5191256",
+        "https://www.coles.com.au/product/coles-strawberries-250g-5191256",
+        "https://www.coles.com.au/product/coca-cola-classic-soft-drink-multipack-cans-375ml-24-pack-7365777",
+        "https://www.coles.com.au/product/coca-cola-classic-soft-drink-multipack-cans-375ml-24-pack-7365777",
+        "https://www.coles.com.au/product/coca-cola-zero-sugar-soft-drink-multipack-bottles-300ml-300ml-1492374",
+        "https://www.coles.com.au/product/coca-cola-zero-sugar-soft-drink-multipack-bottles-300ml-300ml-1492374",
+        "https://www.coles.com.au/product/coca-cola-zero-sugar-coke-10x375ml-375ml-2993739",
+        "https://www.coles.com.au/product/coca-cola-zero-sugar-coke-10x375ml-375ml-2993739",
+        "https://www.coles.com.au/product/coca-cola-classic-soft-drink-multipack-mini-bottles-300ml-12-pack-7910342",
+        "https://www.coles.com.au/product/coca-cola-classic-soft-drink-multipack-mini-bottles-300ml-12-pack-7910342"
+      ]
+    },
+    {
+      "name": "coles_product_page",
+      "url": "https://www.coles.com.au/product/coles-strawberries-250g-5191256",
+      "status": 200,
+      "bytes": 589477,
+      "content_type": "text/html; charset=utf-8",
+      "fetched_at": "2026-12-25T22:58:35.987536+00:00",
+      "challenge": false,
+      "error": null,
+      "has_next_data": true,
+      "notes": [],
+      "product_links": [
+        "https://www.coles.com.au/product/fresh-strawberries-medium-500g-4481909",
+        "https://www.coles.com.au/product/fresh-strawberries-medium-500g-4481909"
+      ]
+    },
+    {
+      "name": "coles_search_mangoes",
+      "url": "https://www.coles.com.au/search/products?q=mangoes",
+      "status": 200,
+      "bytes": 678320,
+      "content_type": "text/html; charset=utf-8",
+      "fetched_at": "2026-12-25T22:58:38.242308+00:00",
+      "challenge": false,
+      "error": null,
+      "has_next_data": true,
+      "notes": [],
+      "product_links": [
+        "https://www.coles.com.au/product/coles-kensington-pride-mangoes-medium-1-each-409772",
+        "https://www.coles.com.au/product/coles-kensington-pride-mangoes-medium-1-each-409772",
+        "https://www.coles.com.au/product/bundaberg-brewed-drink-tropical-4x375ml-1.5l-3038994",
+        "https://www.coles.com.au/product/bundaberg-brewed-drink-tropical-4x375ml-1.5l-3038994",
+        "https://www.coles.com.au/product/delicious-destination-mango-sticky-rice-tray-230g-8874890",
+        "https://www.coles.com.au/product/delicious-destination-mango-sticky-rice-tray-230g-8874890",
+        "https://www.coles.com.au/product/coles-honey-gold-mangoes-medium-1-each-4965122",
+        "https://www.coles.com.au/product/coles-honey-gold-mangoes-medium-1-each-4965122",
+        "https://www.coles.com.au/product/coles-r2e2-mangoes-1-each-5604356",
+        "https://www.coles.com.au/product/coles-r2e2-mangoes-1-each-5604356"
+      ]
+    },
+    {
+      "name": "aldi_robots",
+      "url": "https://www.aldi.com.au/robots.txt",
+      "status": 200,
+      "bytes": 973,
+      "content_type": "text/plain",
+      "fetched_at": "2026-12-25T22:58:39.907160+00:00",
+      "challenge": false,
+      "error": null,
+      "notes": [
+        "# For all robots\nUser-agent: *\n\n# Block access to specific groups of pages\nDisallow: /results$\nDisallow: /results?\nDisallow: /brands$\nDisallow: /brands?\nDisallow: /tools\n\n# Allow search crawlers to discover the sitemap\nSitemap: https://www.aldi.com.au/sitemap_categories.xml\nSitemap: https://www.aldi.com.au/sitemap.xml\nSitemap: https://www.aldi.com.au/sitemap_stores.xml\nUser-Agent: GPTBot\nAllow: /\nUser-Agent: ChatGPT-User\nAllow: /\nUser-Agent: OAI-SearchBot\nAllow: /\nUser-Agent: Google-Extended\nAll"
+      ],
+      "robots_text": "# For all robots\nUser-agent: *\n\n# Block access to specific groups of pages\nDisallow: /results$\nDisallow: /results?\nDisallow: /brands$\nDisallow: /brands?\nDisallow: /tools\n\n# Allow search crawlers to discover the sitemap\nSitemap: https://www.aldi.com.au/sitemap_categories.xml\nSitemap: https://www.aldi.com.au/sitemap.xml\nSitemap: https://www.aldi.com.au/sitemap_stores.xml\nUser-Agent: GPTBot\nAllow: /\nUser-Agent: ChatGPT-User\nAllow: /\nUser-Agent: OAI-SearchBot\nAllow: /\nUser-Agent: Google-Extended\nAllow: /\nUser-Agent: Cohere-Ai\nAllow: /\nUser-Agent: OmgiliBot\nAllow: /\nUser-Agent: Omgili\nAllow: /\nUser-Agent: Claude-Web\nAllow: /\nUser-Agent: ClaudeBot\nAllow: /\nUser-Agent: PerplexityBot\nAllow: /\nUser-agent: CCBot\nAllow: /\nUser-agent: anthropic-ai\nAllow: /\nUser-agent: applebot-extended\nAllow: /\n\n# Block CazoodleBot as it does not present correct accept content headers\nUser-agent: CazoodleBot\nDisallow: /\n\n# Block MJ12bot as it is just noise\nUser-agent: MJ12bot\nDisallow: /"
+    },
+    {
+      "name": "aldi_category_fruits_vegetables",
+      "url": "https://www.aldi.com.au/products/fruits-vegetables/k/950000000",
+      "status": 200,
+      "bytes": 705514,
+      "content_type": "text/html;charset=utf-8",
+      "fetched_at": "2026-12-25T22:58:41.908046+00:00",
+      "challenge": false,
+      "error": null,
+      "tiles": 30,
+      "product_page": false,
+      "notes": [],
+      "product_links": [
+        "https://www.aldi.com.au/product/no-brand-lemon-each-000000000000364043",
+        "https://www.aldi.com.au/product/produce-branded-red-seedless-grapes-per-kg-000000000000364044",
+        "https://www.aldi.com.au/product/no-brand-strawberries-250g-000000000000364045",
+        "https://www.aldi.com.au/product/no-brand-garlic-3-pack-000000000000380071",
+        "https://www.aldi.com.au/product/no-brand-garlic-per-kg-000000000000380072",
+        "https://www.aldi.com.au/product/no-brand-ginger-per-kg-000000000000380075",
+        "https://www.aldi.com.au/product/no-brand-gold-sweet-potatoes-per-kg-000000000000380080",
+        "https://www.aldi.com.au/product/no-brand-gourmet-tomatoes-500g-000000000000380083",
+        "https://www.aldi.com.au/product/no-brand-gourmet-tomatoes-per-kg-000000000000380084",
+        "https://www.aldi.com.au/product/no-brand-granny-smith-apples-1kg-000000000000380085"
+      ]
+    },
+    {
+      "name": "aldi_product_page",
+      "url": "https://www.aldi.com.au/product/no-brand-lemon-each-000000000000364043",
+      "status": 200,
+      "bytes": 550376,
+      "content_type": "text/html;charset=utf-8",
+      "fetched_at": "2026-12-25T22:58:43.871384+00:00",
+      "challenge": false,
+      "error": null,
+      "tiles": 0,
+      "product_page": true,
+      "notes": [
+        "product page with price"
+      ],
+      "product_links": []
+    },
+    {
+      "name": "aldi_search_mangoes",
+      "url": "https://www.aldi.com.au/results?query=mangoes",
+      "status": 200,
+      "bytes": 739826,
+      "content_type": "text/html;charset=utf-8",
+      "fetched_at": "2026-12-25T22:58:45.948211+00:00",
+      "challenge": false,
+      "error": null,
+      "tiles": 30,
+      "product_page": false,
+      "notes": [],
+      "product_links": [
+        "https://www.aldi.com.au/product/haribo-mega-roulette-45g-000000000000173130",
+        "https://www.aldi.com.au/product/lambertz-german-holiday-selection-500g-000000000000177170",
+        "https://www.aldi.com.au/product/toffifee-toffifee-3-pack-375g-000000000000194351",
+        "https://www.aldi.com.au/product/oh-so-natural-organic-organic-extra-virgin-olive-oil-500ml-000000000000199822",
+        "https://www.aldi.com.au/product/pure-vita-sunflower-oil-1l-000000000000200347",
+        "https://www.aldi.com.au/product/bon-appetit-chocolate-chip-brioche-milk-rolls-8-pack-280g-000000000000200998",
+        "https://www.aldi.com.au/product/deli-originals-spanish-stuffed-green-olives-450g-000000000000210837",
+        "https://www.aldi.com.au/product/corale-baked-beans-in-tomato-sauce-420g-000000000000261610",
+        "https://www.aldi.com.au/product/brookdale-pure-maple-syrup-250ml-000000000000261631",
+        "https://www.aldi.com.au/product/bon-appetit-pains-au-chocolat-6-pack-270g-000000000000262056"
+      ]
+    }
+  ],
+  "coverage": {
+    "note": "Keyword title match from probe pages only; not a full mapping/coverage guarantee.",
+    "counts": {
+      "canonical_items": 24,
+      "coles_items_found": 12,
+      "aldi_items_found": 10,
+      "both": 7
+    },
+    "items": [
+      {
+        "slug": "mangoes",
+        "name": "Mangoes",
+        "coles_titles": [
+          "Mango Sticky Rice Tray",
+          "Mango",
+          "Dried Mango",
+          "Frozen Fruit Diced Mango",
+          "Greek Style Mango Frozen Yoghurt Tub"
+        ],
+        "aldi_titles": [
+          "Honey Gold Mango Each",
+          "Kensington Pride Mango 4 Pack",
+          "Kensington Pride Mango Each"
+        ],
+        "coles_found": true,
+        "aldi_found": true,
+        "both": true
+      },
+      {
+        "slug": "strawberries",
+        "name": "Strawberries",
+        "coles_titles": [
+          "Strawberries",
+          "Mango Peach Apple Strawberry Juice"
+        ],
+        "aldi_titles": [
+          "Strawberries 250g"
+        ],
+        "coles_found": true,
+        "aldi_found": true,
+        "both": true
+      },
+      {
+        "slug": "cucumbers",
+        "name": "Continental cucumbers",
+        "coles_titles": [
+          "Cucumbers Continental Loose"
+        ],
+        "aldi_titles": [
+          "Lebanese Cucumbers 600g",
+          "Lebanese Cucumbers per kg"
+        ],
+        "coles_found": true,
+        "aldi_found": true,
+        "both": true
+      },
+      {
+        "slug": "truss-tomatoes",
+        "name": "Truss tomatoes",
+        "coles_titles": [
+          "Cocktail Truss Tomatoes",
+          "Tomatoes Greenhouse Truss",
+          "Vine Ripened Tomatoes",
+          "Mini Tomatoes"
+        ],
+        "aldi_titles": [
+          "Gourmet Tomatoes 500g",
+          "Gourmet Tomatoes per kg",
+          "Italian Diced Tomatoes 400g"
+        ],
+        "coles_found": true,
+        "aldi_found": true,
+        "both": true
+      },
+      {
+        "slug": "baby-cos-lettuce",
+        "name": "Baby cos lettuce hearts",
+        "coles_titles": [
+          "Lettuce Cos Baby Hearts",
+          "Lettuce Baby Rocket"
+        ],
+        "aldi_titles": [
+          "Iceberg Bagged Lettuce Each"
+        ],
+        "coles_found": true,
+        "aldi_found": true,
+        "both": true
+      },
+      {
+        "slug": "brown-onions",
+        "name": "Brown onions",
+        "coles_titles": [
+          "Brown Onions"
+        ],
+        "aldi_titles": [],
+        "coles_found": true,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "carisma-potatoes",
+        "name": "Carisma potatoes",
+        "coles_titles": [
+          "Carisma Washed Potatoes"
+        ],
+        "aldi_titles": [
+          "Gold Sweet Potatoes per kg",
+          "Microwave Potatoes 500g"
+        ],
+        "coles_found": true,
+        "aldi_found": true,
+        "both": true
+      },
+      {
+        "slug": "kent-pumpkin",
+        "name": "Kent pumpkin",
+        "coles_titles": [
+          "Kent Pumpkin Cut"
+        ],
+        "aldi_titles": [],
+        "coles_found": true,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "eggplant",
+        "name": "Eggplant",
+        "coles_titles": [],
+        "aldi_titles": [],
+        "coles_found": false,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "yellow-nectarines",
+        "name": "Yellow nectarines",
+        "coles_titles": [
+          "Yellow Nectarines",
+          "White Nectarines"
+        ],
+        "aldi_titles": [],
+        "coles_found": true,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "hass-avocado",
+        "name": "Hass avocados",
+        "coles_titles": [],
+        "aldi_titles": [
+          "Hass Avocado Each",
+          "Hass Avocados 5 Pack"
+        ],
+        "coles_found": false,
+        "aldi_found": true,
+        "both": false
+      },
+      {
+        "slug": "sweet-corn",
+        "name": "Sweet corn",
+        "coles_titles": [],
+        "aldi_titles": [],
+        "coles_found": false,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "zucchini",
+        "name": "Zucchini",
+        "coles_titles": [],
+        "aldi_titles": [],
+        "coles_found": false,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "chicken-thigh",
+        "name": "Chicken thigh fillets",
+        "coles_titles": [],
+        "aldi_titles": [],
+        "coles_found": false,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "eggs",
+        "name": "Free range eggs",
+        "coles_titles": [],
+        "aldi_titles": [],
+        "coles_found": false,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "greek-yoghurt",
+        "name": "Greek yoghurt",
+        "coles_titles": [
+          "Protein Greek Yoghurt Drink Mango"
+        ],
+        "aldi_titles": [],
+        "coles_found": true,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "mozzarella",
+        "name": "Mozzarella",
+        "coles_titles": [],
+        "aldi_titles": [],
+        "coles_found": false,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "sourdough",
+        "name": "Sourdough loaf",
+        "coles_titles": [],
+        "aldi_titles": [],
+        "coles_found": false,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "olive-oil",
+        "name": "Extra virgin olive oil",
+        "coles_titles": [],
+        "aldi_titles": [
+          "Organic Extra Virgin Olive Oil 500ml"
+        ],
+        "coles_found": false,
+        "aldi_found": true,
+        "both": false
+      },
+      {
+        "slug": "jasmine-rice",
+        "name": "Jasmine rice",
+        "coles_titles": [
+          "Mango Sticky Rice Tray"
+        ],
+        "aldi_titles": [
+          "Jasmine Rice 1kg",
+          "Basmati Rice 1kg",
+          "Long Grain Rice 2kg"
+        ],
+        "coles_found": true,
+        "aldi_found": true,
+        "both": true
+      },
+      {
+        "slug": "diced-tomatoes",
+        "name": "Diced tomatoes",
+        "coles_titles": [],
+        "aldi_titles": [
+          "Italian Diced Tomatoes 400g"
+        ],
+        "coles_found": false,
+        "aldi_found": true,
+        "both": false
+      },
+      {
+        "slug": "black-beans",
+        "name": "Black beans",
+        "coles_titles": [],
+        "aldi_titles": [],
+        "coles_found": false,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "mini-tortillas",
+        "name": "Mini tortillas",
+        "coles_titles": [],
+        "aldi_titles": [],
+        "coles_found": false,
+        "aldi_found": false,
+        "both": false
+      },
+      {
+        "slug": "pasta-spirals",
+        "name": "Pasta spirals",
+        "coles_titles": [
+          "Creamy Basil Pasta Salad"
+        ],
+        "aldi_titles": [],
+        "coles_found": true,
+        "aldi_found": false,
+        "both": false
+      }
+    ]
+  },
+  "discovered_product_urls": {
+    "coles": [
+      "https://www.coles.com.au/product/coles-strawberries-250g-5191256",
+      "https://www.coles.com.au/product/coles-strawberries-250g-5191256",
+      "https://www.coles.com.au/product/coca-cola-classic-soft-drink-multipack-cans-375ml-24-pack-7365777"
+    ],
+    "aldi": [
+      "https://www.aldi.com.au/product/no-brand-lemon-each-000000000000364043",
+      "https://www.aldi.com.au/product/produce-branded-red-seedless-grapes-per-kg-000000000000364044",
+      "https://www.aldi.com.au/product/no-brand-strawberries-250g-000000000000364045"
+    ]
+  }
+}
