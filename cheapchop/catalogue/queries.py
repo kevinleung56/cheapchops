@@ -1,0 +1,481 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Sequence
+from uuid import UUID
+
+from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import Session
+
+from cheapchop.models import (
+    CanonicalItem,
+    CurrentPrice,
+    Location,
+    PriceObservation,
+    Retailer,
+    RetailerSku,
+    SkuMatch,
+    SourceHealth,
+)
+from cheapchop.settings import Settings
+
+from .freshness import compute_freshness
+
+RETAILER_ORDER = {"coles": 0, "aldi": 1, "woolworths": 2, "iga": 3}
+
+
+def _retailer_rank(retailer_id: str) -> int:
+    return RETAILER_ORDER.get(retailer_id, 99)
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _as_uuid(value: UUID | str | None) -> UUID | None:
+    if value is None:
+        return None
+    return value if isinstance(value, UUID) else UUID(str(value))
+
+
+@dataclass(frozen=True)
+class ItemView:
+    id: UUID
+    slug: str
+    name: str
+    category: str
+    default_unit: str
+    search_terms: list[str]
+    active: bool
+
+
+@dataclass(frozen=True)
+class OfferView:
+    public_id: str
+    retailer_id: str
+    retailer_name: str
+    sku_id: UUID
+    name: str
+    brand: str | None
+    size_text: str | None
+    product_url: str | None
+    image_url: str | None
+    pack_quantity: Decimal | None
+    pack_unit: str | None
+    base_quantity: Decimal
+    base_unit: str
+    location_id: UUID
+    location_name: str
+    price_cents: int
+    regular_price_cents: int | None
+    unit_price_cents: float
+    currency: str
+    offer_kind: str
+    promotion_type: str | None
+    promotion_label: str | None
+    valid_from: date | None
+    valid_until: date | None
+    availability: str
+    multibuy_quantity: int | None
+    multibuy_total_cents: int | None
+    retailer_store_id: str | None
+    store_context: str
+    source_type: str
+    observed_at: datetime
+    last_checked_at: datetime
+    freshness: str
+    is_stale: bool
+    raw_document_id: UUID | None
+    run_id: UUID | None
+
+
+@dataclass(frozen=True)
+class ItemPrices:
+    item: ItemView
+    offers: list[OfferView]
+
+
+@dataclass(frozen=True)
+class ItemComparison:
+    item: ItemView
+    offers: list[OfferView]
+    cheapest: OfferView | None
+
+
+@dataclass(frozen=True)
+class ProductPriceView:
+    location_id: UUID
+    location_name: str
+    price_cents: int
+    regular_price_cents: int | None
+    currency: str
+    offer_kind: str
+    promotion_type: str | None
+    promotion_label: str | None
+    valid_from: date | None
+    valid_until: date | None
+    availability: str
+    multibuy_quantity: int | None
+    multibuy_total_cents: int | None
+    retailer_store_id: str | None
+    store_context: str
+    source_type: str
+    observed_at: datetime
+    last_checked_at: datetime
+    freshness: str
+    is_stale: bool
+    raw_document_id: UUID | None
+    run_id: UUID | None
+
+
+@dataclass(frozen=True)
+class ProductDetail:
+    public_id: str
+    retailer_id: str
+    retailer_name: str
+    external_sku: str
+    name: str
+    brand: str | None
+    size_text: str | None
+    pack_quantity: Decimal | None
+    pack_unit: str | None
+    product_url: str | None
+    image_url: str | None
+    gtin: str | None
+    active: bool
+    current: ProductPriceView | None
+
+
+def _item_view(item: CanonicalItem) -> ItemView:
+    return ItemView(
+        id=item.id,
+        slug=item.slug,
+        name=item.name,
+        category=item.category,
+        default_unit=item.default_unit,
+        search_terms=list(item.search_terms or []),
+        active=item.active,
+    )
+
+
+def _health_windows(session: Session) -> dict[tuple[str, str], int | None]:
+    rows = session.execute(
+        select(SourceHealth.source_id, SourceHealth.retailer_id, SourceHealth.stale_after_minutes)
+    ).all()
+    return {(row[0], row[1]): row[2] for row in rows}
+
+
+def _freshness_for(
+    *,
+    source_type: str,
+    availability: str,
+    observed_at: datetime,
+    last_checked_at: datetime,
+    valid_until: date | None,
+    now: datetime,
+    retailer_id: str,
+    health: dict[tuple[str, str], int | None],
+    settings: Settings,
+) -> str:
+    if source_type == "manual":
+        window = None
+    else:
+        window = health.get((retailer_id, retailer_id))
+        if window is None:
+            window = settings.stale_after_minutes
+    return compute_freshness(
+        source_type=source_type,
+        availability=availability,
+        observed_at=observed_at,
+        last_checked_at=last_checked_at,
+        valid_until=valid_until,
+        now=now,
+        source_stale_minutes=window,
+        manual_freshness_days=settings.manual_freshness_days,
+        timezone_name=settings.schedule_timezone,
+    )
+
+
+def _offer_sort_key(offer: OfferView) -> tuple:
+    return (
+        offer.unit_price_cents,
+        offer.price_cents,
+        _retailer_rank(offer.retailer_id),
+        offer.public_id,
+    )
+
+
+def list_items(session: Session, *, category: str | None = None, q: str | None = None) -> list[ItemView]:
+    stmt = select(CanonicalItem).where(CanonicalItem.active.is_(True))
+    if category:
+        stmt = stmt.where(CanonicalItem.category == category)
+    if q:
+        pattern = f"%{q}%"
+        stmt = stmt.where(
+            or_(CanonicalItem.name.ilike(pattern), CanonicalItem.slug.ilike(pattern))
+        )
+    stmt = stmt.order_by(CanonicalItem.category, CanonicalItem.name)
+    return [_item_view(item) for item in session.scalars(stmt).all()]
+
+
+def get_item_prices(
+    session: Session,
+    slug: str,
+    *,
+    location_id: UUID | str | None = None,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> ItemPrices | None:
+    settings = settings or Settings()
+    now = _aware(now or datetime.now(timezone.utc))
+    location_uuid = _as_uuid(location_id)
+    item = session.scalars(
+        select(CanonicalItem).where(
+            CanonicalItem.slug == slug, CanonicalItem.active.is_(True)
+        )
+    ).first()
+    if item is None:
+        return None
+
+    stmt = (
+        select(SkuMatch, RetailerSku, Retailer, CurrentPrice, Location, PriceObservation.raw_document_id)
+        .join(RetailerSku, SkuMatch.retailer_sku_id == RetailerSku.id)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+        .join(Location, Location.id == CurrentPrice.location_id)
+        .join(PriceObservation, PriceObservation.id == CurrentPrice.last_observation_id)
+        .where(
+            SkuMatch.canonical_item_id == item.id,
+            SkuMatch.active.is_(True),
+            SkuMatch.base_unit == item.default_unit,
+            RetailerSku.active.is_(True),
+            Retailer.active.is_(True),
+        )
+    )
+    if location_uuid is not None:
+        stmt = stmt.where(CurrentPrice.location_id == location_uuid)
+    else:
+        stmt = stmt.where(Location.is_default.is_(True))
+
+    health = _health_windows(session)
+    offers: list[OfferView] = []
+    for match, sku, retailer, cp, location, raw_document_id in session.execute(stmt).all():
+        freshness = _freshness_for(
+            source_type=cp.source_type,
+            availability=cp.availability,
+            observed_at=cp.observed_at,
+            last_checked_at=cp.last_checked_at,
+            valid_until=cp.valid_until,
+            now=now,
+            retailer_id=retailer.id,
+            health=health,
+            settings=settings,
+        )
+        unit_price = float(
+            (Decimal(cp.current_price_cents) / match.base_quantity).quantize(Decimal("0.0001"))
+        )
+        offers.append(
+            OfferView(
+                public_id=sku.public_id,
+                retailer_id=retailer.id,
+                retailer_name=retailer.name,
+                sku_id=sku.id,
+                name=sku.name,
+                brand=sku.brand,
+                size_text=sku.size_text,
+                product_url=sku.product_url,
+                image_url=sku.image_url,
+                pack_quantity=sku.pack_quantity,
+                pack_unit=sku.pack_unit,
+                base_quantity=match.base_quantity,
+                base_unit=match.base_unit,
+                location_id=location.id,
+                location_name=location.name,
+                price_cents=cp.current_price_cents,
+                regular_price_cents=cp.regular_price_cents,
+                unit_price_cents=unit_price,
+                currency=cp.currency,
+                offer_kind=cp.offer_kind,
+                promotion_type=cp.promotion_type,
+                promotion_label=cp.promotion_label,
+                valid_from=cp.valid_from,
+                valid_until=cp.valid_until,
+                availability=cp.availability,
+                multibuy_quantity=cp.multibuy_quantity,
+                multibuy_total_cents=cp.multibuy_total_cents,
+                retailer_store_id=cp.retailer_store_id,
+                store_context=cp.store_context,
+                source_type=cp.source_type,
+                observed_at=cp.observed_at,
+                last_checked_at=cp.last_checked_at,
+                freshness=freshness,
+                is_stale=freshness != "fresh",
+                raw_document_id=raw_document_id,
+                run_id=cp.last_run_id,
+            )
+        )
+
+    offers.sort(key=_offer_sort_key)
+    return ItemPrices(item=_item_view(item), offers=offers)
+
+
+def compare_items(
+    session: Session,
+    slugs: Sequence[str],
+    *,
+    include_stale: bool = False,
+    location_id: UUID | str | None = None,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> list[ItemComparison]:
+    settings = settings or Settings()
+    now = _aware(now or datetime.now(timezone.utc))
+    results: list[ItemComparison] = []
+    for slug in slugs:
+        prices = get_item_prices(
+            session,
+            slug,
+            location_id=location_id,
+            settings=settings,
+            now=now,
+        )
+        if prices is None:
+            continue
+        if include_stale:
+            visible = list(prices.offers)
+        else:
+            visible = [o for o in prices.offers if o.freshness in ("fresh", "unavailable")]
+        fresh = [o for o in prices.offers if o.freshness == "fresh"]
+        cheapest = min(fresh, key=_offer_sort_key) if fresh else None
+        results.append(ItemComparison(item=prices.item, offers=visible, cheapest=cheapest))
+    return results
+
+
+def parse_public_id(session: Session, public_id: str) -> tuple[str, str] | None:
+    retailer_ids = sorted(
+        session.scalars(select(Retailer.id)).all(), key=len, reverse=True
+    )
+    for retailer_id in retailer_ids:
+        prefix = f"{retailer_id}_"
+        if public_id.startswith(prefix):
+            return retailer_id, public_id[len(prefix) :]
+    return None
+
+
+def get_product(
+    session: Session,
+    public_id: str,
+    *,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> ProductDetail | None:
+    settings = settings or Settings()
+    now = _aware(now or datetime.now(timezone.utc))
+    parsed = parse_public_id(session, public_id)
+    if parsed is None:
+        return None
+    retailer_id, external_sku = parsed
+    row = session.execute(
+        select(RetailerSku, Retailer)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .where(
+            RetailerSku.retailer_id == retailer_id,
+            RetailerSku.external_sku == external_sku,
+        )
+    ).first()
+    if row is None:
+        return None
+    sku, retailer = row
+
+    location = session.scalars(
+        select(Location).where(Location.retailer_id == retailer_id, Location.is_default.is_(True))
+    ).first()
+    current = None
+    if location is not None:
+        cp = session.get(CurrentPrice, (sku.id, location.id))
+        if cp is not None:
+            freshness = _freshness_for(
+                source_type=cp.source_type,
+                availability=cp.availability,
+                observed_at=cp.observed_at,
+                last_checked_at=cp.last_checked_at,
+                valid_until=cp.valid_until,
+                now=now,
+                retailer_id=retailer_id,
+                health=_health_windows(session),
+                settings=settings,
+            )
+            current = ProductPriceView(
+                location_id=location.id,
+                location_name=location.name,
+                price_cents=cp.current_price_cents,
+                regular_price_cents=cp.regular_price_cents,
+                currency=cp.currency,
+                offer_kind=cp.offer_kind,
+                promotion_type=cp.promotion_type,
+                promotion_label=cp.promotion_label,
+                valid_from=cp.valid_from,
+                valid_until=cp.valid_until,
+                availability=cp.availability,
+                multibuy_quantity=cp.multibuy_quantity,
+                multibuy_total_cents=cp.multibuy_total_cents,
+                retailer_store_id=cp.retailer_store_id,
+                store_context=cp.store_context,
+                source_type=cp.source_type,
+                observed_at=cp.observed_at,
+                last_checked_at=cp.last_checked_at,
+                freshness=freshness,
+                is_stale=freshness != "fresh",
+                raw_document_id=cp.last_observation_id
+                and session.scalar(
+                    select(PriceObservation.raw_document_id).where(
+                        PriceObservation.id == cp.last_observation_id
+                    )
+                ),
+                run_id=cp.last_run_id,
+            )
+
+    return ProductDetail(
+        public_id=sku.public_id,
+        retailer_id=retailer.id,
+        retailer_name=retailer.name,
+        external_sku=sku.external_sku,
+        name=sku.name,
+        brand=sku.brand,
+        size_text=sku.size_text,
+        pack_quantity=sku.pack_quantity,
+        pack_unit=sku.pack_unit,
+        product_url=sku.product_url,
+        image_url=sku.image_url,
+        gtin=sku.gtin,
+        active=sku.active,
+        current=current,
+    )
+
+
+def search_products(
+    session: Session,
+    query: str,
+    *,
+    retailer_id: str | None = None,
+    limit: int = 50,
+) -> list[tuple[RetailerSku, Retailer]]:
+    pattern = f"%{query}%"
+    stmt = (
+        select(RetailerSku, Retailer)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .where(
+            RetailerSku.active.is_(True),
+            or_(
+                RetailerSku.name.ilike(pattern),
+                RetailerSku.brand.ilike(pattern),
+                RetailerSku.size_text.ilike(pattern),
+            ),
+        )
+    )
+    if retailer_id:
+        stmt = stmt.where(RetailerSku.retailer_id == retailer_id)
+    stmt = stmt.order_by(RetailerSku.retailer_id, RetailerSku.name).limit(limit)
+    return [(sku, retailer) for sku, retailer in session.execute(stmt).all()]

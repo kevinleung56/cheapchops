@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from cheapchop.models import (
+    CanonicalItem,
+    CurrentPrice,
+    Location,
+    PriceObservation,
+    Retailer,
+    RetailerSku,
+    SkuMatch,
+)
+
+NOW = datetime(2026, 12, 26, 2, 0, tzinfo=timezone.utc)  # 13:00 Sydney
+
+
+def ensure_retailer(session, retailer_id: str, name: str | None = None) -> Retailer:
+    retailer = session.get(Retailer, retailer_id)
+    if retailer is None:
+        retailer = Retailer(id=retailer_id, name=name or retailer_id.title())
+        session.add(retailer)
+        session.flush()
+    return retailer
+
+
+def ensure_default_location(session, retailer_id: str) -> Location:
+    ensure_retailer(session, retailer_id)
+    loc = session.scalars(
+        select(Location).where(
+            Location.retailer_id == retailer_id, Location.is_default.is_(True)
+        )
+    ).first()
+    if loc is None:
+        loc = Location(
+            retailer_id=retailer_id,
+            external_id="catalogue",
+            name="Catalogue — Sydney / online",
+            state="NSW",
+            is_default=True,
+        )
+        session.add(loc)
+        session.flush()
+    return loc
+
+
+def ensure_item(
+    session,
+    slug: str,
+    default_unit: str = "each",
+    category: str = "pantry",
+    name: str | None = None,
+) -> CanonicalItem:
+    item = session.scalars(select(CanonicalItem).where(CanonicalItem.slug == slug)).first()
+    if item is None:
+        item = CanonicalItem(
+            slug=slug,
+            name=name or slug.replace("-", " ").title(),
+            category=category,
+            default_unit=default_unit,
+            search_terms=[slug],
+        )
+        session.add(item)
+        session.flush()
+    return item
+
+
+def add_offer(
+    session,
+    *,
+    retailer_id: str,
+    external_sku: str,
+    name: str,
+    price_cents: int,
+    item_slug: str | None = None,
+    canonical_unit: str | None = None,
+    base_quantity: float | Decimal | None = None,
+    base_unit: str | None = None,
+    pack_quantity: float | Decimal | None = None,
+    pack_unit: str | None = None,
+    size_text: str | None = None,
+    product_url: str | None = None,
+    observed_at: datetime = NOW,
+    last_checked_at: datetime | None = None,
+    valid_until: date | None = None,
+    offer_kind: str = "regular",
+    source_type: str = "retailer_page",
+    availability: str = "in_stock",
+    match_active: bool = True,
+    match_source: str = "manual",
+    multibuy_quantity: int | None = None,
+    multibuy_total_cents: int | None = None,
+    retailer_store_id: str | None = None,
+    store_context: str = "catalogue",
+) -> tuple[RetailerSku, SkuMatch | None]:
+    ensure_retailer(session, retailer_id)
+    loc = ensure_default_location(session, retailer_id)
+    sku = RetailerSku(
+        retailer_id=retailer_id,
+        external_sku=external_sku,
+        name=name,
+        size_text=size_text,
+        pack_quantity=Decimal(str(pack_quantity)) if pack_quantity is not None else None,
+        pack_unit=pack_unit,
+        product_url=product_url,
+        first_seen_at=observed_at,
+        last_seen_at=observed_at,
+        attributes={},
+    )
+    session.add(sku)
+    session.flush()
+
+    match = None
+    if item_slug is not None:
+        unit = base_unit or canonical_unit or "each"
+        item = ensure_item(session, item_slug, default_unit=canonical_unit or unit)
+        match = SkuMatch(
+            canonical_item_id=item.id,
+            retailer_sku_id=sku.id,
+            base_quantity=Decimal(str(base_quantity if base_quantity is not None else 1)),
+            base_unit=unit,
+            match_source=match_source,
+            active=match_active,
+            suspended_reason=None if match_active else "pack_size_changed",
+            suspended_at=None if match_active else observed_at,
+        )
+        session.add(match)
+        session.flush()
+
+    obs = PriceObservation(
+        retailer_sku_id=sku.id,
+        location_id=loc.id,
+        parser_version=1,
+        source_type=source_type,
+        observed_at=observed_at,
+        price_cents=price_cents,
+        regular_price_cents=None,
+        currency="AUD",
+        offer_kind=offer_kind,
+        promotion_type="SPECIAL" if offer_kind == "promotion" else None,
+        valid_until=valid_until,
+        availability=availability,
+        multibuy_quantity=multibuy_quantity,
+        multibuy_total_cents=multibuy_total_cents,
+        retailer_store_id=retailer_store_id,
+        store_context=store_context,
+        attributes={},
+    )
+    session.add(obs)
+    session.flush()
+
+    checked = last_checked_at if last_checked_at is not None else observed_at
+    session.add(
+        CurrentPrice(
+            retailer_sku_id=sku.id,
+            location_id=loc.id,
+            last_observation_id=obs.id,
+            current_price_cents=price_cents,
+            regular_price_cents=None,
+            currency="AUD",
+            offer_kind=offer_kind,
+            promotion_type=obs.promotion_type,
+            valid_until=valid_until,
+            availability=availability,
+            multibuy_quantity=multibuy_quantity,
+            multibuy_total_cents=multibuy_total_cents,
+            retailer_store_id=retailer_store_id,
+            store_context=store_context,
+            source_type=source_type,
+            observed_at=observed_at,
+            last_checked_at=checked,
+            parser_version=1,
+        )
+    )
+    session.commit()
+    return sku, match
