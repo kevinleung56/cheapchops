@@ -3,7 +3,9 @@
 sources:
   coles:
     adapter: coles
-    enabled: true
+    # Phase 0 pass 1 (2026-12-26): Coles served a JS challenge. Enable after a
+    # later probe passes or if you explicitly accept using it in your environment.
+    enabled: false
     stale_after_minutes: 2160
     config:
       base_url: https://www.coles.com.au

@@ -37,6 +37,9 @@ include = ["cheapchop*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = [
+  "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
 markers = [
   "live: tests that hit live retailer pages (opt-in)",
 ]
