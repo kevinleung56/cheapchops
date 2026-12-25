@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://cheapchop:cheapchop@localhost:5432/cheapchop"
     raw_data_dir: Path = Path("data/raw")
     config_dir: Path = Path("config")
+    web_dir: Path = Path("web")
     schedule_timezone: str = "Australia/Sydney"
     stale_after_minutes: int = 36 * 60
     manual_freshness_days: int = 14
@@ -19,6 +20,9 @@ class Settings(BaseSettings):
     fetch_timeout_seconds: float = 30.0
     fetch_max_retries: int = 2
     api_token: str | None = None
+    # Comma-separated origins for a separately hosted PWA (e.g. https://cheapchop.pages.dev).
+    # Empty means same-origin only; no CORS headers are sent.
+    cors_origins: str = ""
     user_agent: str = (
         "cheapchop/0.1 (personal grocery catalogue; "
         "+https://github.com/kevinleung56/cheapchops)"
@@ -41,6 +45,10 @@ class Settings(BaseSettings):
     @property
     def manual_prices_path(self) -> Path:
         return self.config_dir / "manual_prices.yml"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [origin.strip().rstrip("/") for origin in self.cors_origins.split(",") if origin.strip()]
 
 
 @lru_cache

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Iterator
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -185,6 +188,28 @@ def get_session(request: Request) -> Iterator[Session]:
         yield session
 
 
+class RevalidatingStaticFiles(StaticFiles):
+    """StaticFiles with ETag revalidation so service-worker/update deploys aren't stale."""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+def resolve_web_dir(settings: Settings) -> Path | None:
+    """Find the static PWA directory in dev, editable installs and the Docker image."""
+    candidates = (
+        [settings.web_dir]
+        if settings.web_dir.is_absolute()
+        else [Path.cwd() / settings.web_dir, Path(__file__).resolve().parents[2] / settings.web_dir]
+    )
+    for candidate in candidates:
+        if (candidate / "index.html").is_file():
+            return candidate
+    return None
+
+
 def create_app(
     settings: Settings | None = None,
     session_factory: sessionmaker[Session] | None = None,
@@ -208,7 +233,7 @@ def create_app(
     if settings.api_token:
         @app.middleware("http")
         async def require_bearer_token(request: Request, call_next):
-            if request.url.path.startswith("/v1/"):
+            if request.method != "OPTIONS" and request.url.path.startswith("/v1/"):
                 expected = f"Bearer {settings.api_token}"
                 if request.headers.get("authorization") != expected:
                     return JSONResponse(
@@ -221,6 +246,17 @@ def create_app(
                         },
                     )
             return await call_next(request)
+
+    origins = settings.cors_origin_list
+    if origins:
+        # Added after the bearer middleware so CORS wraps auth errors and preflights.
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_methods=["GET", "OPTIONS"],
+            allow_headers=["Authorization"],
+            expose_headers=["X-Cheapchop-Cache"],
+        )
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(_request: Request, exc: StarletteHTTPException):
@@ -331,6 +367,11 @@ def create_app(
         if detail is None:
             raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
         return _product_json(detail)
+
+    web_dir = resolve_web_dir(settings)
+    if web_dir is not None:
+        # Mounted last so /health, /docs, /openapi.json and /v1/* keep priority.
+        app.mount("/", RevalidatingStaticFiles(directory=web_dir, html=True), name="web")
 
     return app
 

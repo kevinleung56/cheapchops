@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f3eddf">
+  <meta name="description" content="cheapchop is a Sydney grocery price guide: confirmed package prices, normalised unit prices, freshness and provenance across retailers.">
+  <title>cheapchop — Sydney grocery price guide</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="cheapchop">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./config.js"></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="#/" aria-label="cheapchop home">
+        <span class="brand-mark" aria-hidden="true">c</span>
+        <span class="brand-text">
+          <strong>cheapchop<span>.</span></strong>
+          <small>Sydney price guide</small>
+        </span>
+      </a>
+
+      <nav class="desktop-nav" aria-label="Primary">
+        <a href="#/" class="nav-link" data-nav-link="catalogue">Catalogue</a>
+        <a href="#/list" class="nav-link" data-nav-link="list">
+          My list <span class="count-badge js-list-count" hidden>0</span>
+        </a>
+        <a href="#/data" class="nav-link" data-nav-link="data">Data</a>
+      </nav>
+
+      <div class="header-tools">
+        <span class="offline-pill" id="offline-pill" hidden>Offline</span>
+        <button class="install-button" id="install-button" type="button" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14"/></svg>
+          <span>Install</span>
+        </button>
+        <button class="icon-button" id="token-button" type="button" aria-label="API token settings" title="API token settings">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="offline-banner" id="offline-banner" role="status" hidden>
+    <span id="offline-banner-text">You’re offline — showing saved data where available.</span>
+    <button type="button" class="text-link" id="retry-button">Retry</button>
+  </div>
+
+  <main id="main-content" class="app-main" tabindex="-1">
+    <div id="app">
+      <section class="loading-state" aria-live="polite">
+        <div class="loading-card">
+          <span class="spinner" aria-hidden="true"></span>
+          <p>Loading the catalogue…</p>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <nav class="tabbar" aria-label="Mobile navigation">
+    <a href="#/" class="tab-link" data-nav-link="catalogue">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></svg>
+      <span>Catalogue</span>
+    </a>
+    <a href="#/list" class="tab-link" data-nav-link="list">
+      <span class="tab-icon-wrap">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8h12l-1 12H7L6 8Z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg>
+        <span class="count-badge js-list-count" hidden>0</span>
+      </span>
+      <span>My list</span>
+    </a>
+    <a href="#/data" class="tab-link" data-nav-link="data">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m7 10V5m7 14v-7"/></svg>
+      <span>Data</span>
+    </a>
+  </nav>
+
+  <dialog class="sheet item-dialog" id="item-dialog" aria-labelledby="item-dialog-title">
+    <div class="sheet-inner">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <button class="sheet-close" id="item-dialog-close" type="button" aria-label="Close item details">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+      <div id="item-dialog-content"></div>
+    </div>
+  </dialog>
+
+  <dialog class="sheet sheet-small" id="token-dialog" aria-labelledby="token-title">
+    <div class="sheet-inner">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <button class="sheet-close" id="token-dialog-close" type="button" aria-label="Close API token settings">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+      <p class="eyebrow">Private access</p>
+      <h2 id="token-title">API token</h2>
+      <p class="dialog-lead">If this cheapchop server sets <code>CHEAPCHOP_API_TOKEN</code>, paste it here. It stays in this browser’s local storage and is sent only as a Bearer token to the catalogue API.</p>
+      <form id="token-form" novalidate>
+        <label for="token-input">Bearer token</label>
+        <div class="token-row">
+          <input id="token-input" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste token…">
+          <button class="btn btn-ghost btn-compact" id="token-visibility" type="button" aria-pressed="false">Show</button>
+        </div>
+        <p class="form-error" id="token-error" role="alert" hidden></p>
+        <p class="micro">Only save a token on a device you trust. Saving or clearing a token also clears the app’s offline API cache; it does not change the server.</p>
+        <div class="dialog-actions">
+          <button class="btn btn-ghost" id="token-clear" type="button">Clear token</button>
+          <button class="btn btn-ink" type="submit">Save token</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <noscript>
+    <div class="noscript-card">cheapchop needs JavaScript enabled to load the catalogue and prices from the API.</div>
+  </noscript>
+</body>
+</html>

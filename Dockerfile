@@ -10,6 +10,7 @@ COPY pyproject.toml README.md alembic.ini ./
 COPY cheapchop ./cheapchop
 COPY migrations ./migrations
 COPY config ./config
+COPY web ./web
 
 RUN pip install --no-cache-dir .
 

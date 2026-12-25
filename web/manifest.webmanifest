@@ -1,0 +1,33 @@
+{
+  "name": "cheapchop — Sydney grocery price guide",
+  "short_name": "cheapchop",
+  "description": "Catalogue-first grocery prices for Sydney: confirmed pack prices, normalised unit prices, freshness and provenance.",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f3eddf",
+  "theme_color": "#f3eddf",
+  "categories": ["shopping", "food", "utilities"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

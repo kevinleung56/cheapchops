@@ -3,8 +3,9 @@
 sources:
   coles:
     adapter: coles
-    # Phase 0 pass 1 (2026-12-26): Coles served a JS challenge. Enable after a
-    # later probe passes or if you explicitly accept using it in your environment.
+    # Phase 0: pass 1 served a JS challenge; pass 2 (~9.4 h later) recovered
+    # intermittently. Keep disabled until the stability gate is reviewed or the
+    # user explicitly accepts the risk of intermittent challenge pages.
     enabled: false
     stale_after_minutes: 2160
     config:

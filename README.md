@@ -1,22 +1,24 @@
 # cheapchop
 
-A catalogue-first grocery price data layer for Australia, plus the original UI concept prototype.
+A catalogue-first grocery price data layer for Australia, with a responsive installable web app (PWA).
 
-The v1 backend ingests retailer offers and manual entries into PostgreSQL, normalises pack sizes, records provenance and freshness, and serves a small read-only API for comparing canonical ingredients across retailers.
+The v1 backend ingests retailer offers and manual entries into PostgreSQL, normalises pack sizes, records provenance and freshness, and serves a small read-only API for comparing canonical ingredients across retailers. The PWA in `web/` consumes that same API, works on desktop and mobile, and can be installed and read offline.
 
 > **Personal project, not affiliated with any retailer.** Data is compiled from public pages and manual entries. Check retailer terms and your local obligations before using it publicly or commercially. See [Data and terms](#data-and-terms) below.
 
 ## What is in this repository
 
 - `cheapchop/` — Python package: adapters, ingestion pipeline, catalogue queries, FastAPI read API and Typer CLI.
+- `web/` — responsive no-build PWA: catalogue, item price sheets, saved shopping list with plan estimates, source health, API token dialog, offline caching, manifest, service worker and icons.
 - `migrations/` — Alembic schema migrations (PostgreSQL 16).
 - `config/` — adapter config, the 24-item seed catalogue and manual price template.
-- `tests/` — unit, adapter fixture, pipeline, replay and API tests (all run offline).
+- `tests/` — unit, adapter fixture, pipeline, replay, API, PWA asset and migration tests (all run offline).
 - `scripts/` — launchd scheduler template and Phase 0 probe.
-- `prototype/` — the original no-build HTML/CSS/JS prototype with three UI concepts (`prototype/index.html`).
+- `prototype/` — the original no-build design-concept prototype (`prototype/index.html`).
 - `docs/superpowers/specs/2026-12-25-cheapchop-catalogue-design.md` — approved design.
 - `docs/superpowers/plans/2026-12-26-cheapchop-catalogue-v1.md` — implementation plan.
-- `docs/phase0-report.md` — live access probe results and coverage notes.
+- `docs/hosting-options.md` — 2026 desk research on free/low-cost hosting for API, Postgres, scheduler and PWA.
+- `docs/phase0-report.md` — live access probes (including time-separated pass 2) and coverage notes.
 
 ## Architecture
 
@@ -29,11 +31,11 @@ config/sources.yml ─▸ scheduled CLI (`cheapchop ingest run --source all`)
                          └─ PostgreSQL: products, matches, prices, provenance, health
                                              │
                                              ▼
-                              read-only FastAPI (`/v1/...`) + CLI
+                         read-only FastAPI (`/v1/...`) + PWA at `/` + CLI
 ```
 
-- **Stack:** Python 3.12, FastAPI, SQLAlchemy 2, Alembic, psycopg 3, Pydantic v2, httpx, selectolax, Typer, pytest, PostgreSQL 16.
-- **One codebase, two entry points:** API process and CLI. No queue, search cluster, object store or frontend build in v1.
+- **Stack:** Python 3.12, FastAPI, SQLAlchemy 2, Alembic, psycopg 3, Pydantic v2, httpx, selectolax, Typer, pytest, PostgreSQL 16. Frontend is plain HTML/CSS/JS with no build step or external runtime dependencies.
+- **One codebase:** API process, static PWA and CLI. No queue, search cluster, object store or frontend bundler in v1.
 - **Source isolation:** one adapter per retailer behind `SourceAdapter`. A blocked or broken source fails its own run and is reported in source health.
 - **Catalogue levels:** canonical items (what cheapchop needs) → confirmed `sku_matches` → retailer SKUs → price observations → `current_prices` snapshot.
 
@@ -91,12 +93,15 @@ Replay stored raw snapshots with the current parser (old data never gets fresher
 .venv/bin/cheapchop ingest replay <run-id>
 ```
 
-Run the API locally (binds `127.0.0.1:8000`):
+Run the API and web app locally (binds `127.0.0.1:8000`):
 
 ```bash
 .venv/bin/cheapchop serve
-# OpenAPI docs: http://127.0.0.1:8000/docs
+# Open the PWA:  http://127.0.0.1:8000/
+# OpenAPI docs:  http://127.0.0.1:8000/docs
 ```
+
+The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` is set, the app shows a token gate and stores the token you enter in that browser's local storage; it is sent as `Authorization: Bearer <token>` only to `/v1/*`.
 
 ## API (v1, read-only)
 
@@ -128,9 +133,23 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 - Campaign promotions without a source end date expire at the next Tuesday 23:59 Australia/Sydney (catalogue-week default).
 - SKUs not returned by a run are not advanced; after 30 days unseen a maintenance step can retire them.
 
+## Web app (PWA)
+
+`web/` is served at `/` by `cheapchop serve` and the Docker image:
+
+- **Catalogue** — searchable, category-filtered canonical items. Cards show confirmed mapping counts and lazily load the cheapest fresh pack price when visible.
+- **Item sheets** — every mapped offer with pack price, normalised unit price, freshness, promotion/multibuy notes, store context, last-checked time and a link to the retailer page. Fresh offers are ranked by unit price; stale/expired offers remain visible for reference.
+- **My list** — saved in `localStorage` on that device. Compares fresh offers and switches between best two-stop, cheapest split and best one-stop plans. Estimates buy one pack of each priced item at the lowest pack price; items without a fresh price are listed separately. Copy list gives a plain-text shop.
+- **Data** — source health and latest-run stats from `/v1/sources`, plus freshness rules and token/install controls.
+- **PWA** — installable manifest and icons, standalone display, service worker app-shell precache, network-first API reads with offline fallback and a clear "saved data" banner. Offline copies live in browser Cache Storage on that device; saving or clearing a token clears the API cache.
+
+**Runtime config:** `web/config.js` contains only `apiBase` (empty = same origin) and no secrets. For separate static hosting (for example Cloudflare Pages), set `apiBase` to the API origin, set `CHEAPCHOP_CORS_ORIGINS` on the API to the exact PWA origin(s), and redeploy. Never put an API token in `config.js` or any static file.
+
+**Files:** `web/index.html`, `web/styles.css`, `web/app.js`, `web/config.js`, `web/manifest.webmanifest`, `web/sw.js`, `web/favicon.svg`, `web/icons/`. Static responses use `Cache-Control: no-cache` for ETag revalidation. The app is hash-routed (`#/`, `#/item/<slug>`, `#/list`, `#/data`), so no server rewrite/fallback is needed.
+
 ## Adapters
 
-- **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, optional `/search/products?q=...` and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests even if they drop out of listings. Challenge/bot-check pages are parse failures. Store context defaults to `network_default` unless configured. **Disabled in default config after a Phase 0 challenge response**; fixtures/tests pass and it can be enabled in `config/sources.yml`.
+- **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, optional `/search/products?q=...` and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests even if they drop out of listings. Challenge/bot-check pages are parse failures. Store context defaults to `network_default` unless configured. **Disabled in default config:** Phase 0 pass 1 was challenge-blocked; pass 2 (~9.4 h later) recovered intermittently. Fixtures/tests pass and it can be enabled in `config/sources.yml` if you accept the behaviour.
 - **ALDI** (`cheapchop/adapters/aldi.py`): parses category product tiles (category sitemap URLs) and direct product pages; optional `/results?query=...` search via config. Pack sizes handled for `g`, `kg`, `mL`, `L`, `each`, and per-kg items.
 - **Manual** (`cheapchop/adapters/manual.py`): one YAML run can span retailers; updates only `(manual, retailer_id)` health rows and never overwrites automated health.
 
@@ -157,7 +176,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cheapchop.ingest.pli
 
 It schedules 06:00 and 18:00 local time with `StartCalendarInterval`; launchd fires a missed run on wake. On Linux use a systemd timer or cron with the same command `cheapchop ingest run --source all`. The 18:00 run acts as an idempotent retry.
 
-**Gate note before unattended scheduling:** Phase 0 pass 1 plus repeated live ALDI ingestion succeeded (see `docs/phase0-report.md`), so ALDI is enabled for development use. A second probe several hours later is still required before treating the one-day stability gate as complete; run `.venv/bin/python scripts/phase0_probe.py --delay 1.5` before enabling the scheduler. Coles remains disabled after a challenge response.
+**Gate note before unattended scheduling:** Phase 0 pass 1 plus a time-separated pass 2 ~9.4 hours later and repeat live ALDI ingestion succeeded (see `docs/phase0-report.md`), so ALDI is enabled for development use. ALDI stayed stable across both probes; Coles was blocked in pass 1 then recovered intermittently in pass 2, so it remains disabled in `config/sources.yml`. The full 24-hour stability gate still needs a third probe at/after `2026-12-26T13:33Z` (`2026-12-27 00:33 AEDT`): run `.venv/bin/python scripts/phase0_probe.py --delay 1.5` before enabling unattended scheduling.
 
 ## Tests
 
@@ -170,13 +189,16 @@ CI (`.github/workflows/ci.yml`) runs the same tests against PostgreSQL 16 on fre
 
 ## Free / low-cost hosting
 
-- **CI:** GitHub Actions is free for public repositories.
-- **API on Fly.io:** `Dockerfile` and `fly.toml` are included as a template (change the app name; confirm current free/low-cost eligibility on your Fly account). Set secrets before deploying:
-  `fly secrets set CHEAPCHOP_DATABASE_URL='postgresql+psycopg://...' CHEAPCHOP_API_TOKEN='<long-random-token>'`
-  Then `fly deploy`, `fly ssh console -C "cheapchop db upgrade"`, and `seed load`. The API requires the bearer token when bound off-loopback. `docker-compose.yml` binds Postgres to `127.0.0.1` only; change `POSTGRES_*` and `CHEAPCHOP_DATABASE_URL` together if you alter local credentials.
-- **Raw snapshots:** if ingestion runs on the Fly machine with the `/data` volume mounted, replay works there. Ingestion run from a laptop writes raw snapshots to that laptop's `data/raw/`; the database rows still point at those storage keys, so replay on another machine needs the raw directory copied or an object store added later.
-- **Scheduling on free tiers:** the launchd plist or a small Fly machine cron is the simple path; free app tiers that sleep may not run schedules reliably. Nothing is deployed or billed automatically by this repository.
+See **`docs/hosting-options.md`** for the checked 2026 comparison, caveats and step-by-step recipes. The short version:
 
-## Prototype
+- **Recommended free-if-possible:** Northflank Developer Sandbox in Melbourne (`australia-southeast`), one Docker service serving API + PWA at `/`, Postgres 16 addon, persistent volume at `/data` for raw snapshots, and a Sydney-timezone cron job at 06:00/18:00. It has a US$20/mo resource allowance but needs a card and its overage behaviour is not fully documented. Plan only — nothing has been signed up or deployed.
+- **Truly zero-cap runner-up:** Oracle Cloud Always Free VM in Sydney (self-managed; idle-reclaim and capacity caveats), or GCP Cloud Run + Neon Free + Scheduler + GCS as a billing-account-based near-free split.
+- **Low-cost fallback:** Vultr Sydney 1 GB VPS at about US$5/mo running Docker Compose + Caddy.
+- **Static PWA split:** Cloudflare Pages Free is the best static host if decoupled; set `apiBase` in `web/config.js` and `CHEAPCHOP_CORS_ORIGINS` on the API.
+- **In this repo:** `Dockerfile` copies `web/` and serves API + PWA on port 8000; `docker-compose.yml` binds local Postgres to `127.0.0.1` only; `.github/workflows/ci.yml` runs tests on free public-repo runners; `fly.toml` remains an optional template (free-tier eligibility and sleeping behaviour need re-checking before relying on it).
+- **API token:** set `CHEAPCHOP_API_TOKEN` as a secret when binding off-loopback. The PWA prompts for the token and stores it in the browser; it is never baked into the public repo.
+- **Raw snapshots:** if ingestion runs in a job with `/data` mounted, replay works there. Ingestion run from another machine writes `data/raw/` locally; copy that directory or add object storage before replaying elsewhere. Nothing is deployed or billed automatically by this repository.
 
-Open `prototype/index.html` directly in a browser. It remains a static design artifact: three weekly-basket experiences (The Weekly Edit, The Market Table, Week, Sorted) with draft price data. See the design and plan docs for how the real catalogue layer replaces the static snapshot.
+## Original prototype
+
+Open `prototype/index.html` directly in a browser. It remains a static design artifact: three weekly-basket experiences (The Weekly Edit, The Market Table, Week, Sorted) with draft price data. The production-facing app lives in `web/` and uses real API data; these two directories are intentionally separate.

@@ -1,0 +1,2060 @@
+"use strict";
+
+(() => {
+  // ── Configuration and constants ─────────────────────────────────────────
+  const CONFIG = Object.assign({ apiBase: "" }, window.CHEAPCHOP_CONFIG || {});
+  const API_BASE = String(CONFIG.apiBase || "").replace(/\/+$/, "");
+  const TOKEN_KEY = "cheapchop.apiToken";
+  const LIST_KEY = "cheapchop.list.v1";
+
+  const CATEGORY_LABELS = {
+    produce: "Produce",
+    protein: "Protein",
+    dairy: "Dairy",
+    bakery: "Bakery",
+    pantry: "Pantry"
+  };
+  const CATEGORY_ORDER = ["produce", "protein", "dairy", "bakery", "pantry"];
+
+  const EMOJI = {
+    mangoes: "🥭",
+    strawberries: "🍓",
+    cucumbers: "🥒",
+    "truss-tomatoes": "🍅",
+    "baby-cos-lettuce": "🥬",
+    "brown-onions": "🧅",
+    "carisma-potatoes": "🥔",
+    "kent-pumpkin": "🎃",
+    eggplant: "🍆",
+    "yellow-nectarines": "🍑",
+    "hass-avocado": "🥑",
+    "sweet-corn": "🌽",
+    zucchini: "🥒",
+    "chicken-thigh": "🍗",
+    eggs: "🥚",
+    "greek-yoghurt": "🥣",
+    mozzarella: "🧀",
+    sourdough: "🍞",
+    "olive-oil": "🫒",
+    "jasmine-rice": "🍚",
+    "diced-tomatoes": "🥫",
+    "black-beans": "🫘",
+    "mini-tortillas": "🌮",
+    "pasta-spirals": "🍝"
+  };
+
+  const RETAILER_NAMES = {
+    coles: "Coles",
+    aldi: "ALDI",
+    woolworths: "Woolworths",
+    iga: "IGA"
+  };
+  const RETAILER_COLORS = {
+    coles: "#d54335",
+    aldi: "#1d4ed8",
+    woolworths: "#16824b",
+    iga: "#9b3b4c"
+  };
+  const RETAILER_ORDER = ["coles", "aldi", "woolworths", "iga"];
+  const FALLBACK_STORE_COLOR = "#5b625e";
+  const FRESHNESS_RANK = { fresh: 0, unavailable: 1, stale: 2, expired: 3 };
+
+  const ICON_PATHS = {
+    search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
+    close: '<path d="m6 6 12 12M18 6 6 18"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    check: '<path d="m5 12.5 4.2 4.2L19 7"/>',
+    lock: '<rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+    refresh: '<path d="M20 11a8 8 0 1 0-2.3 6.7"/><path d="M20 5v6h-6"/>',
+    external: '<path d="M14 5h5v5M19 5l-8 8"/><path d="M11 7H7a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-4"/>',
+    basket: '<path d="M6 8h12l-1 12H7L6 8Z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>',
+    download: '<path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14"/>',
+    arrow: '<path d="M5 12h14m-5-5 5 5-5 5"/>',
+    alert: '<path d="M12 4 3.5 19h17L12 4Z"/><path d="M12 10v4m0 2.5h.01"/>'
+  };
+
+  const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICON_PATHS[name] || ""}</svg>`;
+
+  // ── Small helpers ───────────────────────────────────────────────────────
+  const escapeMap = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => escapeMap[ch]);
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+  function titleCase(value) {
+    return String(value ?? "")
+      .split(/[\s_-]+/)
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(" ");
+  }
+
+  function categoryLabel(category) {
+    return CATEGORY_LABELS[category] || titleCase(category || "other");
+  }
+
+  function retailerName(id, fallback = "") {
+    return RETAILER_NAMES[id] || fallback || titleCase(id || "retailer");
+  }
+
+  function retailerColor(id) {
+    return RETAILER_COLORS[id] || FALLBACK_STORE_COLOR;
+  }
+
+  function retailerRank(id) {
+    const index = RETAILER_ORDER.indexOf(id);
+    return index === -1 ? 99 : index;
+  }
+
+  function money(cents) {
+    const value = Number(cents);
+    if (!Number.isFinite(value)) return "—";
+    return `$${(value / 100).toFixed(2)}`;
+  }
+
+  function plural(count, one, many = `${one}s`) {
+    return `${count} ${count === 1 ? one : many}`;
+  }
+
+  function safeExternalUrl(value) {
+    if (!value) return null;
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function absoluteTime(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "Unknown time";
+    try {
+      return new Intl.DateTimeFormat("en-AU", {
+        timeZone: "Australia/Sydney",
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+        hour: "numeric",
+        minute: "2-digit"
+      }).format(date);
+    } catch {
+      return date.toLocaleString();
+    }
+  }
+
+  function timeAgo(iso, now = Date.now()) {
+    const timestamp = Date.parse(iso);
+    if (!Number.isFinite(timestamp)) return "unknown";
+    const diff = now - timestamp;
+    if (diff < 0) {
+      const minutes = Math.ceil(-diff / 60000);
+      if (minutes < 60) return `in ${minutes} min`;
+      const hours = Math.ceil(minutes / 60);
+      if (hours < 24) return `in ${hours} h`;
+      return `on ${absoluteTime(iso)}`;
+    }
+    if (diff < 45000) return "just now";
+    const minutes = Math.floor(diff / 60000);
+    if (minutes < 60) return `${minutes} min ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours} h ago`;
+    const days = Math.floor(hours / 24);
+    if (days < 14) return `${days} d ago`;
+    return absoluteTime(iso);
+  }
+
+  function timeAgoEl(iso) {
+    if (!iso) return "never";
+    return `<time datetime="${esc(iso)}" data-time-ago="${esc(iso)}" title="${esc(absoluteTime(iso))}">${esc(timeAgo(iso))}</time>`;
+  }
+
+  function refreshTimeLabels() {
+    $$("[data-time-ago]").forEach((node) => {
+      node.textContent = timeAgo(node.getAttribute("data-time-ago"));
+    });
+  }
+
+  function isFreshOffer(offer) {
+    return Boolean(offer) && offer.freshness === "fresh" && offer.availability !== "unavailable";
+  }
+
+  function compareOffers(a, b) {
+    return (
+      Number(a.unit_price_cents) - Number(b.unit_price_cents) ||
+      Number(a.price_cents) - Number(b.price_cents) ||
+      retailerRank(a.retailer_id) - retailerRank(b.retailer_id) ||
+      String(a.public_id || "").localeCompare(String(b.public_id || ""))
+    );
+  }
+
+  function comparePackOffers(a, b) {
+    return (
+      Number(a.price_cents) - Number(b.price_cents) ||
+      Number(a.unit_price_cents) - Number(b.unit_price_cents) ||
+      retailerRank(a.retailer_id) - retailerRank(b.retailer_id) ||
+      String(a.public_id || "").localeCompare(String(b.public_id || ""))
+    );
+  }
+
+  function freshnessLabel(freshness) {
+    switch (freshness) {
+      case "fresh":
+        return "Fresh";
+      case "stale":
+        return "Stale — excluded";
+      case "expired":
+        return "Expired — excluded";
+      case "unavailable":
+        return "Unavailable";
+      default:
+        return titleCase(freshness || "unknown");
+    }
+  }
+
+  // ── Storage and state ───────────────────────────────────────────────────
+  const storage = {
+    get(key) {
+      try {
+        return window.localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    },
+    set(key, value) {
+      try {
+        window.localStorage.setItem(key, value);
+      } catch {
+        // Private mode or storage full: the app still works for this visit.
+      }
+    },
+    remove(key) {
+      try {
+        window.localStorage.removeItem(key);
+      } catch {
+        // Ignore storage failures.
+      }
+    }
+  };
+
+  function getToken() {
+    return (storage.get(TOKEN_KEY) || "").trim();
+  }
+
+  function loadSavedList() {
+    try {
+      const raw = JSON.parse(storage.get(LIST_KEY) || "[]");
+      return Array.isArray(raw) ? [...new Set(raw.filter((item) => typeof item === "string" && item))] : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function parseRoute() {
+    const raw = String(location.hash || "").replace(/^#\/?/, "");
+    const parts = raw.split("/").filter(Boolean);
+    if (parts[0] === "item" && parts[1]) {
+      let slug = parts[1];
+      try {
+        slug = decodeURIComponent(slug);
+      } catch {
+        // Keep the raw value if the URL is malformed.
+      }
+      return { name: "item", slug };
+    }
+    if (parts[0] === "list") return { name: "list" };
+    if (parts[0] === "data") return { name: "data" };
+    return { name: "catalogue" };
+  }
+
+  function hashForRoute(route) {
+    if (route.name === "item") return `#/item/${encodeURIComponent(route.slug)}`;
+    if (route.name === "list") return "#/list";
+    if (route.name === "data") return "#/data";
+    return "#/";
+  }
+
+  class ApiError extends Error {
+    constructor(message, { status = 0, code = "error" } = {}) {
+      super(message);
+      this.name = "ApiError";
+      this.status = status;
+      this.code = code;
+    }
+  }
+
+  class AuthError extends ApiError {
+    constructor(message) {
+      super(message, { status: 401, code: "unauthorized" });
+      this.name = "AuthError";
+    }
+  }
+
+  const state = {
+    route: parseRoute(),
+    currentView: null,
+    currentItemSlug: null,
+    itemFromApp: false,
+    itemReturnHash: "#/",
+    suppressItemDialogClose: false,
+    loading: true,
+    refreshing: false,
+    refreshQueued: false,
+    items: null,
+    sources: null,
+    itemsError: null,
+    sourcesError: null,
+    unauthorized: false,
+    offlineCopy: false,
+    online: typeof navigator.onLine === "boolean" ? navigator.onLine : true,
+    query: "",
+    category: "all",
+    priceCache: new Map(),
+    pricePromises: new Map(),
+    cacheEpoch: 0,
+    list: loadSavedList(),
+    compare: { key: null, status: "idle", data: null, error: null },
+    planMode: "smart",
+    lastListModel: null,
+    deferredInstall: null,
+    toastTimer: null
+  };
+
+  // ── DOM references ──────────────────────────────────────────────────────
+  const els = {
+    app: $("#app"),
+    itemDialog: $("#item-dialog"),
+    itemDialogContent: $("#item-dialog-content"),
+    itemDialogClose: $("#item-dialog-close"),
+    tokenDialog: $("#token-dialog"),
+    tokenForm: $("#token-form"),
+    tokenInput: $("#token-input"),
+    tokenError: $("#token-error"),
+    tokenVisibility: $("#token-visibility"),
+    tokenClear: $("#token-clear"),
+    tokenClose: $("#token-dialog-close"),
+    tokenButton: $("#token-button"),
+    installButton: $("#install-button"),
+    offlineBanner: $("#offline-banner"),
+    offlineBannerText: $("#offline-banner-text"),
+    offlinePill: $("#offline-pill"),
+    retryButton: $("#retry-button"),
+    toast: $("#toast")
+  };
+
+  // ── API ─────────────────────────────────────────────────────────────────
+  function updateOfflineUi() {
+    const offline = state.online === false;
+    const saved = state.offlineCopy;
+    const show = offline || saved;
+    els.offlineBanner.hidden = !show;
+    els.offlinePill.hidden = !show;
+    if (show) {
+      els.offlineBannerText.textContent = offline
+        ? "You’re offline — showing saved data where available."
+        : "Showing saved data from your last successful visit.";
+      els.offlinePill.textContent = offline ? "Offline" : "Saved data";
+    }
+  }
+
+  async function api(path) {
+    const headers = { Accept: "application/json" };
+    const token = getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    let response;
+    try {
+      response = await fetch(`${API_BASE}${path}`, { headers, cache: "no-store" });
+    } catch (error) {
+      if (error && error.name === "AbortError") throw error;
+      throw new ApiError(
+        "Could not reach the catalogue API. Check your connection, or that the server is running.",
+        { code: "network" }
+      );
+    }
+
+    const cacheFlag = response.headers.get("X-Cheapchop-Cache");
+    if (cacheFlag === "hit") {
+      state.offlineCopy = true;
+    } else if (cacheFlag === "miss" || state.online) {
+      state.offlineCopy = false;
+    }
+    updateOfflineUi();
+
+    if (response.status === 401) {
+      state.unauthorized = true;
+      throw new AuthError("This catalogue API needs a valid bearer token.");
+    }
+
+    if (!response.ok) {
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        // Non-JSON error body.
+      }
+      throw new ApiError(payload?.error?.message || `The API returned ${response.status}.`, {
+        status: response.status,
+        code: payload?.error?.code || "http_error"
+      });
+    }
+
+    state.unauthorized = false;
+    try {
+      return await response.json();
+    } catch {
+      throw new ApiError("The API returned an invalid response.", { code: "invalid_response" });
+    }
+  }
+
+  function errorMessage(error) {
+    if (error instanceof ApiError) return error.message;
+    return "Something went wrong while loading data.";
+  }
+
+  // ── List persistence and badges ─────────────────────────────────────────
+  function saveList() {
+    storage.set(LIST_KEY, JSON.stringify(state.list));
+    updateListBadges();
+  }
+
+  function updateListBadges() {
+    const count = state.list.length;
+    $$(".js-list-count").forEach((node) => {
+      node.textContent = String(count);
+      node.hidden = count === 0;
+    });
+  }
+
+  function updateTokenButton() {
+    if (!els.tokenButton) return;
+    const hasToken = Boolean(getToken());
+    els.tokenButton.classList.toggle("is-set", hasToken);
+    els.tokenButton.title = hasToken ? "API token saved in this browser" : "API token settings";
+    els.tokenButton.setAttribute(
+      "aria-label",
+      hasToken ? "API token settings (token saved)" : "API token settings"
+    );
+  }
+
+  function getItem(slug) {
+    if (!Array.isArray(state.items)) return null;
+    return state.items.find((item) => item.slug === slug) || null;
+  }
+
+  function filteredItems() {
+    const items = Array.isArray(state.items) ? state.items : [];
+    const query = state.query.trim().toLowerCase();
+    return items.filter((item) => {
+      if (state.category !== "all" && item.category !== state.category) return false;
+      if (!query) return true;
+      const haystack = [item.name, item.slug, item.category, ...(item.search_terms || [])]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }
+
+  function orderedCategories() {
+    const present = new Set((state.items || []).map((item) => item.category));
+    const ordered = CATEGORY_ORDER.filter((category) => present.has(category));
+    for (const category of present) {
+      if (!ordered.includes(category)) ordered.push(category);
+    }
+    return ordered;
+  }
+
+  // ── Price slots and lazy loading ────────────────────────────────────────
+  function bestFreshOffer(offers) {
+    const fresh = (offers || []).filter(isFreshOffer).sort(comparePackOffers);
+    return fresh[0] || null;
+  }
+
+  function priceSlotMarkup(slug, mappedCount) {
+    const mapped = Number(mappedCount) || 0;
+    if (!mapped) return '<span class="price-none">No confirmed prices yet</span>';
+    const cached = state.priceCache.get(slug);
+    if (!cached || cached.status === "idle") {
+      return `<span class="price-idle">View offers ${icon("arrow")}</span>`;
+    }
+    if (cached.status === "loading") {
+      return '<span class="price-loading"><span class="mini-spinner" aria-hidden="true"></span>Checking price…</span>';
+    }
+    if (cached.status === "error") {
+      return '<span class="price-none">Price unavailable</span><span class="price-store">Open to retry</span>';
+    }
+    const offers = cached.data?.offers || [];
+    const offer = bestFreshOffer(offers);
+    if (!offer) {
+      return `<span class="price-none">${offers.length ? "No fresh price" : "No offers yet"}</span><span class="price-store">${offers.length ? "See older offers" : "Mapped only"}</span>`;
+    }
+    const store = retailerName(offer.retailer_id, offer.retailer_name);
+    return `<span class="price-from">from <strong>${money(offer.price_cents)}</strong></span>
+      <span class="price-store"><i class="store-dot" style="--store-color:${retailerColor(offer.retailer_id)}"></i>${money(offer.unit_price_cents)}/${esc(offer.base_unit)} · ${esc(store)}</span>`;
+  }
+
+  function refreshPriceSlots(slug) {
+    const item = getItem(slug);
+    const mappedCount = item ? item.mapped_offer_count : 0;
+    $$("[data-price-slug]").forEach((node) => {
+      if (node.getAttribute("data-price-slug") !== slug) return;
+      node.innerHTML = priceSlotMarkup(slug, mappedCount);
+    });
+  }
+
+  function afterPriceChange(slug) {
+    refreshPriceSlots(slug);
+    if (state.route.name === "item" && state.route.slug === slug && els.itemDialog.open) {
+      renderItemDialogBody(slug);
+    }
+  }
+
+  function ensurePrice(slug, { force = false } = {}) {
+    if (!slug) return Promise.resolve();
+    const item = getItem(slug);
+    if (!force && item && Number(item.mapped_offer_count) === 0) return Promise.resolve();
+
+    const cached = state.priceCache.get(slug);
+    if (!force && cached) {
+      if (cached.status === "loading" || cached.status === "error") {
+        return state.pricePromises.get(slug) || Promise.resolve();
+      }
+      if (cached.status === "ready") return Promise.resolve();
+    }
+
+    if (force) {
+      state.priceCache.delete(slug);
+      state.pricePromises.delete(slug);
+    }
+
+    const epoch = state.cacheEpoch;
+    state.priceCache.set(slug, { status: "loading" });
+    afterPriceChange(slug);
+
+    const promise = api(`/v1/items/${encodeURIComponent(slug)}/prices`)
+      .then((data) => {
+        if (epoch !== state.cacheEpoch) return;
+        state.priceCache.set(slug, { status: "ready", data });
+        state.pricePromises.delete(slug);
+        afterPriceChange(slug);
+      })
+      .catch((error) => {
+        if (epoch !== state.cacheEpoch) return;
+        state.priceCache.set(slug, {
+          status: "error",
+          message: errorMessage(error),
+          auth: error instanceof AuthError
+        });
+        state.pricePromises.delete(slug);
+        afterPriceChange(slug);
+        if (error instanceof AuthError && state.route.name !== "item" && state.currentView) {
+          renderMain(state.currentView, { preserveScroll: true });
+        }
+      });
+
+    state.pricePromises.set(slug, promise);
+    return promise;
+  }
+
+  let priceObserver = null;
+
+  function observePriceCards() {
+    if (priceObserver) priceObserver.disconnect();
+    const cards = $$(".item-card[data-mapped='true']");
+    if (!cards.length) return;
+
+    if (!("IntersectionObserver" in window)) {
+      cards.forEach((card) => ensurePrice(card.dataset.slug));
+      return;
+    }
+
+    priceObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          priceObserver.unobserve(entry.target);
+          ensurePrice(entry.target.dataset.slug);
+        }
+      },
+      { rootMargin: "180px 0px" }
+    );
+    cards.forEach((card) => priceObserver.observe(card));
+  }
+
+  // ── Catalogue view ──────────────────────────────────────────────────────
+  function categoryButtonsMarkup() {
+    const items = state.items || [];
+    const counts = new Map();
+    for (const item of items) counts.set(item.category, (counts.get(item.category) || 0) + 1);
+    const buttons = [
+      `<button type="button" class="category-button" data-filter-category="all" aria-pressed="${state.category === "all"}">
+        <span>All items</span><span class="cat-count">${items.length}</span>
+      </button>`
+    ];
+    for (const category of orderedCategories()) {
+      buttons.push(`<button type="button" class="category-button" data-filter-category="${esc(category)}" aria-pressed="${state.category === category}">
+        <span>${esc(categoryLabel(category))}</span><span class="cat-count">${counts.get(category) || 0}</span>
+      </button>`);
+    }
+    return buttons.join("");
+  }
+
+  function itemCardMarkup(item) {
+    const mapped = Number(item.mapped_offer_count) || 0;
+    const emoji = EMOJI[item.slug] || "🛒";
+    const label = mapped
+      ? `${item.name} — view ${plural(mapped, "mapped offer")}`
+      : `${item.name} — no confirmed prices yet`;
+    return `<button type="button" class="item-card" data-slug="${esc(item.slug)}" data-mapped="${mapped > 0}" aria-label="${esc(label)}">
+      <span class="item-card__top">
+        <span class="item-card__cat">${esc(categoryLabel(item.category))}</span>
+        <span class="item-card__mapped ${mapped ? "" : "is-empty"}">${mapped ? `${mapped} mapped` : "Unpriced"}</span>
+      </span>
+      <span class="item-card__art" aria-hidden="true">${emoji}</span>
+      <span class="item-card__name">${esc(item.name)}</span>
+      <span class="item-card__unit">per ${esc(item.default_unit)} · catalogue unit</span>
+      <span class="item-card__price" data-price-slug="${esc(item.slug)}">${priceSlotMarkup(item.slug, mapped)}</span>
+    </button>`;
+  }
+
+  function heroMarkup(items) {
+    const mappedItems = items.filter((item) => Number(item.mapped_offer_count) > 0).length;
+    const totalMappings = items.reduce((sum, item) => sum + (Number(item.mapped_offer_count) || 0), 0);
+    let sourceValue = "—";
+    let sourceNote = "source health unavailable";
+    if (Array.isArray(state.sources)) {
+      if (!state.sources.length) {
+        sourceValue = "0";
+        sourceNote = "no runs recorded yet";
+      } else {
+        const succeeded = state.sources.filter((source) => source.last_status === "succeeded").length;
+        const latest = state.sources
+          .map((source) => source.last_success_at)
+          .filter(Boolean)
+          .sort()
+          .pop();
+        sourceValue = `${succeeded}/${state.sources.length}`;
+        sourceNote = latest ? `last success ${timeAgo(latest)}` : "no successful run yet";
+      }
+    }
+
+    return `<section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="pulse-dot" aria-hidden="true"></span>Sydney · catalogue prices with provenance</p>
+        <h1 id="hero-title">Know what’s cheap <em>before</em> the list.</h1>
+        <p class="hero-dek">Confirmed retailer packs, normalised unit prices and honest freshness. Every offer shows when it was last checked and where it came from — never a guessed shelf price.</p>
+      </div>
+      <div class="hero-stats" aria-label="Catalogue at a glance">
+        <div class="stat-tile">
+          <span class="stat-label">Tracked items</span>
+          <strong>${items.length}</strong>
+          <span class="stat-note">canonical ingredients</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">With prices</span>
+          <strong>${mappedItems}</strong>
+          <span class="stat-note">${plural(totalMappings, "mapped offer")}</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Sources healthy</span>
+          <strong>${esc(sourceValue)}</strong>
+          <span class="stat-note">${esc(sourceNote)}</span>
+        </div>
+      </div>
+    </section>`;
+  }
+
+  function catalogueMarkup() {
+    const items = Array.isArray(state.items) ? state.items : [];
+    return `${heroMarkup(items)}
+      <section class="catalogue-section" aria-labelledby="catalogue-heading">
+        <div class="catalogue-top">
+          <div class="catalogue-title">
+            <p class="eyebrow">Catalogue</p>
+            <h2 id="catalogue-heading">What do you need this week?</h2>
+          </div>
+          <label class="search-field" for="catalogue-search">
+            ${icon("search")}
+            <span class="sr-only">Search ingredients</span>
+            <input id="catalogue-search" type="search" placeholder="Search ingredients, e.g. mangoes or pasta…" value="${esc(state.query)}" autocomplete="off" enterkeyhint="search">
+            <button type="button" class="search-clear" data-action="clear-search" aria-label="Clear search" ${state.query ? "" : "hidden"}>${icon("close")}</button>
+          </label>
+        </div>
+        <div class="catalogue-layout">
+          <aside class="filter-rail" aria-label="Catalogue filters">
+            <div class="rail-card">
+              <p class="rail-label">Browse by aisle</p>
+              <div class="category-list" role="group" aria-label="Filter by category">
+                ${categoryButtonsMarkup()}
+              </div>
+            </div>
+            <div class="rail-note">
+              <p class="rail-label">Reading a price</p>
+              <p><strong>Pack price</strong> is what you pay for one pack. <strong>Unit price</strong> normalises by kg, L or each so different pack sizes compare fairly.</p>
+              <p>Stale offers stay visible on an item but are left out of comparisons.</p>
+            </div>
+          </aside>
+          <div class="catalogue-main">
+            <div class="catalogue-meta" id="catalogue-meta" aria-live="polite"></div>
+            <div class="item-grid" id="item-grid"></div>
+          </div>
+        </div>
+      </section>`;
+  }
+
+  function updateCatalogueResults() {
+    if (state.currentView !== "catalogue") return;
+    const grid = $("#item-grid");
+    const meta = $("#catalogue-meta");
+    if (!grid || !meta) return;
+
+    const filtered = filteredItems();
+    const total = Array.isArray(state.items) ? state.items.length : 0;
+    const filtersActive = Boolean(state.query.trim()) || state.category !== "all";
+    const categoryText = state.category === "all" ? "all aisles" : categoryLabel(state.category);
+    meta.innerHTML = `<span><strong>${filtered.length}</strong> of ${total} tracked items${filtersActive ? ` · ${esc(categoryText)}` : ""}</span>
+      <span class="meta-sort">Sorted for browsing</span>`;
+
+    const categoryButtons = $$("[data-filter-category]");
+    categoryButtons.forEach((button) => {
+      button.setAttribute("aria-pressed", String(button.getAttribute("data-filter-category") === state.category));
+    });
+
+    if (!filtered.length) {
+      grid.innerHTML = `<div class="inline-empty">
+        <span class="inline-empty__art" aria-hidden="true">🔎</span>
+        <h3>Nothing matches that yet.</h3>
+        <p>Try a different ingredient or clear the filters to see the whole catalogue.</p>
+        <button type="button" class="btn btn-outline" data-action="clear-filters">Clear filters</button>
+      </div>`;
+      return;
+    }
+
+    grid.innerHTML = filtered.map(itemCardMarkup).join("");
+    observePriceCards();
+  }
+
+  function bindCatalogueControls() {
+    if (state.currentView !== "catalogue") return;
+    const input = $("#catalogue-search");
+    if (!input) return;
+
+    input.addEventListener("input", () => {
+      state.query = input.value;
+      const clear = $(".search-clear");
+      if (clear) clear.hidden = !state.query;
+      updateCatalogueResults();
+    });
+
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.query) {
+        event.stopPropagation();
+        state.query = "";
+        input.value = "";
+        const clear = $(".search-clear");
+        if (clear) clear.hidden = true;
+        updateCatalogueResults();
+      }
+    });
+  }
+
+  // ── Item detail dialog ──────────────────────────────────────────────────
+  function listToggleLabel(slug) {
+    const inList = state.list.includes(slug);
+    return inList ? `${icon("check")} In my list` : `${icon("plus")} Add to my list`;
+  }
+
+  function updateListToggleButtons(slug) {
+    const inList = state.list.includes(slug);
+    $$("[data-action='toggle-list']").forEach((button) => {
+      if (button.getAttribute("data-slug") !== slug) return;
+      button.classList.toggle("btn-ink", inList);
+      button.classList.toggle("btn-outline", !inList);
+      button.setAttribute("aria-pressed", String(inList));
+      button.innerHTML = listToggleLabel(slug);
+    });
+  }
+
+  function offerCardMarkup(offer, cheapestId) {
+    const color = retailerColor(offer.retailer_id);
+    const fresh = offer.freshness === "fresh";
+    const best = cheapestId && offer.public_id === cheapestId;
+    const store = retailerName(offer.retailer_id, offer.retailer_name);
+    const freshness = ["fresh", "stale", "expired", "unavailable"].includes(offer.freshness)
+      ? offer.freshness
+      : "unavailable";
+    const packBits = [];
+    if (offer.brand) packBits.push(offer.brand);
+    if (offer.size_text) packBits.push(offer.size_text);
+
+    const chips = [];
+    if (offer.offer_kind === "promotion") {
+      chips.push(`<span class="badge badge--promo">${esc(offer.promotion_label || offer.promotion_type || "Special")}</span>`);
+    }
+    if (offer.multibuy_quantity && offer.multibuy_total_cents) {
+      chips.push(`<span class="badge badge--multibuy">${esc(offer.multibuy_quantity)} for ${money(offer.multibuy_total_cents)}</span>`);
+    }
+    if (offer.availability && offer.availability !== "in_stock" && offer.availability !== "unavailable") {
+      chips.push(`<span class="badge badge--unavailable">${esc(titleCase(offer.availability))}</span>`);
+    }
+
+    const url = safeExternalUrl(offer.product_url);
+    const link = url
+      ? `<a class="offer-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">View at ${esc(store)} ${icon("external")}</a>`
+      : "";
+    const source = offer.source_type === "manual" ? "Manual entry" : "Retailer page";
+    const regular =
+      offer.regular_price_cents && offer.regular_price_cents > offer.price_cents
+        ? `<span class="offer-was">was ${money(offer.regular_price_cents)}</span>`
+        : "";
+
+    return `<li class="offer-card ${fresh ? "" : "is-muted"} ${best ? "is-best" : ""}" style="--store-color:${color}">
+      <div class="offer-top">
+        <div class="offer-store">
+          <span class="store-name"><i class="store-dot" aria-hidden="true"></i>${esc(store)}</span>
+          <span class="freshness-pill freshness-pill--${freshness}">${esc(freshnessLabel(offer.freshness))}</span>
+        </div>
+        <div class="offer-price">
+          <strong>${money(offer.price_cents)}</strong>
+          <span>${money(offer.unit_price_cents)} / ${esc(offer.base_unit)}</span>
+          ${regular}
+        </div>
+      </div>
+      <div class="offer-body">
+        <div class="offer-name">${esc(offer.name)}${packBits.length ? `<span>${esc(packBits.join(" · "))}</span>` : ""}</div>
+        ${best || chips.length ? `<div class="offer-chips">${best ? '<span class="badge badge--best">Best unit price</span>' : ""}${chips.join("")}</div>` : ""}
+      </div>
+      <div class="offer-foot">
+        <span class="offer-provenance">${esc(source)} · ${esc(offer.location_name || "Catalogue")} · ${esc(offer.store_context || "catalogue")} · checked ${timeAgoEl(offer.last_checked_at || offer.observed_at)}</span>
+        ${link}
+      </div>
+    </li>`;
+  }
+
+  function offersMarkup(data) {
+    const offers = Array.isArray(data?.offers) ? data.offers.slice() : [];
+    if (!offers.length) {
+      return `<div class="inline-empty inline-empty--compact">
+        <span class="inline-empty__art" aria-hidden="true">🧾</span>
+        <h3>No offers recorded yet.</h3>
+        <p>This item has a mapping, but no current price snapshot. The next successful ingestion will fill this in.</p>
+      </div>`;
+    }
+
+    const sorted = offers.slice().sort((a, b) => {
+      const rankA = FRESHNESS_RANK[a.freshness] ?? 9;
+      const rankB = FRESHNESS_RANK[b.freshness] ?? 9;
+      return rankA - rankB || compareOffers(a, b);
+    });
+    const fresh = sorted.filter(isFreshOffer);
+    const cheapest = fresh[0] || null;
+    const cheapestId = cheapest ? cheapest.public_id : null;
+
+    return `<div class="offers-head">
+        <h3>Current offers</h3>
+        <span class="micro">${fresh.length} fresh of ${offers.length} mapped</span>
+      </div>
+      <ul class="offers-list">
+        ${sorted.map((offer) => offerCardMarkup(offer, cheapestId)).join("")}
+      </ul>
+      <p class="sheet-footnote">${icon("info")} Fresh offers are ranked by unit price, then pack price. Catalogue observations are not guaranteed shelf prices or stock; stale and expired offers are shown for reference but excluded from estimates.</p>`;
+  }
+
+  function renderItemDialogBody(slug) {
+    if (!els.itemDialogContent) return;
+    const item = getItem(slug);
+    if (!item) {
+      document.title = "Item not found — cheapchop";
+      els.itemDialogContent.innerHTML = `<div class="inline-empty">
+        <span class="inline-empty__art" aria-hidden="true">🧭</span>
+        <h2 id="item-dialog-title">Item not found</h2>
+        <p>There is no canonical item with the slug <code>${esc(slug)}</code> in this catalogue.</p>
+        <button type="button" class="btn btn-ink" data-action="close-item-dialog">Back to the catalogue</button>
+      </div>`;
+      return;
+    }
+
+    document.title = `${item.name} — cheapchop`;
+    const mapped = Number(item.mapped_offer_count) || 0;
+    const inList = state.list.includes(slug);
+    const emoji = EMOJI[item.slug] || "🛒";
+    const cached = state.priceCache.get(slug);
+
+    let body = "";
+    if (mapped === 0) {
+      body = `<div class="inline-empty inline-empty--compact">
+        <span class="inline-empty__art" aria-hidden="true">🧺</span>
+        <h3>No confirmed retailer mapping yet.</h3>
+        <p>Add a confirmed SKU match with the cheapchop matching CLI, then run an ingestion. Unconfirmed matches never appear here as prices.</p>
+      </div>`;
+    } else if (!cached || cached.status === "loading") {
+      body = `<div class="loading-card loading-card--inline"><span class="spinner" aria-hidden="true"></span><p>Checking fresh offers…</p></div>`;
+    } else if (cached.status === "error") {
+      body = `<div class="inline-empty inline-empty--compact">
+        <span class="inline-empty__art" aria-hidden="true">${cached.auth ? "🔒" : "📡"}</span>
+        <h3>${cached.auth ? "This API needs a token." : "Couldn’t load offers."}</h3>
+        <p>${esc(cached.message)}</p>
+        <div class="inline-empty__actions">
+          ${cached.auth ? `<button type="button" class="btn btn-ink" data-action="open-token">${icon("lock")} Enter API token</button>` : ""}
+          <button type="button" class="btn btn-outline" data-action="retry-item-price" data-slug="${esc(slug)}">${icon("refresh")} Try again</button>
+        </div>
+      </div>`;
+    } else {
+      body = offersMarkup(cached.data);
+    }
+
+    els.itemDialogContent.innerHTML = `<div class="item-sheet-head">
+        <div class="item-sheet-art" aria-hidden="true">${emoji}</div>
+        <div class="item-sheet-intro">
+          <p class="eyebrow">${esc(categoryLabel(item.category))} · compared per ${esc(item.default_unit)}</p>
+          <h2 id="item-dialog-title">${esc(item.name)}</h2>
+          <p class="sheet-lead">${mapped
+            ? `${plural(mapped, "confirmed retailer mapping")}. Fresh offers are ranked by unit price; older offers stay visible for reference.`
+            : "This canonical ingredient has no confirmed retailer SKUs yet."}</p>
+          <div class="item-sheet-actions">
+            <button type="button" class="btn ${inList ? "btn-ink" : "btn-outline"}" data-action="toggle-list" data-slug="${esc(slug)}" aria-pressed="${inList}">${listToggleLabel(slug)}</button>
+          </div>
+        </div>
+      </div>
+      ${body}`;
+  }
+
+  function openItemDialog(slug) {
+    state.currentItemSlug = slug;
+    if (!els.itemDialog.open) {
+      els.itemDialog.showModal();
+      document.documentElement.classList.add("modal-open");
+    }
+    renderItemDialogBody(slug);
+    const item = getItem(slug);
+    if (item && Number(item.mapped_offer_count) > 0) {
+      const cached = state.priceCache.get(slug);
+      if (!cached || cached.status === "idle") ensurePrice(slug);
+    }
+  }
+
+  function closeItemDialogSilently() {
+    if (!els.itemDialog.open) return;
+    state.suppressItemDialogClose = true;
+    els.itemDialog.close();
+  }
+
+  // ── List / comparison view ──────────────────────────────────────────────
+  function currentListKey() {
+    return state.list.slice().sort().join(",");
+  }
+
+  function bestOfferForRetailer(record, retailerId) {
+    return record.offersByRetailer.get(retailerId) || null;
+  }
+
+  function makePlan(kind, label, picks) {
+    const groupsByStore = new Map();
+    let total = 0;
+    for (const { record, offer } of picks) {
+      total += Number(offer.price_cents) || 0;
+      if (!groupsByStore.has(offer.retailer_id)) groupsByStore.set(offer.retailer_id, []);
+      groupsByStore.get(offer.retailer_id).push({ item: record.item, offer });
+    }
+    const storeIds = [...groupsByStore.keys()].sort(
+      (a, b) => retailerRank(a) - retailerRank(b) || a.localeCompare(b)
+    );
+    const groups = storeIds.map((retailerId) => {
+      const items = groupsByStore.get(retailerId);
+      return {
+        retailerId,
+        name: retailerName(retailerId, items[0]?.offer?.retailer_name),
+        color: retailerColor(retailerId),
+        items,
+        subtotal: items.reduce((sum, entry) => sum + (Number(entry.offer.price_cents) || 0), 0)
+      };
+    });
+    return { kind, label, total, groups, storeIds };
+  }
+
+  function buildListModel(data) {
+    const comparisons = Array.isArray(data?.comparisons) ? data.comparisons : [];
+    const records = [];
+    const missing = [];
+    const seen = new Set();
+
+    for (const result of comparisons) {
+      const offersByRetailer = new Map();
+      for (const offer of result.offers || []) {
+        if (!isFreshOffer(offer)) continue;
+        const existing = offersByRetailer.get(offer.retailer_id);
+        if (!existing || comparePackOffers(offer, existing) < 0) {
+          offersByRetailer.set(offer.retailer_id, offer);
+        }
+      }
+      // List estimates buy one pack of each item, so pick the lowest pack spend.
+      // Item detail still ranks by unit price to show best value per kg/L/each.
+      const cheapest = [...offersByRetailer.values()].sort(comparePackOffers)[0] || null;
+      const record = { item: result.item, cheapest, offersByRetailer };
+      records.push(record);
+      seen.add(result.item.slug);
+      if (!cheapest) missing.push(record);
+    }
+
+    for (const slug of state.list) {
+      if (seen.has(slug)) continue;
+      const item = getItem(slug) || { slug, name: titleCase(slug), category: "other" };
+      missing.push({ item, cheapest: null, offersByRetailer: new Map() });
+    }
+
+    const priced = records.filter((record) => Boolean(record.cheapest));
+    const storeSet = new Set();
+    for (const record of priced) {
+      for (const storeId of record.offersByRetailer.keys()) storeSet.add(storeId);
+    }
+    const allStores = [...storeSet].sort(
+      (a, b) => retailerRank(a) - retailerRank(b) || a.localeCompare(b)
+    );
+
+    let split = null;
+    let one = null;
+    let smart = null;
+
+    if (priced.length) {
+      split = makePlan(
+        "split",
+        "Cheapest split",
+        priced.map((record) => ({ record, offer: record.cheapest }))
+      );
+
+      const oneCandidates = [];
+      for (const storeId of allStores) {
+        const picks = priced.map((record) => ({
+          record,
+          offer: bestOfferForRetailer(record, storeId)
+        }));
+        if (picks.every((pick) => Boolean(pick.offer))) {
+          oneCandidates.push({ storeId, picks, total: picks.reduce((sum, p) => sum + Number(p.offer.price_cents), 0) });
+        }
+      }
+      oneCandidates.sort(
+        (a, b) => a.total - b.total || retailerRank(a.storeId) - retailerRank(b.storeId)
+      );
+      if (oneCandidates.length) {
+        one = makePlan("one", "Best one stop", oneCandidates[0].picks);
+      }
+
+      const pairCandidates = [];
+      for (let i = 0; i < allStores.length; i += 1) {
+        for (let j = i + 1; j < allStores.length; j += 1) {
+          const a = allStores[i];
+          const b = allStores[j];
+          const picks = [];
+          let valid = true;
+          for (const record of priced) {
+            const offerA = bestOfferForRetailer(record, a);
+            const offerB = bestOfferForRetailer(record, b);
+            let chosen = null;
+            if (offerA && offerB) chosen = comparePackOffers(offerA, offerB) <= 0 ? offerA : offerB;
+            else chosen = offerA || offerB;
+            if (!chosen) {
+              valid = false;
+              break;
+            }
+            picks.push({ record, offer: chosen });
+          }
+          if (!valid) continue;
+          const total = picks.reduce((sum, p) => sum + Number(p.offer.price_cents), 0);
+          const used = new Set(picks.map((pick) => pick.offer.retailer_id));
+          pairCandidates.push({ picks, total, stops: used.size, a, b });
+        }
+      }
+      if (!pairCandidates.length && oneCandidates.length) {
+        // Only one store has offers at all; the one-stop plan is the best up-to-two-stop result.
+        smart = { ...one, kind: "smart", label: "One stop covers it" };
+      } else if (pairCandidates.length) {
+        pairCandidates.sort(
+          (x, y) => x.total - y.total || x.stops - y.stops || retailerRank(x.a) - retailerRank(y.a) || retailerRank(x.b) - retailerRank(y.b)
+        );
+        const best = pairCandidates[0];
+        const plan = makePlan(
+          "smart",
+          best.stops <= 1 ? "One stop covers it" : "Best two stops",
+          best.picks
+        );
+        smart = plan;
+      }
+    }
+
+    return { records, missing, priced, plans: { smart, split, one } };
+  }
+
+  function activeListModel() {
+    if (!state.compare || state.compare.status !== "ready") return null;
+    if (state.compare.key !== currentListKey()) return null;
+    return buildListModel(state.compare.data);
+  }
+
+  function ensureCompare() {
+    if (state.currentView !== "list" || !state.list.length) return;
+    const key = currentListKey();
+    if (state.compare.key === key) {
+      if (state.compare.status === "loading" || state.compare.status === "ready") return;
+      if (state.compare.status === "error") return;
+    }
+    state.compare = { key, status: "loading", data: null, error: null };
+    fetchCompare(key);
+  }
+
+  function fetchCompare(key) {
+    const requestedSlugs = state.list.slice();
+    state.compare = { key, status: "loading", data: null, error: null };
+    api(`/v1/compare?items=${encodeURIComponent(requestedSlugs.join(","))}`)
+      .then((data) => {
+        if (state.compare.key !== key) return;
+        state.compare = { key, status: "ready", data, error: null };
+        if (state.currentView === "list" && state.route.name !== "item" && !state.unauthorized) {
+          renderMain("list", { preserveScroll: true });
+        }
+      })
+      .catch((error) => {
+        if (state.compare.key !== key) return;
+        state.compare = { key, status: "error", data: null, error: errorMessage(error) };
+        if (error instanceof AuthError) state.unauthorized = true;
+        if (state.currentView === "list" && state.route.name !== "item") {
+          renderMain("list", { preserveScroll: true });
+        }
+      });
+  }
+
+  function planSavingsMarkup(plan, plans) {
+    if (plan.kind === "one") {
+      return '<span class="save-pill save-pill--neutral">Best single-store trolley</span>';
+    }
+    if (plans.one && plan.total < plans.one.total) {
+      return `<span class="save-pill">Saves ${money(plans.one.total - plan.total)} vs best one-stop</span>`;
+    }
+    if (plans.one && plan.total === plans.one.total) {
+      return '<span class="save-pill save-pill--neutral">Same total as best one-stop</span>';
+    }
+    if (plans.one) {
+      return `<span class="save-pill save-pill--neutral">${money(plan.total - plans.one.total)} more than best one-stop</span>`;
+    }
+    return '<span class="save-pill save-pill--neutral">No single store covers every item</span>';
+  }
+
+  function planMarkup(plan, plans) {
+    return `<div class="plan-summary">
+        <div>
+          <p class="eyebrow">${esc(plan.label)}</p>
+          <div class="plan-total">${money(plan.total)}</div>
+          <p class="plan-stops">${icon("basket")} ${plural(plan.groups.length, "stop")} · ${esc(plan.groups.map((group) => group.name).join(" + "))}</p>
+        </div>
+        <div class="plan-compare">
+          ${planSavingsMarkup(plan, plans)}
+          <span class="micro">One pack of each priced item · lowest pack price at each eligible stop</span>
+        </div>
+      </div>
+      <div class="store-groups">
+        ${plan.groups.map((group) => `<section class="store-group" style="--store-color:${group.color}" aria-label="${esc(group.name)} items">
+          <header class="store-group__head">
+            <span class="store-name store-name--large"><i class="store-dot" aria-hidden="true"></i>${esc(group.name)}</span>
+            <span class="store-group__sum">${plural(group.items.length, "item")} · <strong>${money(group.subtotal)}</strong></span>
+          </header>
+          <ul class="store-items">
+            ${group.items.map(({ item, offer }) => `<li class="store-item">
+              <div class="store-item__main">
+                <button type="button" class="store-item__name" data-action="open-item" data-slug="${esc(item.slug)}">${esc(item.name)}</button>
+                <span class="store-item__meta">${esc(offer.name)}${offer.size_text ? ` · ${esc(offer.size_text)}` : ""} · ${money(offer.unit_price_cents)}/${esc(offer.base_unit)}${offer.offer_kind === "promotion" ? ' · <span class="mini-tag">Special</span>' : ""}</span>
+              </div>
+              <span class="store-item__price">${money(offer.price_cents)}</span>
+            </li>`).join("")}
+          </ul>
+        </section>`).join("")}
+      </div>`;
+  }
+
+  function missingMarkup(missing) {
+    if (!missing.length) return "";
+    return `<section class="unpriced-panel" aria-labelledby="unpriced-title">
+      <div class="unpriced-head">
+        <div>
+          <p class="eyebrow">Needs a price check</p>
+          <h3 id="unpriced-title">${plural(missing.length, "item")} without a fresh price</h3>
+        </div>
+        <p class="micro">These stay on your list, but are left out of the estimates until an offer is fresh.</p>
+      </div>
+      <ul class="unpriced-list">
+        ${missing.map((record) => `<li>
+          <button type="button" class="store-item__name" data-action="open-item" data-slug="${esc(record.item.slug)}">${esc(record.item.name)}</button>
+          <span class="micro">No fresh in-stock offer</span>
+          <button type="button" class="icon-button icon-button--small" data-action="remove-from-list" data-slug="${esc(record.item.slug)}" aria-label="Remove ${esc(record.item.name)} from my list">${icon("close")}</button>
+        </li>`).join("")}
+      </ul>
+    </section>`;
+  }
+
+  function listResultsMarkup() {
+    if (!state.list.length) {
+      return `<div class="empty-state">
+        <span class="empty-state__art" aria-hidden="true">🧺</span>
+        <p class="eyebrow">Nothing in the basket yet</p>
+        <h2>Build a shortlist from the catalogue.</h2>
+        <p>Add ingredients you actually need. We’ll compare fresh mapped offers and show the cheapest split, best one-stop and best two-stop shop.</p>
+        <a class="btn btn-ink" href="#/">${icon("arrow")} Browse the catalogue</a>
+      </div>`;
+    }
+
+    const key = currentListKey();
+    const compare = state.compare;
+    if (!compare || compare.key !== key || compare.status === "loading" || compare.status === "idle") {
+      return `<div class="loading-card"><span class="spinner" aria-hidden="true"></span><p>Comparing fresh prices for your list…</p></div>`;
+    }
+    if (compare.status === "error") {
+      return `<div class="inline-empty">
+        <span class="inline-empty__art" aria-hidden="true">📡</span>
+        <h3>Couldn’t compare your list.</h3>
+        <p>${esc(compare.error)}</p>
+        <button type="button" class="btn btn-ink" data-action="retry-compare">${icon("refresh")} Try again</button>
+      </div>`;
+    }
+
+    const model = activeListModel();
+    state.lastListModel = model || null;
+    if (!model) return "";
+
+    const modeDefs = [
+      { id: "smart", label: "Two stops", plan: model.plans.smart },
+      { id: "split", label: "Cheapest split", plan: model.plans.split },
+      { id: "one", label: "One stop", plan: model.plans.one }
+    ];
+    let mode = state.planMode;
+    if (!model.plans[mode]) mode = ["smart", "split", "one"].find((id) => model.plans[id]) || "smart";
+    state.planMode = mode;
+    const plan = model.plans[mode] || null;
+
+    if (!plan) {
+      return `${missingMarkup(model.missing) || `<div class="inline-empty"><span class="inline-empty__art" aria-hidden="true">🧾</span><h3>No fresh prices yet.</h3><p>Every item on your list is missing a fresh mapped offer. Check back after the next ingestion.</p></div>`}`;
+    }
+
+    return `<div class="plan-tabs" role="group" aria-label="Shopping plan style">
+        ${modeDefs.map((def) => `<button type="button" class="plan-tab ${def.id === mode ? "is-active" : ""}" data-plan-mode="${def.id}" aria-pressed="${def.id === mode}" ${def.plan ? "" : "disabled"} title="${def.plan ? "" : "Not available with the current fresh prices"}">${def.label}</button>`).join("")}
+      </div>
+      ${planMarkup(plan, model.plans)}
+      ${missingMarkup(model.missing)}
+      <p class="list-footnote">${icon("info")} Estimate buys one pack of each priced item and picks the lowest pack price at each eligible store; unit prices show pack value. Prices are not guaranteed shelf prices or stock.</p>`;
+  }
+
+  function listViewMarkup() {
+    const count = state.list.length;
+    return `<section class="page-view list-view" aria-labelledby="list-heading">
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">Your weekly shortlist</p>
+          <h1 id="list-heading">My list ${count ? `<span class="heading-count">${count}</span>` : ""}</h1>
+          <p class="page-dek">Pick a plan that matches how many shops you’ll actually do. Every estimate uses fresh offers only.</p>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn btn-outline" data-action="copy-list" ${count ? "" : "disabled"}>${icon("basket")} Copy list</button>
+          <button type="button" class="btn btn-ghost" data-action="clear-list" ${count ? "" : "disabled"}>Clear</button>
+        </div>
+      </div>
+      ${listResultsMarkup()}
+    </section>`;
+  }
+
+  function removeListItem(slug) {
+    if (!state.list.includes(slug)) return;
+    state.list = state.list.filter((item) => item !== slug);
+    saveList();
+    const item = getItem(slug);
+    toast(`${item?.name || "Item"} removed from your list`);
+    if (state.currentView === "list") {
+      renderMain("list", { preserveScroll: true });
+    }
+  }
+
+  function clearList() {
+    if (!state.list.length) return;
+    if (state.list.length > 2 && !window.confirm("Clear every item from your list?")) return;
+    state.list = [];
+    state.compare = { key: null, status: "idle", data: null, error: null };
+    state.lastListModel = null;
+    saveList();
+    toast("List cleared");
+    if (state.currentView === "list") renderMain("list", { preserveScroll: true });
+  }
+
+  function toggleListItem(slug) {
+    if (!slug) return;
+    const item = getItem(slug);
+    if (state.list.includes(slug)) {
+      state.list = state.list.filter((entry) => entry !== slug);
+      toast(`${item?.name || "Item"} removed from your list`);
+    } else {
+      state.list = [...state.list, slug];
+      toast(`${item?.name || "Item"} added to your list`);
+    }
+    saveList();
+    updateListToggleButtons(slug);
+    // Keep the list/compare cache honest; the underlying view refreshes when the sheet closes.
+  }
+
+  function buildCopyText() {
+    const lines = ["cheapchop shopping list", ""];
+    const model = activeListModel();
+    const modePlans = model ? model.plans : {};
+    let plan = modePlans[state.planMode] || null;
+    if (!plan && model) plan = ["smart", "split", "one"].map((id) => modePlans[id]).find(Boolean) || null;
+
+    if (plan) {
+      lines.push(`${plan.label}: ${money(plan.total)} · ${plan.groups.map((group) => group.name).join(" + ")}`);
+      for (const group of plan.groups) {
+        lines.push("", `${group.name} — ${money(group.subtotal)}`);
+        for (const { item, offer } of group.items) {
+          lines.push(`- ${item.name}: ${offer.name}${offer.size_text ? ` (${offer.size_text})` : ""} — ${money(offer.price_cents)} (${money(offer.unit_price_cents)}/${offer.base_unit})`);
+        }
+      }
+      if (model.missing.length) {
+        lines.push("", "No fresh price yet:");
+        for (const record of model.missing) lines.push(`- ${record.item.name}`);
+      }
+    } else {
+      for (const slug of state.list) {
+        const item = getItem(slug);
+        lines.push(`- ${item ? item.name : titleCase(slug)}`);
+      }
+    }
+    lines.push("", "One pack of each priced item at the lowest pack price; catalogue prices are not guaranteed shelf prices or stock.");
+    return lines.join("\n");
+  }
+
+  function fallbackCopy(text) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "0";
+    area.style.left = "-9999px";
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    area.remove();
+    return ok;
+  }
+
+  async function copyList() {
+    if (!state.list.length) return;
+    const text = buildCopyText();
+    let copied = false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) copied = fallbackCopy(text);
+    if (copied) {
+      toast("Shopping list copied to clipboard");
+    } else {
+      window.prompt("Copy your shopping list", text);
+    }
+  }
+
+  // ── Data / status view ──────────────────────────────────────────────────
+  function sourceStatusClass(status) {
+    return ["succeeded", "partial", "failed", "running"].includes(status) ? status : "neutral";
+  }
+
+  function sourceStatusLabel(status) {
+    if (status === "succeeded") return "Succeeded";
+    if (status === "partial") return "Partial";
+    if (status === "failed") return "Failed";
+    if (status === "running") return "Running";
+    return titleCase(status || "unknown");
+  }
+
+  function formatMinutes(minutes) {
+    if (minutes == null) return "Date-based";
+    const value = Number(minutes);
+    if (!Number.isFinite(value)) return "—";
+    if (value % 60 === 0) return `${value / 60} h`;
+    return `${(value / 60).toFixed(1)} h`;
+  }
+
+  function sourceCardMarkup(source) {
+    const status = sourceStatusClass(source.last_status);
+    const sourceName = source.source_id === "manual" ? "Manual entries" : titleCase(source.source_id);
+    const storeName = retailerName(source.retailer_id);
+    const run = source.latest_run;
+    const runSummary = run
+      ? `${plural(run.offer_count || 0, "offer")} · ${plural(run.request_count || 0, "request")} · ${plural(run.error_count || 0, "error")}`
+      : "No run recorded";
+    const windowText = source.stale_after_minutes == null ? "Manual date-based" : `${formatMinutes(source.stale_after_minutes)} window`;
+    return `<article class="source-card">
+      <header class="source-card__head">
+        <div>
+          <p class="eyebrow">Source · ${esc(source.source_id)}</p>
+          <h3>${esc(storeName)} ${source.source_id === "manual" ? '<span class="soft-tag">manual</span>' : source.source_id !== source.retailer_id ? `<span class="source-sub">${esc(titleCase(source.source_id))}</span>` : ""}</h3>
+        </div>
+        <span class="status-pill status-pill--${status}">${esc(sourceStatusLabel(source.last_status))}</span>
+      </header>
+      <dl class="source-stats">
+        <div><dt>Last attempt</dt><dd>${timeAgoEl(source.last_attempt_at)}</dd></div>
+        <div><dt>Last success</dt><dd>${timeAgoEl(source.last_success_at)}</dd></div>
+        <div><dt>Freshness window</dt><dd>${esc(windowText)}</dd></div>
+        <div><dt>Latest run</dt><dd>${esc(runSummary)}</dd></div>
+      </dl>
+      ${run ? `<p class="source-run">${run.replay_of_run_id ? "Replay" : "Run"} <code>${esc(String(run.id).slice(0, 8))}</code>${run.finished_at ? ` finished ${timeAgoEl(run.finished_at)}` : ""} · parser v${esc(run.parser_version)}</p>` : ""}
+      ${source.message ? `<p class="source-message">${esc(source.message)}</p>` : ""}
+    </article>`;
+  }
+
+  function sourcesMarkup() {
+    if (state.sourcesError && !Array.isArray(state.sources)) {
+      return `<div class="inline-empty inline-empty--compact">
+        <span class="inline-empty__art" aria-hidden="true">📡</span>
+        <h3>Couldn’t load source health.</h3>
+        <p>${esc(state.sourcesError)}</p>
+        <button type="button" class="btn btn-outline" data-action="refresh-data">${icon("refresh")} Try again</button>
+      </div>`;
+    }
+    const sources = Array.isArray(state.sources) ? state.sources : [];
+    if (!sources.length) {
+      return `<div class="inline-empty inline-empty--compact">
+        <span class="inline-empty__art" aria-hidden="true">🗂️</span>
+        <h3>No source health rows yet.</h3>
+        <p>Run an ingestion with <code>cheapchop ingest run</code> to populate per-source health and latest run stats.</p>
+      </div>`;
+    }
+    return `<div class="source-grid">
+      ${sources.map(sourceCardMarkup).join("")}
+    </div>
+    ${state.sourcesError ? `<p class="source-warning">${icon("alert")} ${esc(state.sourcesError)}</p>` : ""}`;
+  }
+
+  function dataViewMarkup() {
+    const hasToken = Boolean(getToken());
+    return `<section class="page-view data-view" aria-labelledby="data-heading">
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">Data &amp; operations</p>
+          <h1 id="data-heading">Where the prices come from.</h1>
+          <p class="page-dek">Source health, freshness rules and the provenance behind every estimate. A failed run never makes an old price fresher.</p>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn btn-outline" data-action="refresh-data">${icon("refresh")} Refresh data</button>
+        </div>
+      </div>
+      <div class="data-layout">
+        <section class="data-panel" aria-labelledby="sources-title">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Source health</p>
+              <h2 id="sources-title">Latest successful checks</h2>
+            </div>
+            <span class="micro">One row per source and retailer; manual entries never overwrite automated health.</span>
+          </div>
+          ${sourcesMarkup()}
+        </section>
+        <aside class="data-side">
+          <section class="info-card">
+            <p class="eyebrow">Freshness rules</p>
+            <h2>When a price is fresh</h2>
+            <ul class="rule-list">
+              <li><strong>Automated offers</strong> stay fresh for the source window after a successful check — 36 hours by default. A failed run lets them age out.</li>
+              <li><strong>Manual entries</strong> stay fresh through <code>valid_until</code> when set, otherwise for 14 days from <code>observed_at</code>. Re-importing unchanged YAML doesn’t reset the clock.</li>
+              <li><strong>Promotions without an end date</strong> expire at the next Tuesday 23:59 Australia/Sydney. Multibuy offers are shown, but ranking uses the single-pack unit price.</li>
+            </ul>
+          </section>
+          <section class="info-card">
+            <p class="eyebrow">This app</p>
+            <h2>Access &amp; offline reading</h2>
+            <p class="micro">${hasToken
+              ? "A bearer token is saved in this browser’s local storage. It is sent only to the configured catalogue API."
+              : "No bearer token is saved. If the server sets CHEAPCHOP_API_TOKEN, enter it to unlock /v1 data."}</p>
+            <div class="info-actions">
+              <button type="button" class="btn btn-outline" data-action="open-token">${icon("lock")} ${hasToken ? "Change token" : "API token settings"}</button>
+              <button type="button" class="btn btn-outline" data-action="install-app" ${state.deferredInstall ? "" : "hidden"}>${icon("download")} Install app</button>
+            </div>
+            <p class="micro">On iPhone or iPad use <strong>Share → Add to Home Screen</strong>. On desktop use the install control in the address bar if your browser offers it. Offline reads show the last data this device fetched and are clearly marked as saved data.</p>
+            <p class="micro">Catalogue observations, not binding offers or stock guarantees. Not affiliated with any retailer.</p>
+          </section>
+        </aside>
+      </div>
+    </section>`;
+  }
+
+  // ── Error / auth / loading states ───────────────────────────────────────
+  function loadingMarkup(text = "Loading the catalogue…") {
+    return `<section class="loading-state"><div class="loading-card"><span class="spinner" aria-hidden="true"></span><p>${esc(text)}</p></div></section>`;
+  }
+
+  function authGateMarkup() {
+    return `<section class="state-page">
+      <div class="state-card state-card--auth">
+        <span class="state-art" aria-hidden="true">🔒</span>
+        <p class="eyebrow">Private catalogue</p>
+        <h1>This API needs a token.</h1>
+        <p>The server answered <code>401 Unauthorized</code>. Enter its <code>CHEAPCHOP_API_TOKEN</code> to read the catalogue and prices. The token stays in this browser and is sent only to the configured API.</p>
+        <div class="state-actions">
+          <button type="button" class="btn btn-ink" data-action="open-token">${icon("lock")} Enter API token</button>
+          <button type="button" class="btn btn-outline" data-action="refresh-data">${icon("refresh")} Try again</button>
+        </div>
+      </div>
+    </section>`;
+  }
+
+  function errorStateMarkup() {
+    return `<section class="state-page">
+      <div class="state-card">
+        <span class="state-art" aria-hidden="true">📡</span>
+        <p class="eyebrow">Connection problem</p>
+        <h1>Couldn’t load the catalogue.</h1>
+        <p>${esc(state.itemsError || "The catalogue API did not respond.")}</p>
+        <div class="state-actions">
+          <button type="button" class="btn btn-ink" data-action="refresh-data">${icon("refresh")} Try again</button>
+          <button type="button" class="btn btn-outline" data-action="open-token">${icon("lock")} API token settings</button>
+        </div>
+        <p class="micro">Running locally? Start the API with <code>cheapchop serve</code>, then reload this page.</p>
+      </div>
+    </section>`;
+  }
+
+  function emptyCatalogueMarkup() {
+    return `${heroMarkup([])}
+      <section class="catalogue-section">
+        <div class="empty-state">
+          <span class="empty-state__art" aria-hidden="true">🌱</span>
+          <p class="eyebrow">Catalogue is empty</p>
+          <h2>No canonical items yet.</h2>
+          <p>Load the seed catalogue on the server with <code>cheapchop db upgrade</code> and <code>cheapchop seed load</code>, then refresh.</p>
+          <button type="button" class="btn btn-ink" data-action="refresh-data">${icon("refresh")} Refresh data</button>
+        </div>
+      </section>`;
+  }
+
+  // ── Main render and routing ─────────────────────────────────────────────
+  function titleForView(view) {
+    if (view === "list") return "My list — cheapchop";
+    if (view === "data") return "Data & source health — cheapchop";
+    return "cheapchop — Sydney grocery price guide";
+  }
+
+  function setActiveNav(view) {
+    $$("[data-nav-link]").forEach((node) => {
+      const active = node.getAttribute("data-nav-link") === view;
+      node.classList.toggle("is-active", active);
+      if (active) node.setAttribute("aria-current", "page");
+      else node.removeAttribute("aria-current");
+    });
+  }
+
+  function renderMain(view, { preserveScroll = false } = {}) {
+    const name = ["catalogue", "list", "data"].includes(view) ? view : "catalogue";
+    const previousView = state.currentView;
+    const scrollY = window.scrollY;
+    state.currentView = name;
+    setActiveNav(name);
+    document.title = titleForView(name);
+
+    let html;
+    if (state.loading && !state.items) {
+      html = loadingMarkup();
+    } else if (state.unauthorized) {
+      html = authGateMarkup();
+    } else if (name === "data") {
+      html = dataViewMarkup();
+    } else if (name === "list") {
+      html = listViewMarkup();
+    } else if (state.itemsError && !Array.isArray(state.items)) {
+      html = errorStateMarkup();
+    } else if (Array.isArray(state.items) && !state.items.length) {
+      html = emptyCatalogueMarkup();
+    } else {
+      html = catalogueMarkup();
+    }
+
+    els.app.innerHTML = html;
+    updateInstallButtons();
+
+    if (name === "catalogue" && !state.unauthorized && !(state.loading && !state.items) && Array.isArray(state.items) && state.items.length) {
+      bindCatalogueControls();
+      updateCatalogueResults();
+    }
+    if (name === "list" && !state.unauthorized && state.list.length) {
+      ensureCompare();
+    }
+
+    if (preserveScroll || previousView === name) {
+      requestAnimationFrame(() => window.scrollTo(0, scrollY));
+    }
+  }
+
+  function handleInitialRoute() {
+    state.route = parseRoute();
+    if (state.route.name === "item") {
+      renderMain("catalogue");
+      if (!state.unauthorized && Array.isArray(state.items) && state.items.length) {
+        openItemDialog(state.route.slug);
+      }
+      return;
+    }
+    renderMain(state.route.name);
+  }
+
+  function handleHashChange() {
+    const previous = state.route;
+    const next = parseRoute();
+    if (previous.name === next.name && previous.slug === next.slug) return;
+    state.route = next;
+
+    if (next.name === "item") {
+      if (previous.name !== "item") {
+        state.itemFromApp = Boolean(previous && previous.name !== "item");
+        state.itemReturnHash = previous ? hashForRoute(previous) : "#/";
+      }
+      if (!state.currentView) {
+        state.currentView = "catalogue";
+      }
+      if (state.unauthorized) {
+        renderMain(state.currentView, { preserveScroll: true });
+        return;
+      }
+      if (Array.isArray(state.items) && state.items.length) {
+        openItemDialog(next.slug);
+      } else if (!state.loading) {
+        renderMain(state.currentView, { preserveScroll: true });
+      }
+      return;
+    }
+
+    const previousWasItem = previous.name === "item";
+    closeItemDialogSilently();
+    const sameView = state.currentView === next.name;
+    renderMain(next.name, { preserveScroll: previousWasItem && sameView });
+    if (!previousWasItem || !sameView) window.scrollTo({ top: 0, behavior: "auto" });
+  }
+
+  function onItemDialogClose() {
+    document.documentElement.classList.remove("modal-open");
+    if (state.suppressItemDialogClose) {
+      state.suppressItemDialogClose = false;
+      return;
+    }
+    if (state.route.name !== "item") return;
+    if (state.itemFromApp) {
+      history.back();
+    } else {
+      location.replace("#/");
+    }
+  }
+
+  // ── Data loading ────────────────────────────────────────────────────────
+  async function refreshData({ initial = false } = {}) {
+    if (state.refreshing) {
+      state.refreshQueued = true;
+      return;
+    }
+    state.refreshing = true;
+    state.loading = true;
+    state.unauthorized = false;
+    state.itemsError = null;
+    state.sourcesError = null;
+    state.cacheEpoch += 1;
+    state.priceCache.clear();
+    state.pricePromises.clear();
+    state.compare = { key: null, status: "idle", data: null, error: null };
+    state.lastListModel = null;
+    const hadItems = Array.isArray(state.items);
+    const scrollY = window.scrollY;
+
+    if (!hadItems && !initial) {
+      renderMain(state.route.name === "item" ? "catalogue" : state.route.name);
+    }
+
+    try {
+      const [itemsResult, sourcesResult] = await Promise.allSettled([
+        api("/v1/items?limit=500"),
+        api("/v1/sources")
+      ]);
+
+      if (itemsResult.status === "fulfilled") {
+        state.items = Array.isArray(itemsResult.value.items) ? itemsResult.value.items : [];
+        state.itemsError = null;
+      } else {
+        state.itemsError = errorMessage(itemsResult.reason);
+        if (itemsResult.reason instanceof AuthError) state.unauthorized = true;
+      }
+
+      if (sourcesResult.status === "fulfilled") {
+        state.sources = Array.isArray(sourcesResult.value.sources) ? sourcesResult.value.sources : [];
+        state.sourcesError = null;
+      } else {
+        state.sourcesError = errorMessage(sourcesResult.reason);
+        if (sourcesResult.reason instanceof AuthError) state.unauthorized = true;
+      }
+    } finally {
+      state.loading = false;
+      state.refreshing = false;
+    }
+
+    updateTokenButton();
+    updateOfflineUi();
+
+    if (state.refreshQueued) {
+      state.refreshQueued = false;
+      return refreshData({ initial: initial || state.currentView === null });
+    }
+
+    if (initial) {
+      handleInitialRoute();
+      return;
+    }
+
+    state.route = parseRoute();
+    if (state.route.name === "item") {
+      const underlying = state.currentView || "catalogue";
+      renderMain(underlying, { preserveScroll: true });
+      if (!state.unauthorized && Array.isArray(state.items) && state.items.length) {
+        openItemDialog(state.route.slug);
+      } else {
+        closeItemDialogSilently();
+      }
+    } else {
+      renderMain(state.route.name, { preserveScroll: true });
+    }
+    requestAnimationFrame(() => window.scrollTo(0, scrollY));
+  }
+
+  // ── Toast, install prompt, token dialog ─────────────────────────────────
+  function toast(message) {
+    if (!els.toast) return;
+    els.toast.textContent = message;
+    els.toast.classList.add("is-visible");
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      els.toast.classList.remove("is-visible");
+      state.toastTimer = null;
+    }, 2600);
+  }
+
+  function updateInstallButtons() {
+    if (els.installButton) els.installButton.hidden = !state.deferredInstall;
+    $$("[data-action='install-app']").forEach((button) => {
+      button.hidden = !state.deferredInstall;
+    });
+  }
+
+  async function promptInstall() {
+    const promptEvent = state.deferredInstall;
+    if (!promptEvent) return;
+    state.deferredInstall = null;
+    updateInstallButtons();
+    promptEvent.prompt();
+    try {
+      const choice = await promptEvent.userChoice;
+      if (choice && choice.outcome === "accepted") toast("cheapchop is being installed");
+    } catch {
+      // The browser dismissed the prompt.
+    }
+  }
+
+  function clearOfflineApiCache() {
+    if (!("caches" in window)) return;
+    caches.delete("cheapchop-api-v1").catch(() => {});
+  }
+
+  function openTokenDialog() {
+    if (!els.tokenDialog || els.tokenDialog.open) return;
+    els.tokenInput.value = getToken();
+    els.tokenInput.type = "password";
+    els.tokenVisibility.textContent = "Show";
+    els.tokenVisibility.setAttribute("aria-pressed", "false");
+    els.tokenError.hidden = true;
+    els.tokenError.textContent = "";
+    els.tokenDialog.showModal();
+    requestAnimationFrame(() => els.tokenInput.focus());
+  }
+
+  function closeTokenDialog() {
+    if (els.tokenDialog && els.tokenDialog.open) els.tokenDialog.close();
+  }
+
+  function saveTokenFromForm() {
+    const value = els.tokenInput.value.trim();
+    if (!value) {
+      els.tokenError.textContent = "Enter a token, or use Clear token to remove the saved one.";
+      els.tokenError.hidden = false;
+      els.tokenInput.focus();
+      return;
+    }
+    storage.set(TOKEN_KEY, value);
+    clearOfflineApiCache();
+    updateTokenButton();
+    closeTokenDialog();
+    toast("API token saved in this browser");
+    refreshData();
+  }
+
+  function clearToken() {
+    storage.remove(TOKEN_KEY);
+    clearOfflineApiCache();
+    els.tokenInput.value = "";
+    updateTokenButton();
+    closeTokenDialog();
+    toast("API token cleared from this browser");
+    state.unauthorized = false;
+    refreshData();
+  }
+
+  // ── Event handlers ──────────────────────────────────────────────────────
+  function handleAction(actionEl, event) {
+    const action = actionEl.getAttribute("data-action");
+    switch (action) {
+      case "clear-search": {
+        event.preventDefault();
+        state.query = "";
+        const input = $("#catalogue-search");
+        if (input) {
+          input.value = "";
+          input.focus();
+        }
+        const clear = $(".search-clear");
+        if (clear) clear.hidden = true;
+        updateCatalogueResults();
+        break;
+      }
+      case "clear-filters": {
+        event.preventDefault();
+        state.query = "";
+        state.category = "all";
+        const input = $("#catalogue-search");
+        if (input) input.value = "";
+        const clear = $(".search-clear");
+        if (clear) clear.hidden = true;
+        updateCatalogueResults();
+        break;
+      }
+      case "refresh-data": {
+        event.preventDefault();
+        refreshData();
+        break;
+      }
+      case "open-token": {
+        event.preventDefault();
+        openTokenDialog();
+        break;
+      }
+      case "open-item": {
+        event.preventDefault();
+        const slug = actionEl.getAttribute("data-slug");
+        if (!slug) break;
+        if (location.hash === `#/item/${encodeURIComponent(slug)}`) {
+          handleHashChange();
+        } else {
+          location.hash = `#/item/${encodeURIComponent(slug)}`;
+        }
+        break;
+      }
+      case "toggle-list": {
+        event.preventDefault();
+        toggleListItem(actionEl.getAttribute("data-slug"));
+        break;
+      }
+      case "retry-item-price": {
+        event.preventDefault();
+        ensurePrice(actionEl.getAttribute("data-slug"), { force: true });
+        break;
+      }
+      case "copy-list": {
+        event.preventDefault();
+        copyList();
+        break;
+      }
+      case "clear-list": {
+        event.preventDefault();
+        clearList();
+        break;
+      }
+      case "remove-from-list": {
+        event.preventDefault();
+        removeListItem(actionEl.getAttribute("data-slug"));
+        break;
+      }
+      case "retry-compare": {
+        event.preventDefault();
+        const key = currentListKey();
+        if (key) fetchCompare(key);
+        break;
+      }
+      case "install-app": {
+        event.preventDefault();
+        promptInstall();
+        break;
+      }
+      case "close-item-dialog": {
+        event.preventDefault();
+        const fromApp = state.itemFromApp;
+        if (els.itemDialog.open) {
+          state.suppressItemDialogClose = true;
+          els.itemDialog.close();
+        }
+        if (fromApp) history.back();
+        else location.replace("#/");
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  function bindEvents() {
+    document.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+
+      const actionEl = target.closest("[data-action]");
+      if (actionEl) {
+        handleAction(actionEl, event);
+        return;
+      }
+
+      const categoryEl = target.closest("[data-filter-category]");
+      if (categoryEl) {
+        event.preventDefault();
+        state.category = categoryEl.getAttribute("data-filter-category") || "all";
+        updateCatalogueResults();
+        return;
+      }
+
+      const modeEl = target.closest("[data-plan-mode]");
+      if (modeEl) {
+        event.preventDefault();
+        if (modeEl.disabled) return;
+        state.planMode = modeEl.getAttribute("data-plan-mode") || "smart";
+        if (state.currentView === "list") renderMain("list", { preserveScroll: true });
+        return;
+      }
+
+      const card = target.closest(".item-card[data-slug]");
+      if (card) {
+        event.preventDefault();
+        const slug = card.getAttribute("data-slug");
+        const hash = `#/item/${encodeURIComponent(slug)}`;
+        if (location.hash === hash) {
+          handleHashChange();
+        } else {
+          location.hash = hash;
+        }
+      }
+    });
+
+    window.addEventListener("hashchange", handleHashChange);
+
+    window.addEventListener("online", () => {
+      state.online = true;
+      updateOfflineUi();
+      refreshData();
+    });
+    window.addEventListener("offline", () => {
+      state.online = false;
+      updateOfflineUi();
+    });
+
+    window.addEventListener("beforeinstallprompt", (event) => {
+      event.preventDefault();
+      state.deferredInstall = event;
+      updateInstallButtons();
+    });
+    window.addEventListener("appinstalled", () => {
+      state.deferredInstall = null;
+      updateInstallButtons();
+      toast("cheapchop installed");
+    });
+
+    if (els.installButton) {
+      els.installButton.addEventListener("click", promptInstall);
+    }
+    if (els.retryButton) {
+      els.retryButton.addEventListener("click", () => refreshData());
+    }
+    if (els.tokenButton) {
+      els.tokenButton.addEventListener("click", openTokenDialog);
+    }
+    if (els.tokenClose) {
+      els.tokenClose.addEventListener("click", closeTokenDialog);
+    }
+    if (els.tokenDialog) {
+      els.tokenDialog.addEventListener("click", (event) => {
+        if (event.target === els.tokenDialog) closeTokenDialog();
+      });
+    }
+    if (els.tokenVisibility) {
+      els.tokenVisibility.addEventListener("click", () => {
+        const show = els.tokenInput.type === "password";
+        els.tokenInput.type = show ? "text" : "password";
+        els.tokenVisibility.textContent = show ? "Hide" : "Show";
+        els.tokenVisibility.setAttribute("aria-pressed", String(show));
+        els.tokenInput.focus();
+      });
+    }
+    if (els.tokenForm) {
+      els.tokenForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        saveTokenFromForm();
+      });
+    }
+    if (els.tokenClear) {
+      els.tokenClear.addEventListener("click", clearToken);
+    }
+    if (els.tokenInput) {
+      els.tokenInput.addEventListener("input", () => {
+        els.tokenError.hidden = true;
+      });
+    }
+
+    if (els.itemDialog) {
+      els.itemDialog.addEventListener("close", onItemDialogClose);
+      els.itemDialog.addEventListener("click", (event) => {
+        if (event.target === els.itemDialog) els.itemDialog.close();
+      });
+    }
+    if (els.itemDialogClose) {
+      els.itemDialogClose.addEventListener("click", () => {
+        if (els.itemDialog.open) els.itemDialog.close();
+      });
+    }
+
+    setInterval(refreshTimeLabels, 60000);
+  }
+
+  function registerServiceWorker() {
+    if (!("serviceWorker" in navigator)) return;
+    const secure = location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+    if (!secure) return;
+    window.addEventListener("load", () => {
+      navigator.serviceWorker
+        .register(new URL("./sw.js", document.baseURI).href)
+        .catch(() => {
+          // The app still works online without the service worker.
+        });
+    });
+  }
+
+  function init() {
+    updateTokenButton();
+    updateListBadges();
+    updateOfflineUi();
+    updateInstallButtons();
+    bindEvents();
+    registerServiceWorker();
+    refreshData({ initial: true });
+  }
+
+  init();
+})();
