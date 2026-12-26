@@ -1,0 +1,85 @@
+# Production stack for a single freshness-first VM (Oracle Always Free / small VPS).
+# Copy .env.example to .env, set POSTGRES_PASSWORD, CHEAPCHOP_API_TOKEN and
+# CHEAPCHOP_DOMAIN (DNS must point at this host), then:
+#   docker compose -f docker-compose.prod.yml up -d --build
+# The API/PWA is only exposed through Caddy on 80/443; Postgres is internal.
+name: cheapchop
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cheapchop}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-cheapchop}
+      TZ: Australia/Sydney
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-cheapchop} -d ${POSTGRES_DB:-cheapchop}",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cheapchop-api:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      CHEAPCHOP_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-cheapchop}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-cheapchop}
+      CHEAPCHOP_RAW_DATA_DIR: /data/raw
+      CHEAPCHOP_CONFIG_DIR: /app/config
+      CHEAPCHOP_API_TOKEN: ${CHEAPCHOP_API_TOKEN:?Set CHEAPCHOP_API_TOKEN in .env}
+      CHEAPCHOP_FETCH_MIN_DELAY_SECONDS: ${CHEAPCHOP_FETCH_MIN_DELAY_SECONDS:-1.5}
+      CHEAPCHOP_FETCH_MAX_RETRIES: ${CHEAPCHOP_FETCH_MAX_RETRIES:-2}
+      TZ: Australia/Sydney
+    volumes:
+      - cheapchop_data:/data
+    expose:
+      - "8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    # Inherits Dockerfile CMD: cheapchop serve --host 0.0.0.0 --port 8000
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      CHEAPCHOP_DOMAIN: ${CHEAPCHOP_DOMAIN:?Set CHEAPCHOP_DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  cheapchop_data:
+  caddy_data:
+  caddy_config:

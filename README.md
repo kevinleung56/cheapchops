@@ -211,6 +211,30 @@ It runs `cheapchop ingest tick --source all` every 15 minutes via `StartInterval
 
 **Coles access caveat:** Phase 0 pass 1 was challenge-blocked; pass 2 (~9.4 hours later) recovered intermittently, and later live checks showed the same pattern (valid HTML parsed into 58 offers, then challenges after a burst). The adaptive mode is designed for that reality and is the default Coles path, but it has not yet been proven over days on a cloud IP. If it stays blocked, entries age stale and manual Coles prices cover gaps. A full 24-hour probe is still useful before relying on unattended Coles coverage: `.venv/bin/python scripts/phase0_probe.py --delay 1.5`.
 
+## Deploying the production stack (single VM)
+
+`docker-compose.prod.yml` runs PostgreSQL 16, the API + PWA container, and Caddy (automatic HTTPS) on one Ubuntu Docker host. Only Caddy publishes ports (80/443); Postgres stays on the internal Compose network.
+
+1. Point a hostname's DNS A/AAAA record at the VM and allow inbound 80/443 (and SSH) in the firewall/security list.
+2. Clone the repo and create `.env` from `.env.example`. Set:
+   - `POSTGRES_PASSWORD` — URL-safe random value, e.g. `openssl rand -hex 24`
+   - `CHEAPCHOP_API_TOKEN` — e.g. `openssl rand -hex 32` (you will enter this in the PWA)
+   - `CHEAPCHOP_DOMAIN` — the public hostname
+   - keep `POSTGRES_USER` / `POSTGRES_DB` as `cheapchop` unless you also change the URL builder in `docker-compose.prod.yml`
+3. Start the stack and initialise the database:
+   ```bash
+   docker compose -f docker-compose.prod.yml up -d --build
+   docker compose -f docker-compose.prod.yml exec api cheapchop db upgrade
+   docker compose -f docker-compose.prod.yml exec api cheapchop seed load
+   docker compose -f docker-compose.prod.yml exec api cheapchop mappings import
+   ```
+4. Add a user cron entry for the scheduler tick (and one for backups):
+   ```cron
+   */15 * * * * cd /opt/cheapchops && docker compose -f docker-compose.prod.yml exec -T api cheapchop ingest tick --source all >> /var/log/cheapchop-tick.log 2>&1
+   ```
+   `ingest tick` persists due times/cooldowns; it makes no retailer request when nothing is due. Check `docker compose -f docker-compose.prod.yml exec api cheapchop sources status` or the PWA Data page.
+5. Back up Postgres and the raw volume, e.g. nightly `pg_dump` via `docker compose -f docker-compose.prod.yml exec -T db pg_dump -U cheapchop cheapchop | gzip > ...` and copy off-host; raw snapshots live in the `cheapchop_data` volume (`/data/raw`).
+
 ## Tests
 
 ```bash
