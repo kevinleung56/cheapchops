@@ -573,11 +573,17 @@ GENERIC_LEAVES: frozenset[str] = frozenset(
         "berries cherries and grapes",
         "citrus fruit",
         "tomatoes avocados capsicum and mushrooms",
+        "tomatoes, avocados, capsicum and mushrooms",
         "spinach lettuce greens and kale",
+        "spinach, lettuce, greens and kale",
         "onions potatoes and pumpkin",
+        "onions, potatoes and pumpkin",
         "cucumber zuchinni and eggplant",
+        "cucumber, zuchinni and eggplant",
         "broccoli cauliflower and cabbage",
+        "broccoli, cauliflower and cabbage",
         "carrots and other root vegetables",
+        "carrots, beetroot and other root vegetables",
         "bakery",
         "multipacks",
         "canned food",
@@ -881,6 +887,7 @@ def _infer_category(category_path: str | None, tokens: set[str]) -> str:
             for k in (
                 "fruit & vegetables",
                 "fruit and vegetables",
+                "fruit and vegetable",
                 "fruits vegetables",
                 "fruit vegetables",
                 "fresh fruits",
@@ -1454,6 +1461,10 @@ def semantic_spec(
             return finish("butter", "Butter", family_category="dairy")
 
         # 9) Produce / protein families from the title type.
+        if category == "produce":
+            for phrase, slug, display in _PRODUCE_ALIASES:
+                if _remove_phrase_tokens(tokens, phrase)[1]:
+                    return finish(slug, display, family_category="produce")
         if type_tokens and category in ("produce", "protein"):
             if "prawn" in tokens or "prawns" in tokens:
                 return finish("prawns", "Prawns", family_category="protein")
@@ -1469,10 +1480,6 @@ def semantic_spec(
                 )
             if category == "produce":
                 return finish(type_tokens.replace(" ", "-"), type_tokens.title())
-        if category == "produce":
-            for phrase, slug, display in _PRODUCE_ALIASES:
-                if _remove_phrase_tokens(tokens, phrase)[1]:
-                    return finish(slug, display, family_category="produce")
 
         # 10) Coffee / tea.
         if "coffee" in leaf and "instant coffee" in leaf:
