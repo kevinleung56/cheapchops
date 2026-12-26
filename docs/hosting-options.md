@@ -31,7 +31,7 @@ Do not rely on Render Free, Koyeb Free or Railway Free for this workload (reason
 
 - **API:** Python 3.12 / FastAPI, built from the existing `Dockerfile`, default command `cheapchop serve --host 0.0.0.0 --port 8000`. Read-only `/v1/*` endpoints plus open `/health`.
 - **PWA:** static HTML/CSS/JS, manifest, service worker and icons in `web/`, copied into the Docker image at `/app/web` and served at `/`. The hosting steps below describe what the host must provide.
-- **PostgreSQL 16:** schema managed by Alembic; `cheapchop db upgrade` finds `alembic.ini` and `migrations/` in `/app` in the Docker image. `cheapchop seed load` upserts seed data.
+- **PostgreSQL 16:** schema managed by Alembic; `cheapchop db upgrade` finds `alembic.ini` and `migrations/` in `/app` in the Docker image. `cheapchop seed load` upserts seed data, then `cheapchop mappings import` loads active confirmed mappings from `config/mappings.yml` and bootstraps missing SKUs.
 - **Database URL format:** SQLAlchemy + psycopg 3, so the URL must start with `postgresql+psycopg://`. Managed providers commonly hand out `postgresql://` or `postgres://`; rewrite the scheme. URL-encode special characters in the password.
 - **Scheduled ingestion:** `cheapchop ingest tick --source all` every 15–30 minutes. Tick state is persisted, so most ticks make no request: ALDI runs when its ~12 h interval is due; Coles makes at most one request per due event and backs off on challenges. `cheapchop ingest run --source all` remains an explicit full run for ad-hoc use. A tick exits non-zero only when an attempted source fails.
 - **Raw snapshots:** `CHEAPCHOP_RAW_DATA_DIR` (set to `/data/raw` in the image). Snapshots are content-addressed local files written by ingestion; `cheapchop ingest replay <run-id>` needs those files on the machine running the replay. The database stores references to them. Nothing in the app writes raw snapshots to object storage.
@@ -265,10 +265,10 @@ Do not set `POSTGRES_*` variables in production; those are only for the local Do
 
 Create a manual job `cheapchop-migrate` from the same image:
 
-- **Command:** `sh -c "cheapchop db upgrade && cheapchop seed load"` (workdir `/app`).
+- **Command:** `sh -c "cheapchop db upgrade && cheapchop seed load && cheapchop mappings import"` (workdir `/app`).
 - **Plan:** `nf-compute-10` (0.1 vCPU / 256 MB) is sufficient; it runs only during releases and costs cents.
 - **Env:** same `CHEAPCHOP_DATABASE_URL` and `CHEAPCHOP_CONFIG_DIR`; no volume or API token needed.
-- **When:** run once before the first API start, and after every deploy that includes new Alembic migrations. If a migration fails, do not roll the API forward. `cheapchop db upgrade` uses `alembic.ini` and `/app/migrations` copied by the Dockerfile; `seed load` is idempotent.
+- **When:** run once before the first API start, and after every deploy that includes new Alembic migrations or mapping changes. If a migration fails, do not roll the API forward. `cheapchop db upgrade` uses `alembic.ini` and `/app/migrations` copied by the Dockerfile; `seed load` and `mappings import` are idempotent.
 - **Smoke test:** run a second manual job with `cheapchop runs list` or rely on `curl https://<api-domain>/health` (open) and an authenticated `curl -H "Authorization: Bearer $TOKEN" https://<api-domain>/v1/items`.
 
 ### 6. Ingestion cron job
@@ -334,7 +334,7 @@ Both fit under the US$20 Sandbox allowance, but the `nf-compute-20` start leaves
 1. Sign up choosing **Sydney (`ap-sydney-1`)** as the home region; add a card/phone for verification. Do not select a different home region hoping to move later.
 2. Create an Always Free A1 instance (2 OCPU / 12 GB total allowance) if capacity is available, or an AMD micro (1/8 OCPU, 1 GB) as fallback. Boot volume 50 GB leaves 150 GB of the 200 GB block allowance. Ubuntu image, SSH key only.
 3. Install Docker Engine + Compose plugin. Copy the repo, create `.env` with `CHEAPCHOP_DATABASE_URL=postgresql+psycopg://cheapchop:<strong-password>@db:5432/cheapchop`, `CHEAPCHOP_API_TOKEN`, `CHEAPCHOP_RAW_DATA_DIR=/data/raw`, fetch settings. Add an `api` service built from `Dockerfile`, a Caddy reverse proxy (automatic Let's Encrypt TLS) serving the PWA + API on one domain, and Postgres 16; bind-mount a host directory at `/data` for raw snapshots and a named volume for Postgres.
-4. Run `docker compose run --rm api cheapchop db upgrade && docker compose run --rm api cheapchop seed load` (or `docker compose exec api ...`).
+4. Run `docker compose run --rm api cheapchop db upgrade && docker compose run --rm api cheapchop seed load && docker compose run --rm api cheapchop mappings import` (or `docker compose exec api ...`).
 5. Add a systemd timer or cron running `docker compose exec -T api cheapchop ingest tick --source all` every 15–30 minutes. Example systemd timer: `OnCalendar=*:0/15` (the tick itself decides what is due; no Sydney wall-clock windows are needed).
 6. Schedule nightly `pg_dump` and raw-directory backup to another location. Accept that Oracle may reclaim the VM if it stays below the idle thresholds; keep the recipe in version control and backups restorable so you can recreate it.
 7. PWA is served by Caddy from a static directory on the same origin as the API; no CORS. Auth works the same way as the Northflank recipe.
@@ -346,7 +346,7 @@ Both fit under the US$20 Sandbox allowance, but the `nf-compute-20` start leaves
 3. Build/push the image to Artifact Registry (within the 0.5 GB free allowance). Deploy a Cloud Run service `cheapchop-api` in `australia-southeast1`: port 8000, 512 MiB, request-based billing, min instances 0, max instances 2, env/secrets for DB URL and API token. If the PWA is in the image, it is served from the same `*.run.app` origin (no CORS); otherwise deploy the PWA to Cloudflare Pages and add CORS.
 4. Create a Cloud Run **job** `cheapchop-ingest` from the same image, command override `cheapchop ingest tick --source all`, region `australia-southeast1`, env DB URL and raw dir `/data/raw`, and a Cloud Storage volume mount at `/data` (`gcloud run jobs update ... --add-volume mount-path=/data,type=cloud-storage,bucket=<bucket>`); set a task timeout such as 300 seconds.
 5. Create a Cloud Scheduler job for `*/15 * * * *` with timezone `Australia/Sydney`, target the Cloud Run job's `:run` endpoint with OAuth as a service account holding `roles/run.invoker`. Disable retries or set a short retry policy to avoid duplicate ticks; the tick persists due times/cooldowns.
-6. Run migrations/seeding as a one-off Cloud Run job (same image, command `cheapchop db upgrade && cheapchop seed load`, no GCS mount) before first traffic. Replay is a manual Cloud Run job execution with `cheapchop ingest replay <run-id>` and the same GCS mount.
+6. Run migrations/seeding as a one-off Cloud Run job (same image, command `cheapchop db upgrade && cheapchop seed load && cheapchop mappings import`, no GCS mount) before first traffic. Replay is a manual Cloud Run job execution with `cheapchop ingest replay <run-id>` and the same GCS mount.
 7. Costs: Cloud Run API/job compute, Scheduler and small GCS usage will likely fit or nearly fit the always-free allowances, but **Sydney is Tier 2 and GCS Sydney is not in the US-only free tier**; expect a small nonzero bill (cents to low dollars per month) and configure a budget alert. Neon Free stays free for this workload.
 
 **Low-cost fallback: Sydney VPS (Vultr/Linode, ~US$5/mo)**

@@ -47,6 +47,10 @@ class Settings(BaseSettings):
         return self.config_dir / "manual_prices.yml"
 
     @property
+    def mappings_path(self) -> Path:
+        return self.config_dir / "mappings.yml"
+
+    @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip().rstrip("/") for origin in self.cors_origins.split(",") if origin.strip()]
 

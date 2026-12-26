@@ -19,6 +19,7 @@ def upsert_match(
     base_unit: str,
     notes: str | None = None,
     match_source: str = "manual",
+    commit: bool = True,
 ) -> SkuMatch:
     item = session.scalars(
         select(CanonicalItem).where(
@@ -68,8 +69,10 @@ def upsert_match(
         match.active = True
         match.suspended_reason = None
         match.suspended_at = None
-    session.commit()
-    session.refresh(match)
+    session.flush()
+    if commit:
+        session.commit()
+        session.refresh(match)
     return match
 
 

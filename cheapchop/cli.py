@@ -13,6 +13,11 @@ import yaml
 from sqlalchemy import select
 
 from cheapchop.adapters import AldiAdapter, ColesAdapter, ManualAdapter
+from cheapchop.catalogue.mapping_io import (
+    MappingImportSummary,
+    import_mappings,
+    write_mappings,
+)
 from cheapchop.catalogue.matching import list_matches, upsert_match
 from cheapchop.catalogue.queries import (
     get_item_prices,
@@ -32,6 +37,7 @@ ingest_app = typer.Typer(help="Run or replay ingestion")
 products_app = typer.Typer(help="Browse ingested retailer products")
 skus_app = typer.Typer(help="Inspect retailer SKUs")
 match_app = typer.Typer(help="Confirm canonical item mappings")
+mappings_app = typer.Typer(help="Import or export versioned confirmed mappings")
 prices_app = typer.Typer(help="Show price comparisons")
 runs_app = typer.Typer(help="Inspect ingestion runs")
 sources_app = typer.Typer(help="Inspect source health")
@@ -42,6 +48,7 @@ for name, sub in [
     ("products", products_app),
     ("skus", skus_app),
     ("match", match_app),
+    ("mappings", mappings_app),
     ("prices", prices_app),
     ("runs", runs_app),
     ("sources", sources_app),
@@ -438,6 +445,65 @@ def match_update(
 ) -> None:
     """Re-confirm a mapping (also reactivates a suspended match)."""
     _match_save(item, retailer, sku, base_quantity, base_unit, notes)
+
+
+@mappings_app.command("export")
+def mappings_export(
+    output: Path | None = typer.Option(
+        None, "--output", "-o", help="Output YAML path (default: configured mappings.yml)"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print exported entries as JSON"),
+) -> None:
+    """Export active confirmed mappings to a versioned YAML file."""
+    settings = _settings()
+    destination = output or settings.mappings_path
+    factory = _session_factory(settings)
+    with factory() as session:
+        try:
+            entries = write_mappings(session, destination)
+        except OSError as exc:
+            typer.echo(f"Could not write mappings: {exc}", err=True)
+            raise typer.Exit(1) from exc
+    if json_output:
+        _echo_json(entries)
+        return
+    typer.echo(f"Exported {len(entries)} active mappings to {destination}.")
+
+
+@mappings_app.command("import")
+def mappings_import(
+    path: Path | None = typer.Argument(
+        None, help="Mappings YAML path (default: configured mappings.yml)"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print an import summary as JSON"),
+) -> None:
+    """Import confirmed mappings; create missing SKUs from embedded bootstrap metadata."""
+    settings = _settings()
+    source = path or settings.mappings_path
+    if not source.exists():
+        typer.echo(f"Mappings file not found: {source}", err=True)
+        raise typer.Exit(1)
+    factory = _session_factory(settings)
+    summary: MappingImportSummary | None = None
+    with factory() as session:
+        try:
+            summary = import_mappings(session, source)
+        except (ValueError, yaml.YAMLError) as exc:
+            typer.echo(f"Could not import mappings: {exc}", err=True)
+            raise typer.Exit(1) from exc
+    payload = {
+        "path": str(source),
+        "total": summary.total,
+        "created": summary.created,
+        "updated": summary.updated,
+    }
+    if json_output:
+        _echo_json(payload)
+        return
+    typer.echo(
+        f"Imported {summary.total} mappings from {source} "
+        f"({summary.created} created, {summary.updated} updated)."
+    )
 
 
 @match_app.command("list")

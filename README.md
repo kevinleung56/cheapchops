@@ -11,7 +11,7 @@ The v1 backend ingests retailer offers and manual entries into PostgreSQL, norma
 - `cheapchop/` — Python package: adapters, ingestion pipeline, catalogue queries, FastAPI read API and Typer CLI.
 - `web/` — responsive no-build PWA: catalogue, item price sheets, saved shopping list with plan estimates, source health, API token dialog, offline caching, manifest, service worker and icons.
 - `migrations/` — Alembic schema migrations (PostgreSQL 16).
-- `config/` — adapter config, the 24-item seed catalogue and manual price template.
+- `config/` — adapter config, the 24-item seed catalogue, confirmed mappings (`config/mappings.yml`) and manual price template.
 - `tests/` — unit, adapter fixture, pipeline, replay, API, PWA asset and migration tests (all run offline).
 - `scripts/` — launchd scheduler template and Phase 0 probe.
 - `prototype/` — the original no-build design-concept prototype (`prototype/index.html`).
@@ -23,7 +23,7 @@ The v1 backend ingests retailer offers and manual entries into PostgreSQL, norma
 ## Architecture
 
 ```
-config/sources.yml ─▸ scheduled CLI (`cheapchop ingest run --source all`)
+config/sources.yml ─▸ scheduled CLI (`cheapchop ingest tick --source all`)
                          │
                          ├─ adapters: Coles, ALDI, Manual YAML
                          ├─ raw snapshots → data/raw/ (content-addressed, local)
@@ -52,7 +52,10 @@ python3.12 -m venv .venv
 
 .venv/bin/cheapchop db upgrade
 .venv/bin/cheapchop seed load
+.venv/bin/cheapchop mappings import
 ```
+
+`mappings import` loads the versioned confirmed mappings from `config/mappings.yml` (bootstrapping missing SKUs from embedded metadata), so a fresh database starts with the known ALDI mappings. It is idempotent and creates no price observations.
 
 Optional manual entries live in `config/manual_prices.yml` (see the commented example). Then run what you want:
 
@@ -81,6 +84,26 @@ Inspect what was ingested and confirm mappings:
 .venv/bin/cheapchop sources status
 .venv/bin/cheapchop runs list
 ```
+
+### Versioned mappings
+
+Confirmed mappings are database-independent data and live in `config/mappings.yml`.
+
+```bash
+# After confirming/updating mappings with the CLI, refresh the repo file:
+.venv/bin/cheapchop mappings export
+
+# On a fresh or deployed database, recreate SKUs + confirmed mappings:
+.venv/bin/cheapchop mappings import
+
+# Use a different file:
+.venv/bin/cheapchop mappings export --output /tmp/mappings.yml
+.venv/bin/cheapchop mappings import /tmp/mappings.yml
+```
+
+- Export includes **active** mappings only, ordered by item/retailer/SKU, plus SKU bootstrap metadata (`name`, `product_url`, pack size, brand, GTIN).
+- Import validates the whole file atomically through the same rules as `match add` (canonical item, base unit/quantity, positive values). Missing SKUs are created from the embedded metadata; existing SKU metadata is never overwritten. Importing also reactivates suspended mappings in the file and does not create prices.
+- The file is safe to commit (public product URLs/names, no secrets). Re-run `mappings export` after changing mappings on the local database.
 
 If a mapped SKU's pack size changes, ingestion suspends its mapping (`pack_size_changed`). Confirm the new conversion to reactivate it:
 
