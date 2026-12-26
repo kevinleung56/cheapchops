@@ -1,6 +1,6 @@
 # Adaptive Ingestion Scheduler Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Status:** implemented. Steps are retained as a historical checklist.
 
 **Goal:** Add a persisted, demand-driven ingestion scheduler with exponential Coles cooldowns and a `cheapchop ingest tick` command.
 
@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12, SQLAlchemy 2, Alembic, PostgreSQL 16, Pydantic v2, Typer, pytest, vanilla JS PWA.
 
-**Spec:** `docs/superpowers/specs/2026-12-26-adaptive-ingestion-scheduler-design.md`
+**Spec:** `docs/specs/2026-12-26-adaptive-ingestion-scheduler-design.md`
 
 ## Global Constraints
 

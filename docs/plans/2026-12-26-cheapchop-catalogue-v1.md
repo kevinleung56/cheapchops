@@ -1,6 +1,6 @@
 # cheapchop Catalogue v1 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Status:** implemented for v1. Steps are retained as a historical checklist.
 
 **Goal:** Deliver the catalogue-first v1: ingest Coles and ALDI public offers plus manual entries into PostgreSQL, expose a small read API/CLI for canonical-item price comparison, and verify every price with provenance, freshness and replay-safe history.
 
@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12, FastAPI + Uvicorn, SQLAlchemy 2 + Alembic + psycopg 3, Pydantic v2 + pydantic-settings, httpx, selectolax, Typer, PyYAML, pytest, PostgreSQL 16.
 
-**Spec:** `docs/superpowers/specs/2026-12-25-cheapchop-catalogue-design.md`
+**Spec:** `docs/specs/2026-12-25-cheapchop-catalogue-design.md`
 
 ## Global Constraints
 

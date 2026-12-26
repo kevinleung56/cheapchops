@@ -1,6 +1,6 @@
 # cheapchop catalogue-first platform — technical design
 
-> **Direction update (2026-12-26):** the product-first / semantic-grouping direction in `docs/superpowers/specs/2026-12-26-product-first-semantic-catalogue-design.md` supersedes the demand-driven canonical-item assumptions in sections 2 and 3 where they conflict. This v1 design remains the description of the currently deployed system until the next schema/API iteration is designed.
+> **Direction update (2026-12-26):** the product-first / semantic-grouping direction in `docs/specs/2026-12-26-product-first-semantic-catalogue-design.md` supersedes the demand-driven canonical-item assumptions in sections 2 and 3 where they conflict. This v1 design remains the description of the currently deployed system until the next schema/API iteration is designed.
 
 - **Date:** 2026-12-25
 - **Status:** draft for approval

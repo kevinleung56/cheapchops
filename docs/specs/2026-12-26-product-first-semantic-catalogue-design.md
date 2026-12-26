@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-26
 - **Status:** direction agreed in discussion; detailed design and implementation plan are still to be written
-- **Supersedes in part:** `docs/superpowers/specs/2026-12-25-cheapchop-catalogue-design.md` — specifically the demand-driven canonical-item assumptions in sections 2 and 3 where they conflict. The deployed system still implements the v1 canonical-first design until this pivot is designed and migrated.
+- **Supersedes in part:** `docs/specs/2026-12-25-cheapchop-catalogue-design.md` — specifically the demand-driven canonical-item assumptions in sections 2 and 3 where they conflict. The deployed system still implements the v1 canonical-first design until this pivot is designed and migrated.
 
 ## Why this pivot
 

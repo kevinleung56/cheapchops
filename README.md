@@ -8,6 +8,7 @@ The v1 backend ingests retailer offers and manual entries into PostgreSQL, norma
 
 ## What is in this repository
 
+- `AGENTS.md` — project memory: current state, invariants, deploy commands and agreed design direction.
 - `cheapchop/` — Python package: adapters, ingestion pipeline, catalogue queries, FastAPI read API and Typer CLI.
 - `web/` — responsive no-build PWA: catalogue, item price sheets, saved shopping list with plan estimates, source health, API token dialog, offline caching, manifest, service worker and icons.
 - `migrations/` — Alembic schema migrations (PostgreSQL 16).
@@ -15,10 +16,10 @@ The v1 backend ingests retailer offers and manual entries into PostgreSQL, norma
 - `tests/` — unit, adapter fixture, pipeline, replay, API, PWA asset and migration tests (all run offline).
 - `scripts/` — launchd scheduler template and Phase 0 probe.
 - `prototype/` — the original no-build design-concept prototype (`prototype/index.html`).
-- `docs/superpowers/specs/2026-12-25-cheapchop-catalogue-design.md` — v1 approved design (currently deployed canonical-first system).
-- `docs/superpowers/specs/2026-12-26-product-first-semantic-catalogue-design.md` — agreed direction for product-first catalogue + semantic grouping (next design phase; not yet implemented).
-- `docs/superpowers/plans/2026-12-26-cheapchop-catalogue-v1.md` — implementation plan.
-- `docs/superpowers/plans/2026-12-26-adaptive-ingestion-scheduler.md` — adaptive scheduler implementation plan.
+- `docs/specs/2026-12-25-cheapchop-catalogue-design.md` — v1 approved design (currently deployed canonical-first system).
+- `docs/specs/2026-12-26-product-first-semantic-catalogue-design.md` — agreed direction for product-first catalogue + semantic grouping (next design phase; not yet implemented).
+- `docs/plans/2026-12-26-cheapchop-catalogue-v1.md` — implementation plan.
+- `docs/plans/2026-12-26-adaptive-ingestion-scheduler.md` — adaptive scheduler implementation plan.
 - `docs/hosting-options.md` — 2026 desk research on free/low-cost hosting for API, Postgres, scheduler and PWA.
 - `docs/phase0-report.md` — live access probes (including time-separated pass 2) and coverage notes.
 
@@ -73,7 +74,7 @@ Optional manual entries live in `config/manual_prices.yml` (see the commented ex
 .venv/bin/cheapchop ingest tick --source all
 ```
 
-> **Coles uses adaptive scheduling.** It is enabled in `config/sources.yml` with `schedule.mode: adaptive`. A tick makes at most one robots-allowed request (discovery `/on-special` or one mapped product page) when due, and stops with a persisted cooldown (4h → 12h → 24h → 48h, with jitter) when Coles serves its JS challenge. The parser has been verified against live Coles responses, but Coles availability is intermittent and no challenge is bypassed. Use `ingest tick --source coles` for scheduled-style checks; `ingest run --source coles` is a forced full run for ad hoc testing. Manual entries remain the fallback for gaps. See `docs/superpowers/specs/2026-12-26-adaptive-ingestion-scheduler-design.md`.
+> **Coles uses adaptive scheduling.** It is enabled in `config/sources.yml` with `schedule.mode: adaptive`. A tick makes at most one robots-allowed request (discovery `/on-special` or one mapped product page) when due, and stops with a persisted cooldown (4h → 12h → 24h → 48h, with jitter) when Coles serves its JS challenge. The parser has been verified against live Coles responses, but Coles availability is intermittent and no challenge is bypassed. Use `ingest tick --source coles` for scheduled-style checks; `ingest run --source coles` is a forced full run for ad hoc testing. Manual entries remain the fallback for gaps. See `docs/specs/2026-12-26-adaptive-ingestion-scheduler-design.md`.
 
 Inspect what was ingested and confirm mappings:
 
