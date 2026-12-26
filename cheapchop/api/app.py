@@ -715,11 +715,18 @@ def create_app(
             offset=offset,
             settings=request.app.state.settings,
         )
+        category_cache_key = ("group_categories", q)
+        categories = cache_get(category_cache_key)
+        if categories is None:
+            categories = cache_set(
+                category_cache_key,
+                group_category_counts(session, q=q),
+            )
         payload = {
             "groups": [_group_json(g) for g in page],
             "count": len(page),
             "total": total,
-            "categories": group_category_counts(session, q=q),
+            "categories": categories,
         }
         return cache_set(cache_key, payload)
 
