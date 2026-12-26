@@ -439,3 +439,136 @@ def test_jitter_is_applied_to_cooldowns(session_factory, tmp_path):
     assert result.cooldown_until is not None
     base = timedelta(hours=4)
     assert clock.now + base * 0.9 <= result.cooldown_until <= clock.now + base * 1.1
+
+
+def test_adaptive_browse_pages_crawl_one_per_spacing_then_refresh(
+    session_factory, tmp_path
+):
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    requests = [
+        FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials"),
+        FetchRequest(key="browse:/browse/a", url=f"{BASE}/browse/a", kind="browse"),
+        FetchRequest(
+            key="browse:/browse/a?page=2",
+            url=f"{BASE}/browse/a?page=2",
+            kind="browse",
+        ),
+        FetchRequest(key="browse:/browse/b", url=f"{BASE}/browse/b", kind="browse"),
+    ]
+    adapter = FakeAdapter(
+        requests=requests,
+        include_product_refresh=False,
+        payloads={key: [product_payload("A", 100)] for key in [
+            "specials",
+            "browse:/browse/a",
+            "browse:/browse/a?page=2",
+            "browse:/browse/b",
+        ]},
+    )
+    service, transport = make_service(session_factory, tmp_path, adapter, clock)
+    policy = adaptive_policy(min_spacing_minutes=10, browse_refresh_minutes=60)
+    scheduler = make_scheduler(session_factory, service, {"fake": policy}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.action == "ran"
+    assert first.request_key == "specials"
+    assert first.next_attempt_at == START + timedelta(minutes=10)
+
+    clock.advance(minutes=10)
+    second = scheduler.tick_source("fake")
+    assert second.action == "ran"
+    assert second.request_key == "browse:/browse/a"
+    assert second.request_kind == "browse"
+    assert second.next_attempt_at == clock.now + timedelta(minutes=10)
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "fake")
+        # Browse crawl must not reset the /on-special discovery timer.
+        assert schedule.last_discovery_success_at == START
+
+    clock.advance(minutes=10)
+    third = scheduler.tick_source("fake")
+    assert third.action == "ran"
+    assert third.request_key == "browse:/browse/a?page=2"
+
+    clock.advance(minutes=10)
+    fourth = scheduler.tick_source("fake")
+    assert fourth.action == "ran"
+    assert fourth.request_key == "browse:/browse/b"
+    # Next due is page 1 refresh at +60m from its first fetch, not immediately.
+    assert fourth.next_attempt_at == START + timedelta(minutes=70)
+
+    clock.advance(minutes=20)
+    idle = scheduler.tick_source("fake")
+    assert idle.action == "skipped"
+    assert idle.message == "no request due"
+    assert len(transport.urls) == 4
+
+    clock.advance(minutes=20)
+    fifth = scheduler.tick_source("fake")
+    assert fifth.action == "ran"
+    assert fifth.request_key == "browse:/browse/a"
+    assert len(transport.urls) == 5
+
+
+def test_adaptive_mapped_product_refreshes_before_browse_backlog(
+    session_factory, tmp_path
+):
+    clock = FakeClock()
+    seed_mapped_offers(session_factory, clock.now, a_age_hours=2, b_age_hours=26)
+    adapter = FakeAdapter(
+        requests=[
+            FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials"),
+            FetchRequest(key="browse:/browse/a", url=f"{BASE}/browse/a", kind="browse"),
+        ],
+        payloads={
+            "specials": [],
+            "browse:/browse/a": [product_payload("A", 100)],
+            "product:B": [product_payload("B", 220)],
+        },
+    )
+    service, _transport = make_service(session_factory, tmp_path, adapter, clock)
+    policy = adaptive_policy(min_spacing_minutes=10)
+    scheduler = make_scheduler(session_factory, service, {"fake": policy}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.request_key == "specials"
+    clock.advance(minutes=10)
+    second = scheduler.tick_source("fake")
+    assert second.request_key == "product:B"
+
+
+def test_adaptive_browse_block_retries_after_global_cooldown(
+    session_factory, tmp_path
+):
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    adapter = FakeAdapter(
+        requests=[
+            FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials"),
+            FetchRequest(key="browse:/browse/a", url=f"{BASE}/browse/a", kind="browse"),
+        ],
+        blocked={"browse:/browse/a"},
+        payloads={"specials": []},
+    )
+    service, _transport = make_service(session_factory, tmp_path, adapter, clock)
+    scheduler = make_scheduler(
+        session_factory,
+        service,
+        {"fake": adaptive_policy(min_spacing_minutes=10)},
+        clock,
+    )
+    first = scheduler.tick_source("fake")
+    assert first.request_key == "specials"
+    clock.advance(minutes=10)
+    blocked = scheduler.tick_source("fake")
+    assert blocked.request_key == "browse:/browse/a"
+    assert blocked.status == "failed"
+    assert blocked.cooldown_level == 1
+
+    # Recover from the global cooldown and retry the blocked browse page.
+    adapter.blocked.clear()
+    clock.now = blocked.cooldown_until
+    recovered = scheduler.tick_source("fake")
+    assert recovered.request_key == "browse:/browse/a"
+    assert recovered.status == "succeeded"

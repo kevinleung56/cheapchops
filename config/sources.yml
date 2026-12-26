@@ -10,11 +10,39 @@ sources:
     # persisted cooldown (4h -> 12h -> 24h -> 48h); no challenge is bypassed.
     # Live checks have both passed and been challenged intermittently.
     enabled: true
-    stale_after_minutes: 2160
+    # Full-catalogue browse pages were discovered from Coles' robots-allowed
+    # /browse category tree (22 top-level aisles, 33,498 products, 48/page).
+    # Page counts measured 2026-12-26; the adaptive scheduler refreshes each
+    # page on browse_refresh_minutes and prioritises /on-special + mapped SKUs.
+    # A 30-day freshness window covers the bounded crawl cadence.
+    stale_after_minutes: 43200
     config:
       base_url: https://www.coles.com.au
       discovery_paths:
         - /on-special
+      browse_paths:
+        - {path: /browse/fruit-vegetables, pages: 11}
+        - {path: /browse/dairy-eggs-fridge, pages: 48}
+        - {path: /browse/meat-seafood, pages: 13}
+        - {path: /browse/bakery, pages: 13}
+        - {path: /browse/pantry, pages: 128}
+        - {path: /browse/deli, pages: 10}
+        - {path: /browse/drinks, pages: 34}
+        - {path: /browse/frozen, pages: 27}
+        - {path: /browse/international-foods, pages: 29}
+        - {path: /browse/chips-chocolates-snacks, pages: 36}
+        - {path: /browse/health-beauty, pages: 95}
+        - {path: /browse/health-dietary, pages: 49}
+        - {path: /browse/cleaning-laundry, pages: 32}
+        - {path: /browse/home-garden, pages: 33}
+        - {path: /browse/pet, pages: 17}
+        - {path: /browse/baby, pages: 17}
+        - {path: /browse/lunchbox, pages: 14}
+        - {path: /browse/liquorland, pages: 48}
+        - {path: /browse/tobacco, pages: 6}
+        - {path: /browse/bonus-credit-products, pages: 31}
+        - {path: /browse/deliver-more-range, pages: 16}
+        - {path: /browse/big-pack-value, pages: 2}
       enable_search: false
       search_queries: []
       store_context: network_default
@@ -22,7 +50,10 @@ sources:
       mode: adaptive
       discovery_interval_minutes: 720
       product_refresh_after_minutes: 1440
-      min_spacing_minutes: 60
+      browse_refresh_minutes: 20160
+      # Cron ticks every 15 minutes; spacing below 15 minutes lets one request
+      # run per tick (at most one request per tick, never a burst).
+      min_spacing_minutes: 10
       cooldown_minutes: [240, 720, 1440, 2880]
       failure_backoff_minutes: [15, 30, 60, 120, 360]
       jitter_ratio: 0.1

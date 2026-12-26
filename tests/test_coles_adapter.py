@@ -220,3 +220,38 @@ def test_coles_run_end_to_end_with_mock_transport(session_factory, tmp_path):
         health = session.get(SourceHealth, ("coles", "coles"))
         assert health is not None and health.last_status == "succeeded"
         assert session.scalar(select(func.count()).select_from(SourceHealth)) == 1
+
+
+def test_plan_requests_builds_browse_category_pages():
+    adapter = ColesAdapter(
+        config={
+            "base_url": BASE,
+            "discovery_paths": ["/on-special"],
+            "browse_paths": [
+                {"path": "/browse/fruit-vegetables", "pages": 2},
+                "/browse/deli",
+            ],
+            "enable_search": False,
+        }
+    )
+    requests = adapter.plan_requests(PlanContext())
+    by_key = {r.key: r for r in requests}
+    assert by_key["discovery:/on-special"].kind == "specials"
+    assert by_key["browse:/browse/fruit-vegetables"].kind == "browse"
+    assert by_key["browse:/browse/fruit-vegetables"].url == f"{BASE}/browse/fruit-vegetables"
+    assert by_key["browse:/browse/fruit-vegetables?page=2"].kind == "browse"
+    assert by_key["browse:/browse/fruit-vegetables?page=2"].url == (
+        f"{BASE}/browse/fruit-vegetables?page=2"
+    )
+    assert by_key["browse:/browse/deli"].url == f"{BASE}/browse/deli"
+
+
+def test_browse_listing_parses_same_search_results_shape():
+    adapter = ColesAdapter(config={"base_url": BASE})
+    request = FetchRequest(
+        key="browse:/browse/fruit-vegetables?page=2",
+        url=f"{BASE}/browse/fruit-vegetables?page=2",
+        kind="browse",
+    )
+    offers = adapter.parse(_response("listing.html", request, request.url), request)
+    assert {o.external_sku for o in offers} == {"5191256", "5485993"}

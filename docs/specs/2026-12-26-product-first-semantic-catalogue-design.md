@@ -66,21 +66,22 @@ As of 2026-12-26 the deployed Oracle Always Free stack still runs the v1 canonic
 
 Chosen defaults now in code, schema migration `b4e8c2a1d9f0`:
 
-- **Discovery:** `AldiAdapter` follows category links discovered on fetched category pages (`follow_links: true` in `config/sources.yml`) — same-aisle subcategories and `?page=N` pagination, bounded to 6 pages per category and 120 requests per run. No `/results` or search; still polite 1.5 s request spacing and no challenge bypass. Coles remains `/on-special` + mapped product pages.
+- **Discovery:** `AldiAdapter` follows category links discovered on fetched category pages (`follow_links: true` in `config/sources.yml`) — same-aisle subcategories and `?page=N` pagination, bounded to 6 pages per category and 120 requests per run. No `/results` or search; still polite 1.5 s request spacing and no challenge bypass.
+- **Coles full catalogue:** robots-allowed `/browse` category pages are server-rendered with `searchResults` results (48/page) and expose 22 top-level categories (~33,498 products → 709 pages). `config/sources.yml` lists those pages as `browse_paths`; `ColesAdapter` plans them as `browse` requests and the adaptive scheduler crawls them one request per tick after `/on-special` discovery and due mapped SKUs. Browse pages refresh after 14 days; Coles freshness window is 30 days. Coles `/search/` remains disabled and challenges still stop the attempt and trigger persisted cooldowns. Page counts in config should be refreshed when the category tree changes.
 - **Schema:** `product_groups` (slug, name, category, default_unit, search_terms, attributes, source, active) and `product_group_memberships` (group, retailer SKU, base quantity/unit, confidence, source, primary/active, notes). `retailer_skus` remain primary; existing `canonical_items`/`sku_matches` are kept for backward compatibility.
 - **Grouping engine (first pass):** deterministic rules over title, brand, ALDI category path and pack size (`catalogue/grouping.py`). Known product types with a category get confidence `0.80`; uncertain/fallback groups get `0.65`; confirmed canonical mappings create curated groups at `1.00` and preserve their members. Rebuild runs after every live ingestion/replay and via `cheapchop groups rebuild`; grouping makes no retailer requests.
 - **Comparable threshold:** `COMPARABLE_CONFIDENCE = 0.75`. Members at/above threshold form `offers` and can be `cheapest`; members below are returned only in `similar` and never ranked as equivalent. Pack variants in a group compare by normalised unit price.
 - **API/PWA:** `GET /v1/groups`, `GET /v1/groups/{slug}/prices`, `GET /v1/products` (search), enriched `GET /v1/products/{public_id}`; legacy `/v1/items` and `/v1/compare` remain (compare falls back to group offers). PWA catalogue lists groups with inline cheapest prices, searches retailer products live, and separates “Comparable offers” from “Similar products”.
-- **History:** first pass writes observations/current prices as before for all ingested products; narrower history retention/tiering is still open.
+- **History/freshness:** first pass writes observations/current prices as before for all ingested products; Coles uses a 30-day freshness window so the 709-page robots-allowed `/browse` crawl (~8–10 days per full sweep at one request per 15-minute tick) remains usable. Narrower history retention/tiering is still open.
 
 ## Open questions remaining after first pass
 
 - GTIN-based cross-retailer linking and semantic/LLM grouping assistance for types not covered by rules.
-- Price-history policy/tiering for the broader catalogue (latest-only vs change-only vs retention windows).
+- Price-history policy/tiering for the broader catalogue (latest-only vs change-only vs retention windows) and whether to tier freshness beyond the 30-day Coles browse window.
 - Group correction workflow/UI, hierarchy, and whether to retire legacy canonical item management entirely.
 - Maintenance: inactive product/SKU retirement and review of approximate-weight mappings.
-- Broader Coles discovery (constrained by challenge/robots) and Woolworths/IGA adapters.
-- Backups/retention for the growing raw snapshot store.
+- Dynamic regeneration of Coles `browse_paths` page counts when category sizes change (currently pinned in `sources.yml` from the 2026-12-26 `/browse` tree).
+- Woolworths/IGA adapters.
 
 ## Original immediate next step (completed)
 

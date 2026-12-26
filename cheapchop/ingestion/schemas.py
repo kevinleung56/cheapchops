@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-FetchKind = Literal["specials", "search", "category", "product", "sitemap", "manual"]
+FetchKind = Literal["specials", "search", "category", "browse", "product", "sitemap", "manual"]
 PackUnit = Literal["g", "kg", "mL", "L", "each"]
 
 

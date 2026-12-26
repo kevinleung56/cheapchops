@@ -69,7 +69,7 @@ class ColesAdapter(SourceAdapter):
     source_id = "coles"
     retailer_id = "coles"
     source_type = "retailer_page"
-    adapter_version = "coles-1"
+    adapter_version = "coles-2"
     parser_version = 1
     stale_after_minutes = None
 
@@ -102,6 +102,23 @@ class ColesAdapter(SourceAdapter):
                     canonical_hint=hint,
                 )
             )
+        for entry in self.config.get("browse_paths") or []:
+            if isinstance(entry, dict):
+                path = str(entry["path"])
+                pages = max(1, int(entry.get("pages") or 1))
+            else:
+                path = str(entry)
+                pages = 1
+            base_path = path if path.startswith("/") else f"/{path}"
+            for page in range(1, pages + 1):
+                suffix = f"?page={page}" if page > 1 else ""
+                requests.append(
+                    FetchRequest(
+                        key=f"browse:{base_path}{suffix}",
+                        url=f"{self.base_url}{base_path}{suffix}",
+                        kind="browse",
+                    )
+                )
         if self.config.get("enable_search"):
             for entry in self.config.get("search_queries") or []:
                 if isinstance(entry, dict):
@@ -137,7 +154,7 @@ class ColesAdapter(SourceAdapter):
     def parse(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
         if request.kind == "product":
             return self._parse_product_page(response, request)
-        if request.kind in ("specials", "search", "category"):
+        if request.kind in ("specials", "search", "category", "browse"):
             return self._parse_listing(response, request)
         raise ParseError(f"Coles adapter does not support request kind {request.kind!r}")
 

@@ -15,6 +15,7 @@ from cheapchop.models import (
     CanonicalItem,
     CurrentPrice,
     Location,
+    RawDocument,
     RetailerSku,
     SkuMatch,
     SourceSchedule,
@@ -33,6 +34,8 @@ class SchedulePolicy:
     interval_minutes: int = 720
     discovery_interval_minutes: int = 720
     product_refresh_after_minutes: int = 1440
+    # Full-catalogue browse pages are re-crawled slowly; default 14 days.
+    browse_refresh_minutes: int = 20160
     min_spacing_minutes: int = 60
     cooldown_minutes: tuple[int, ...] = DEFAULT_COOLDOWN_MINUTES
     failure_backoff_minutes: tuple[int, ...] = DEFAULT_FAILURE_BACKOFF
@@ -90,6 +93,7 @@ class SchedulePolicy:
             interval_minutes=positive_int("interval_minutes", 720),
             discovery_interval_minutes=positive_int("discovery_interval_minutes", 720),
             product_refresh_after_minutes=positive_int("product_refresh_after_minutes", 1440),
+            browse_refresh_minutes=positive_int("browse_refresh_minutes", 20160),
             min_spacing_minutes=positive_int("min_spacing_minutes", 60),
             cooldown_minutes=minutes_list("cooldown_minutes", DEFAULT_COOLDOWN_MINUTES),
             failure_backoff_minutes=minutes_list(
@@ -160,6 +164,38 @@ def _mapped_last_checked(session: Session, retailer_id: str | None) -> dict[str,
         .group_by(RetailerSku.external_sku)
     ).all()
     return {row[0]: ensure_aware(row[1]) for row in rows if row[1] is not None}
+
+
+def _browse_last_success(
+    session: Session, retailer_id: str | None, request_keys: list[str]
+) -> dict[str, datetime | None]:
+    """Latest successful parsed fetch per browse request key.
+
+    A failed/blocked latest document means the key is due immediately once the
+    global cooldown clears, rather than waiting for the refresh interval.
+    """
+    if not retailer_id or not request_keys:
+        return {}
+    rows = session.execute(
+        select(RawDocument.request_key, RawDocument.fetched_at, RawDocument.parse_status)
+        .where(
+            RawDocument.retailer_id == retailer_id,
+            RawDocument.request_key.in_(request_keys),
+        )
+        .order_by(
+            RawDocument.request_key,
+            RawDocument.fetched_at.desc(),
+            RawDocument.id.desc(),
+        )
+    ).all()
+    latest: dict[str, datetime | None] = {}
+    for request_key, fetched_at, parse_status in rows:
+        if request_key in latest:
+            continue
+        latest[request_key] = (
+            ensure_aware(fetched_at) if parse_status in ("parsed", "partial") else None
+        )
+    return latest
 
 
 class IngestionScheduler:
@@ -364,7 +400,10 @@ class IngestionScheduler:
     ) -> _AdaptivePlan:
         adapter = self.service.adapters[source_id]
         requests = self.service.plan_source_requests(source_id, session)
-        discovery = [request for request in requests if request.kind != "product"]
+        browse = [request for request in requests if request.kind == "browse"]
+        discovery = [
+            request for request in requests if request.kind not in ("product", "browse")
+        ]
         products = [request for request in requests if request.kind == "product"]
 
         due_candidates: list[datetime] = []
@@ -391,6 +430,23 @@ class IngestionScheduler:
             due_candidates.append(due)
         product_due.sort(key=lambda entry: (entry[0], entry[1]))
 
+        browse_due: list[tuple[datetime, int, FetchRequest]] = []
+        if browse:
+            last_browse = _browse_last_success(
+                session,
+                adapter.retailer_id,
+                [request.key for request in browse],
+            )
+            for index, request in enumerate(browse):
+                checked = last_browse.get(request.key)
+                if checked is None:
+                    due = now
+                else:
+                    due = checked + timedelta(minutes=policy.browse_refresh_minutes)
+                browse_due.append((due, index, request))
+                due_candidates.append(due)
+            browse_due.sort(key=lambda entry: (entry[0], entry[1]))
+
         demand_next = min(due_candidates) if due_candidates else None
         chosen: FetchRequest | None = None
         chosen_due: datetime | None = None
@@ -399,6 +455,10 @@ class IngestionScheduler:
             chosen_due = discovery_due
         elif product_due and product_due[0][0] <= now:
             due, _key, request = product_due[0]
+            chosen = request
+            chosen_due = due
+        elif browse_due and browse_due[0][0] <= now:
+            due, _index, request = browse_due[0]
             chosen = request
             chosen_due = due
         return _AdaptivePlan(chosen=chosen, chosen_due=chosen_due, demand_next=demand_next)
@@ -478,7 +538,7 @@ class IngestionScheduler:
                 schedule.last_outcome = "succeeded"
                 schedule.last_error = None
                 schedule.cooldown_until = None
-                if chosen_request.kind != "product":
+                if chosen_request.kind not in ("product", "browse"):
                     schedule.last_discovery_success_at = finished
                 after = self._adaptive_plan(session, source_id, policy, schedule, finished)
                 spacing_until = finished + timedelta(minutes=policy.min_spacing_minutes)
