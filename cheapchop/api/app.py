@@ -28,6 +28,8 @@ from cheapchop.catalogue.queries import (
     get_group_prices,
     get_item_prices,
     get_product,
+    get_product_history,
+    group_category_counts,
     list_groups_page,
     list_items,
     list_products,
@@ -99,6 +101,7 @@ def _offer_json(offer: OfferView) -> dict[str, Any]:
         "raw_document_id": str(offer.raw_document_id) if offer.raw_document_id else None,
         "run_id": str(offer.run_id) if offer.run_id else None,
         "confidence": _float(offer.confidence),
+        "freshness_tier": offer.freshness_tier,
     }
 
 
@@ -161,6 +164,7 @@ def _product_price_json(price: ProductPriceView) -> dict[str, Any]:
         "is_stale": price.is_stale,
         "raw_document_id": str(price.raw_document_id) if price.raw_document_id else None,
         "run_id": str(price.run_id) if price.run_id else None,
+        "freshness_tier": price.freshness_tier,
     }
 
 
@@ -508,6 +512,7 @@ def create_app(
             "groups": [_group_json(g) for g in page],
             "count": len(page),
             "total": total,
+            "categories": group_category_counts(session, q=q),
         }
 
     @app.get("/v1/groups/{slug}/prices")
@@ -548,6 +553,45 @@ def create_app(
             "products": [_product_summary_json(p) for p in rows],
             "count": len(rows),
             "total": total,
+        }
+
+    @app.get("/v1/products/{public_id}/history")
+    def product_history(
+        public_id: str,
+        request: Request,
+        days: int = Query(default=180, ge=1, le=730),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        settings_ = request.app.state.settings
+        detail = get_product(session, public_id, settings=settings_)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
+        points = get_product_history(session, public_id, days=days)
+        if points is None:
+            raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
+        return {
+            "product": _product_json(detail),
+            "days": days,
+            "points": [
+                {
+                    "observed_at": _dt(point.observed_at),
+                    "price_cents": point.price_cents,
+                    "regular_price_cents": point.regular_price_cents,
+                    "currency": point.currency,
+                    "offer_kind": point.offer_kind,
+                    "promotion_type": point.promotion_type,
+                    "promotion_label": point.promotion_label,
+                    "availability": point.availability,
+                    "unit_price_cents": point.unit_price_cents,
+                    "base_unit": point.base_unit,
+                    "source_type": point.source_type,
+                    "raw_document_id": str(point.raw_document_id)
+                    if point.raw_document_id
+                    else None,
+                    "run_id": str(point.run_id) if point.run_id else None,
+                }
+                for point in points
+            ],
         }
 
     @app.get("/v1/products/{public_id}")

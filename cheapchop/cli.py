@@ -13,7 +13,13 @@ import yaml
 from sqlalchemy import select
 
 from cheapchop.adapters import AldiAdapter, ColesAdapter, ManualAdapter
-from cheapchop.catalogue.grouping import rebuild_groups
+from cheapchop.catalogue.grouping import (
+    assign_sku_to_group,
+    audit_groups,
+    merge_groups,
+    rebuild_groups,
+    unassign_sku_grouping,
+)
 from cheapchop.catalogue.mapping_io import (
     MappingImportSummary,
     import_mappings,
@@ -363,6 +369,84 @@ def groups_rebuild() -> None:
         f"Groups rebuilt: {summary.groups_created} created, {summary.groups_updated} updated, "
         f"{summary.memberships_created} memberships created, "
         f"{summary.memberships_updated} updated."
+    )
+
+
+@groups_app.command("audit")
+def groups_audit(json_output: bool = typer.Option(False, "--json")) -> None:
+    """Report grouping quality metrics and override counts."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    with factory() as session:
+        report = audit_groups(session)
+    if json_output:
+        _echo_json(report)
+        return
+    for key, value in report.items():
+        typer.echo(f"{key}: {value}")
+
+
+@groups_app.command("assign")
+def groups_assign(
+    sku: str = typer.Option(..., "--sku", help="Product public id, e.g. aldi_000000000000380117"),
+    group: str = typer.Option(..., "--group", help="Target group slug"),
+    confidence: Decimal = typer.Option(Decimal("1.0"), "--confidence"),
+    notes: str | None = typer.Option(None, "--notes"),
+) -> None:
+    """Manually assign a product to a group (retained override)."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    with factory() as session:
+        try:
+            _sku, target = assign_sku_to_group(
+                session,
+                public_id=sku,
+                group_slug=group,
+                confidence=confidence,
+                notes=notes,
+            )
+            session.commit()
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+    typer.echo(f"Assigned {sku} to {target.slug}.")
+
+
+@groups_app.command("unassign")
+def groups_unassign(
+    sku: str = typer.Option(..., "--sku", help="Product public id"),
+) -> None:
+    """Exclude a product from automatic/manual groups (curated canonical groups remain)."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    with factory() as session:
+        try:
+            unassign_sku_grouping(session, public_id=sku)
+            session.commit()
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+    typer.echo(f"Excluded {sku} from grouping.")
+
+
+@groups_app.command("merge")
+def groups_merge(
+    source: str = typer.Option(..., "--source", help="Group slug to merge from"),
+    target: str = typer.Option(..., "--target", help="Group slug to merge into"),
+) -> None:
+    """Move memberships from one group into another (same base unit)."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    with factory() as session:
+        try:
+            summary = merge_groups(session, source_slug=source, target_slug=target)
+            session.commit()
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+    typer.echo(
+        f"Merged {source} into {target}: moved {summary['moved']}, "
+        f"collapsed {summary['collapsed']}."
     )
 
 

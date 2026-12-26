@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Sequence
 from uuid import UUID
 
-from sqlalchemy import Text, and_, cast, func, or_, select
+from sqlalchemy import Text, and_, case, cast, func, or_, select
 from sqlalchemy.orm import Session
 
-from .grouping import COMPARABLE_CONFIDENCE
+from .grouping import COMPARABLE_CONFIDENCE, base_measure
 from cheapchop.models import (
     CanonicalItem,
     CurrentPrice,
@@ -94,6 +94,7 @@ class OfferView:
     raw_document_id: UUID | None
     run_id: UUID | None
     confidence: Decimal | None = None
+    freshness_tier: str = "catalogue"
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,24 @@ class ProductPriceView:
     last_checked_at: datetime
     freshness: str
     is_stale: bool
+    raw_document_id: UUID | None
+    run_id: UUID | None
+    freshness_tier: str = "catalogue"
+
+
+@dataclass(frozen=True)
+class ProductHistoryPoint:
+    observed_at: datetime
+    price_cents: int
+    regular_price_cents: int | None
+    currency: str
+    offer_kind: str
+    promotion_type: str | None
+    promotion_label: str | None
+    availability: str
+    unit_price_cents: float | None
+    base_unit: str | None
+    source_type: str
     raw_document_id: UUID | None
     run_id: UUID | None
 
@@ -250,9 +269,12 @@ def _freshness_for(
     retailer_id: str,
     health: dict[tuple[str, str], int | None],
     settings: Settings,
+    tracked: bool = False,
 ) -> str:
     if source_type == "manual":
         window = None
+    elif tracked:
+        window = settings.stale_after_minutes
     else:
         window = health.get((retailer_id, retailer_id))
         if window is None:
@@ -362,6 +384,7 @@ def get_item_prices(
             retailer_id=retailer.id,
             health=health,
             settings=settings,
+            tracked=True,
         )
         unit_price = float(
             (Decimal(cp.current_price_cents) / match.base_quantity).quantize(Decimal("0.0001"))
@@ -404,6 +427,7 @@ def get_item_prices(
                 is_stale=freshness != "fresh",
                 raw_document_id=raw_document_id,
                 run_id=cp.last_run_id,
+                freshness_tier="tracked",
             )
         )
 
@@ -509,6 +533,12 @@ def get_product(
         now=now,
         settings=settings,
         health=_health_windows(session),
+        tracked=session.scalar(
+            select(SkuMatch.id)
+            .where(SkuMatch.retailer_sku_id == sku.id, SkuMatch.active.is_(True))
+            .limit(1)
+        )
+        is not None,
     )
     group_slug, group_name, group_confidence = _group_for_sku(session, sku.id)
 
@@ -551,6 +581,7 @@ def _product_current_price(
     now: datetime,
     settings: Settings,
     health: dict[tuple[str, str], int | None],
+    tracked: bool = False,
 ) -> ProductPriceView | None:
     location = session.scalars(
         select(Location).where(Location.retailer_id == retailer_id, Location.is_default.is_(True))
@@ -570,6 +601,7 @@ def _product_current_price(
         retailer_id=retailer_id,
         health=health,
         settings=settings,
+        tracked=tracked,
     )
     raw_document_id = None
     if cp.last_observation_id is not None:
@@ -601,6 +633,7 @@ def _product_current_price(
         is_stale=freshness != "fresh",
         raw_document_id=raw_document_id,
         run_id=cp.last_run_id,
+        freshness_tier="tracked" if tracked else "catalogue",
     )
 
 
@@ -621,6 +654,75 @@ def _group_for_sku(session: Session, sku_id: UUID) -> tuple[str | None, str | No
     if row is None:
         return None, None, None
     return row[0], row[1], row[2]
+
+
+def get_product_history(
+    session: Session,
+    public_id: str,
+    *,
+    days: int = 180,
+    now: datetime | None = None,
+) -> list[ProductHistoryPoint] | None:
+    now = _aware(now or datetime.now(timezone.utc))
+    parsed = parse_public_id(session, public_id)
+    if parsed is None:
+        return None
+    retailer_id, external_sku = parsed
+    sku = session.scalars(
+        select(RetailerSku).where(
+            RetailerSku.retailer_id == retailer_id,
+            RetailerSku.external_sku == external_sku,
+        )
+    ).first()
+    if sku is None:
+        return None
+    cutoff = now - timedelta(days=days)
+    base_quantity, base_unit = base_measure(sku.pack_quantity, sku.pack_unit)
+    rows = session.execute(
+        select(
+            PriceObservation.observed_at,
+            PriceObservation.price_cents,
+            PriceObservation.regular_price_cents,
+            PriceObservation.currency,
+            PriceObservation.offer_kind,
+            PriceObservation.promotion_type,
+            PriceObservation.promotion_label,
+            PriceObservation.availability,
+            PriceObservation.source_type,
+            PriceObservation.raw_document_id,
+            PriceObservation.run_id,
+        )
+        .where(
+            PriceObservation.retailer_sku_id == sku.id,
+            PriceObservation.observed_at >= cutoff,
+        )
+        .order_by(PriceObservation.observed_at.asc(), PriceObservation.id.asc())
+    ).all()
+    points: list[ProductHistoryPoint] = []
+    for row in rows:
+        unit_price = None
+        if base_quantity is not None and base_quantity > 0:
+            unit_price = float(
+                (Decimal(row[1]) / base_quantity).quantize(Decimal("0.0001"))
+            )
+        points.append(
+            ProductHistoryPoint(
+                observed_at=row[0],
+                price_cents=row[1],
+                regular_price_cents=row[2],
+                currency=row[3],
+                offer_kind=row[4],
+                promotion_type=row[5],
+                promotion_label=row[6],
+                availability=row[7],
+                unit_price_cents=unit_price,
+                base_unit=base_unit,
+                source_type=row[8],
+                raw_document_id=row[9],
+                run_id=row[10],
+            )
+        )
+    return points
 
 
 def search_products(
@@ -649,6 +751,21 @@ def search_products(
     return [(sku, retailer) for sku, retailer in session.execute(stmt).all()]
 
 
+def _mapped_sku_ids(session: Session, sku_ids: list[UUID]) -> set[UUID]:
+    if not sku_ids:
+        return set()
+    return set(
+        session.scalars(
+            select(SkuMatch.retailer_sku_id)
+            .where(
+                SkuMatch.retailer_sku_id.in_(sku_ids),
+                SkuMatch.active.is_(True),
+            )
+            .distinct()
+        ).all()
+    )
+
+
 def _offer_from_group_row(
     membership: ProductGroupMembership,
     sku: RetailerSku,
@@ -660,6 +777,7 @@ def _offer_from_group_row(
     settings: Settings,
     now: datetime,
     health: dict[tuple[str, str], int | None],
+    tracked: bool = False,
 ) -> OfferView:
     freshness = _freshness_for(
         source_type=cp.source_type,
@@ -671,6 +789,7 @@ def _offer_from_group_row(
         retailer_id=retailer.id,
         health=health,
         settings=settings,
+        tracked=tracked,
     )
     unit_price = float(
         (Decimal(cp.current_price_cents) / membership.base_quantity).quantize(
@@ -715,6 +834,7 @@ def _offer_from_group_row(
         raw_document_id=raw_document_id,
         run_id=cp.last_run_id,
         confidence=membership.confidence,
+        freshness_tier="tracked" if tracked else "catalogue",
     )
 
 
@@ -757,9 +877,11 @@ def _group_prices_map(
         stmt = stmt.where(Location.is_default.is_(True))
 
     health = _health_windows(session)
+    rows = session.execute(stmt).all()
+    mapped_ids = _mapped_sku_ids(session, [row[1].id for row in rows])
     offers_by_group: dict[UUID, list[OfferView]] = {gid: [] for gid in by_id}
     similar_by_group: dict[UUID, list[OfferView]] = {gid: [] for gid in by_id}
-    for membership, sku, retailer, cp, location, raw_document_id in session.execute(stmt).all():
+    for membership, sku, retailer, cp, location, raw_document_id in rows:
         group = by_id.get(membership.group_id)
         if group is None or membership.base_unit != group.default_unit:
             continue
@@ -773,6 +895,7 @@ def _group_prices_map(
             settings=settings,
             now=now,
             health=health,
+            tracked=sku.id in mapped_ids,
         )
         if membership.confidence >= COMPARABLE_CONFIDENCE:
             offers_by_group[group.id].append(offer)
@@ -873,6 +996,20 @@ def _group_filter(
     return stmt
 
 
+def group_category_counts(
+    session: Session,
+    *,
+    q: str | None = None,
+) -> list[dict[str, Any]]:
+    base = _group_filter(session, q=q, category=None).subquery()
+    rows = session.execute(
+        select(base.c.category, func.count())
+        .group_by(base.c.category)
+        .order_by(base.c.category)
+    ).all()
+    return [{"category": row[0], "count": int(row[1])} for row in rows]
+
+
 def list_groups_page(
     session: Session,
     *,
@@ -887,7 +1024,19 @@ def list_groups_page(
     now = _aware(now or datetime.now(timezone.utc))
     base = _group_filter(session, q=q, category=category)
     total = session.scalar(select(func.count()).select_from(base.subquery())) or 0
-    stmt = base.order_by(ProductGroup.category, ProductGroup.name)
+    if q:
+        needle = q.strip()
+        stmt = base.order_by(
+            case(
+                (ProductGroup.name.ilike(f"{needle}%"), 0),
+                (ProductGroup.name.ilike(f"%{needle}%"), 1),
+                else_=2,
+            ),
+            ProductGroup.category,
+            ProductGroup.name,
+        )
+    else:
+        stmt = base.order_by(ProductGroup.category, ProductGroup.name)
     if limit is not None:
         stmt = stmt.offset(offset).limit(limit)
     groups = list(session.scalars(stmt).all())
@@ -1030,10 +1179,12 @@ def list_products(
         .limit(limit)
     ).all()
     health = _health_windows(session)
+    mapped_ids = _mapped_sku_ids(session, [row[0].id for row in rows])
     results: list[ProductSummary] = []
     for sku, retailer, location, cp, raw_document_id, g_slug, g_name, g_conf in rows:
         current = None
         if cp is not None and location is not None:
+            tracked = sku.id in mapped_ids
             freshness = _freshness_for(
                 source_type=cp.source_type,
                 availability=cp.availability,
@@ -1044,6 +1195,7 @@ def list_products(
                 retailer_id=retailer.id,
                 health=health,
                 settings=settings,
+                tracked=tracked,
             )
             current = ProductPriceView(
                 location_id=location.id,
@@ -1068,6 +1220,7 @@ def list_products(
                 is_stale=freshness != "fresh",
                 raw_document_id=raw_document_id,
                 run_id=cp.last_run_id,
+                freshness_tier="tracked" if tracked else "catalogue",
             )
         results.append(
             ProductSummary(

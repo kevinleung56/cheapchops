@@ -254,3 +254,53 @@ def test_groups_rebuild_list_and_show_cli(cli_env, session):
 
     missing = cli_env.invoke(app, ["groups", "show", "not-a-group"])
     assert missing.exit_code != 0
+
+
+def test_groups_audit_assign_and_unassign_cli(cli_env, session):
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="audit-a",
+        name="Greek Style Natural Yogurt 1kg",
+        price_cents=500,
+        pack_quantity=1,
+        pack_unit="kg",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="audit-b",
+        name="Greek Style Natural Yogurt 500g",
+        price_cents=300,
+        pack_quantity=500,
+        pack_unit="g",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
+    assert cli_env.invoke(app, ["groups", "rebuild"]).exit_code == 0
+    audit = cli_env.invoke(app, ["groups", "audit", "--json"])
+    assert audit.exit_code == 0, audit.output
+    report = json.loads(audit.output)
+    assert report["listed_groups"] >= 1
+    assert report["grouped_products"] == 2
+
+    assigned = cli_env.invoke(
+        app,
+        [
+            "groups",
+            "assign",
+            "--sku",
+            "coles_audit-b",
+            "--group",
+            "greek-yoghurt",
+            "--notes",
+            "manual confirm",
+        ],
+    )
+    assert assigned.exit_code == 0, assigned.output
+    unassigned = cli_env.invoke(
+        app, ["groups", "unassign", "--sku", "coles_audit-b"]
+    )
+    assert unassigned.exit_code == 0, unassigned.output
+    audit2 = cli_env.invoke(app, ["groups", "audit", "--json"])
+    assert json.loads(audit2.output)["excluded_products"] == 1

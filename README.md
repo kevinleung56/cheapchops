@@ -149,6 +149,7 @@ The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` i
 | `GET /v1/groups` | Derived product groups (`category`, `q`, `limit`, `offset`), SQL-paginated; auto groups with fewer than 2 active members are hidden while curated groups stay listed |
 | `GET /v1/groups/{slug}/prices` | Comparable offers (`confidence >= 0.75`), separate `similar` offers below threshold, and `cheapest` |
 | `GET /v1/products` | Search active retailer products by name/brand/size/category (`q`, `retailer`, `limit`, `offset`), joined current price and group info |
+| `GET /v1/products/{public_id}/history` | Recorded price observations (`days`, default 180) with pack and normalised unit prices |
 | `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`), including withdrawn products with category path, group info and lifecycle fields (`lifecycle_status`, `last_seen_at`, `missing_since`, `missing_sweeps`, `withdrawn_at`, `removal_reason`) |
 | `GET /v1/items` | Legacy canonical ingredient list (`category`, `q`, `limit`, `offset`) |
 | `GET /v1/items/{slug}/prices` | Confirmed canonical offers, with unit price, freshness, store context, multibuy fields and provenance |
@@ -162,6 +163,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 ```
 
 - Money is integer cents; `unit_price_cents` is normalised per canonical base unit (`kg`, `L`, `each`).
+- Offers carry `freshness_tier`: `tracked` (normal short window, confirmed mapped SKUs) or `catalogue` (source window, bulk-browse snapshot). The PWA labels catalogue snapshots explicitly.
 - If `CHEAPCHOP_API_TOKEN` is set, every `/v1/*` request requires `Authorization: Bearer <token>`; `/health` stays open. `cheapchop serve` refuses to bind beyond localhost without a token.
 - `compare` ranks by unit price, then pack price, then fixed retailer order; multibuy offers are returned but ignored.
 - Every offer carries `freshness` (`fresh` / `stale` / `expired` / `unavailable`) and `is_stale`, plus `observed_at`, `last_checked_at`, `raw_document_id`, `run_id`, `source_type` and product URL.
@@ -180,8 +182,10 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 `web/` is served at `/` by `cheapchop serve` and the Docker image:
 
 - **Catalogue** — server-paginated, searchable product groups (60 per page with Load more) with category filters; cards show comparable/similar counts and cheapest fresh comparable offer directly from `/v1/groups`. Search also queries `/v1/products` live for matching retailer products.
+- **Category sheet / groups** — product groups carry 6-month price history, and corrections can be retained via `groups assign`, `groups unassign` and `groups merge`; `groups audit` reports grouping quality metrics. Shared GTINs create exact cross-retailer groups at confidence 0.99.
 - **Group sheets** — comparable offers with pack price, normalised unit price, freshness, promotion/multibuy notes, store context, last-checked time and a link to the retailer page. Lower-confidence matches appear in a separate **Similar products** section and are never ranked as equivalent. Stale/expired offers remain visible for reference.
-- **My list** — saved in `localStorage` on that device. Compares fresh offers and switches between best two-stop, cheapest split and best one-stop plans. Estimates buy one pack of each priced item at the lowest pack price; items without a fresh price are listed separately. Copy list gives a plain-text shop.
+- **Product detail/history** — search results open `#/product/<public_id>` with lifecycle status, current price/tier, group info, 6-month SVG price-history chart and a local watch-price target (toast/browser notification when the target is met).
+- **My list / watchlist** — saved in `localStorage` on that device. Compares fresh offers and switches between best two-stop, cheapest split and best one-stop plans. Local watch targets alert on the device (toast plus browser Notification if granted) when a fresh comparable price meets the target; scheduled server-side email/Telegram digest delivery remains to be connected to a channel.
 - **Data** — source health and latest-run stats from `/v1/sources`, plus freshness rules and token/install controls.
 - **PWA** — installable manifest and icons, standalone display, service worker app-shell precache, network-first API reads with offline fallback and a clear "saved data" banner. Offline copies live in browser Cache Storage on that device; saving or clearing a token clears the API cache.
 

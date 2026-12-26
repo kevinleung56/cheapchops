@@ -2810,3 +2810,74 @@ label {
     justify-content: space-between;
   }
 }
+
+/* ── Product detail and price history ────────────────────────────────── */
+.product-result__name {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+
+.product-result__name:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.product-detail {
+  margin-top: 22px;
+  display: grid;
+  gap: 12px;
+}
+
+.product-detail h3 {
+  margin: 8px 0 0;
+  font-size: 1rem;
+}
+
+.product-detail__price {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-light);
+}
+
+.product-detail__price strong {
+  font-size: 1.45rem;
+}
+
+.product-detail__price span {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.history-chart {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-light);
+}
+
+.history-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.history-chart__meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 0.78rem;
+}

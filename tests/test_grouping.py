@@ -227,3 +227,93 @@ def test_incremental_grouping_and_singleton_list_filter(session):
     assert groups[0].slug == "greek-yoghurt"
     assert groups[0].offer_count == 2
     assert groups[0].cheapest.retailer_id == "aldi"
+
+
+def test_gtin_links_equivalent_products_across_retailers_and_audits(session):
+    from sqlalchemy import select
+
+    from cheapchop.catalogue.grouping import (
+        assign_sku_to_group,
+        audit_groups,
+        merge_groups,
+        unassign_sku_grouping,
+    )
+    from cheapchop.catalogue.queries import list_groups_page
+    from cheapchop.models import ProductGroup, RetailerSku
+
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="cola-aldi",
+        name="Coca-Cola Classic Cans 375ml",
+        price_cents=699,
+        pack_quantity=375,
+        pack_unit="mL",
+        category_path="Drinks",
+        gtin="9300675012345",
+    )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="cola-coles",
+        name="Coca Cola Soft Drink Cans",
+        price_cents=749,
+        pack_quantity=375,
+        pack_unit="mL",
+        category_path="Drinks",
+        gtin="9300675012345",
+    )
+    rebuild_groups(session)
+    session.commit()
+    groups, total = list_groups_page(session, q="gtin")
+    assert total == 1
+    assert groups[0].slug == "gtin-9300675012345"
+    assert groups[0].offer_count == 2
+    assert groups[0].source == "auto"
+    report = audit_groups(session)
+    assert report["gtin_groups"] == 1
+    assert report["listed_groups"] >= 1
+    assert report["grouped_products"] == 2
+
+    # Manual assign + exclusion override survive incremental rebuilds.
+    assigned = assign_sku_to_group(
+        session,
+        public_id="coles_cola-coles",
+        group_slug="gtin-9300675012345",
+        notes="manual check",
+    )
+    session.commit()
+    assert assigned[1].slug == "gtin-9300675012345"
+    unassign_sku_grouping(session, public_id="coles_cola-coles")
+    session.commit()
+    coles = session.scalars(
+        select(RetailerSku).where(RetailerSku.external_sku == "cola-coles")
+    ).one()
+    rebuild_groups(session, sku_ids=[coles.id])
+    session.commit()
+    report = audit_groups(session)
+    assert report["excluded_products"] == 1
+
+    # Merge moves memberships and hides the source group.
+    target = ProductGroup(
+        slug="merge-target",
+        name="Merge Target",
+        category="drinks",
+        default_unit="L",
+        search_terms=[],
+        attributes={},
+        source="auto",
+        active=True,
+    )
+    session.add(target)
+    session.flush()
+    result = merge_groups(
+        session, source_slug="gtin-9300675012345", target_slug="merge-target"
+    )
+    session.commit()
+    assert result["moved"] == 1
+    source = session.scalars(
+        select(ProductGroup).where(ProductGroup.slug == "gtin-9300675012345")
+    ).one()
+    assert source.active is False
+    assert source.attributes.get("merged_into") == "merge-target"

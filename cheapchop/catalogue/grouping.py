@@ -26,8 +26,11 @@ from cheapchop.models import (
 
 COMPARABLE_CONFIDENCE = Decimal("0.75")
 AUTO_CONFIDENCE = Decimal("0.8000")
+GTIN_CONFIDENCE = Decimal("0.9900")
 LOW_CONFIDENCE = Decimal("0.6500")
 CURATED_CONFIDENCE = Decimal("1.0000")
+AUTO_SOURCES = ("auto", "gtin")
+EXCLUDE_OVERRIDE = "exclude"
 
 _UNIT_BASE = {
     "g": (Decimal("0.001"), "kg"),
@@ -794,6 +797,51 @@ class _GroupBuilder:
             self.summary.groups_updated += 1
         return group
 
+    def resolve_gtin(
+        self, sku: RetailerSku, spec: SemanticSpec, gtin: str
+    ) -> ProductGroup:
+        slug = f"gtin-{_slugify(gtin, 120)}"
+        group = self._lookup_slug(slug)
+        if group is None:
+            group = ProductGroup(
+                slug=slug,
+                name=sku.name,
+                category=spec.category,
+                default_unit=spec.default_unit,
+                search_terms=_search_aliases(
+                    sku.name, [sku.brand or "", gtin, spec.category]
+                ),
+                attributes={"gtin": gtin},
+                source="auto",
+                active=True,
+            )
+            self.session.add(group)
+            self.session.flush()
+            self.groups.append(group)
+            self.by_slug[group.slug] = group
+            self.by_id[group.id] = group
+            self.summary.groups_created += 1
+            return group
+        merged = _merge_terms(
+            group.search_terms,
+            [sku.name, sku.brand or "", gtin, spec.category],
+        )
+        if merged != (group.search_terms or []):
+            group.search_terms = merged
+            self.summary.groups_updated += 1
+        attrs = dict(group.attributes or {})
+        if attrs.get("gtin") != gtin:
+            attrs["gtin"] = gtin
+            group.attributes = attrs
+            self.summary.groups_updated += 1
+        if group.default_unit != spec.default_unit:
+            group.default_unit = spec.default_unit
+            self.summary.groups_updated += 1
+        if not group.active:
+            group.active = True
+            self.summary.groups_updated += 1
+        return group
+
     def upsert_membership(
         self,
         group: ProductGroup,
@@ -850,6 +898,25 @@ def _rebuild_groups_incremental(
     builder = _GroupBuilder(session, load_all=False)
     if not ids:
         return builder.summary
+    touched_gtins = {
+        gtin
+        for gtin in session.scalars(
+            select(RetailerSku.gtin).where(
+                RetailerSku.id.in_(ids), RetailerSku.gtin.is_not(None)
+            )
+        ).all()
+        if gtin
+    }
+    if touched_gtins:
+        extra_ids = set(
+            session.scalars(
+                select(RetailerSku.id).where(
+                    RetailerSku.active.is_(True),
+                    RetailerSku.gtin.in_(touched_gtins),
+                )
+            ).all()
+        )
+        ids = list(set(ids) | extra_ids)
     skus = session.scalars(select(RetailerSku).where(RetailerSku.id.in_(ids))).all()
     memberships = session.scalars(
         select(ProductGroupMembership).where(
@@ -860,12 +927,24 @@ def _rebuild_groups_incremental(
     for membership in memberships:
         memberships_by_sku.setdefault(membership.retailer_sku_id, []).append(membership)
 
+    gtins = {sku.gtin for sku in skus if sku.gtin}
+    shared_gtins: set[str] = set()
+    if gtins:
+        shared_gtins = set(
+            session.scalars(
+                select(RetailerSku.gtin)
+                .where(RetailerSku.active.is_(True), RetailerSku.gtin.in_(gtins))
+                .group_by(RetailerSku.gtin)
+                .having(func.count(RetailerSku.id) >= 2)
+            ).all()
+        )
+
     affected_groups: set[Any] = set()
     for sku in skus:
         existing_for_sku = memberships_by_sku.get(sku.id, [])
         if not sku.active:
             for membership in existing_for_sku:
-                if membership.source == "auto" and membership.active:
+                if membership.source in AUTO_SOURCES and membership.active:
                     membership.active = False
                     affected_groups.add(membership.group_id)
                     builder.summary.memberships_updated += 1
@@ -874,6 +953,13 @@ def _rebuild_groups_incremental(
             membership.active and membership.source in ("canonical", "manual")
             for membership in existing_for_sku
         ):
+            continue
+        if (sku.attributes or {}).get("grouping_override") == EXCLUDE_OVERRIDE:
+            for membership in existing_for_sku:
+                if membership.source in AUTO_SOURCES and membership.active:
+                    membership.active = False
+                    affected_groups.add(membership.group_id)
+                    builder.summary.memberships_updated += 1
             continue
         spec = semantic_spec(
             name=sku.name,
@@ -884,15 +970,22 @@ def _rebuild_groups_incremental(
         )
         if spec is None:
             for membership in existing_for_sku:
-                if membership.source == "auto" and membership.active:
+                if membership.source in AUTO_SOURCES and membership.active:
                     membership.active = False
                     affected_groups.add(membership.group_id)
                     builder.summary.memberships_updated += 1
             continue
-        group = builder.resolve(spec, source="auto")
+        if sku.gtin and sku.gtin in shared_gtins:
+            group = builder.resolve_gtin(sku, spec, sku.gtin)
+            membership_source = "gtin"
+            confidence = GTIN_CONFIDENCE
+        else:
+            group = builder.resolve(spec, source="auto")
+            membership_source = "auto"
+            confidence = spec.confidence
         for membership in existing_for_sku:
             if (
-                membership.source == "auto"
+                membership.source in AUTO_SOURCES
                 and membership.active
                 and membership.group_id != group.id
             ):
@@ -904,14 +997,15 @@ def _rebuild_groups_incremental(
             sku,
             base_quantity=spec.base_quantity,
             base_unit=spec.base_unit,
-            confidence=spec.confidence,
-            source="auto",
+            confidence=confidence,
+            source=membership_source,
             notes=None,
             existing=next(
                 (
                     membership
                     for membership in existing_for_sku
-                    if membership.group_id == group.id and membership.source == "auto"
+                    if membership.group_id == group.id
+                    and membership.source in AUTO_SOURCES
                 ),
                 None,
             ),
@@ -1073,9 +1167,20 @@ def rebuild_groups(
         .where(RetailerSku.active.is_(True))
         .order_by(RetailerSku.retailer_id, RetailerSku.external_sku)
     ).all()
+    gtin_counts: dict[str, int] = {}
+    for sku in active_skus:
+        if sku.gtin:
+            gtin_counts[sku.gtin] = gtin_counts.get(sku.gtin, 0) + 1
+    shared_gtins = {gtin for gtin, count in gtin_counts.items() if count >= 2}
     for sku in active_skus:
         existing_for_sku = memberships_by_sku.get(sku.id, [])
         if sku.id in locked_skus:
+            continue
+        if (sku.attributes or {}).get("grouping_override") == EXCLUDE_OVERRIDE:
+            for membership in existing_for_sku:
+                if membership.source in AUTO_SOURCES and membership.active:
+                    membership.active = False
+                    builder.summary.memberships_updated += 1
             continue
         spec = semantic_spec(
             name=sku.name,
@@ -1086,13 +1191,24 @@ def rebuild_groups(
         )
         if spec is None:
             for membership in existing_for_sku:
-                if membership.source == "auto" and membership.active:
+                if membership.source in AUTO_SOURCES and membership.active:
                     membership.active = False
                     builder.summary.memberships_updated += 1
             continue
-        group = builder.resolve(spec, source="auto")
+        if sku.gtin and sku.gtin in shared_gtins:
+            group = builder.resolve_gtin(sku, spec, sku.gtin)
+            membership_source = "gtin"
+            confidence = GTIN_CONFIDENCE
+        else:
+            group = builder.resolve(spec, source="auto")
+            membership_source = "auto"
+            confidence = spec.confidence
         for membership in existing_for_sku:
-            if membership.source == "auto" and membership.active and membership.group_id != group.id:
+            if (
+                membership.source in AUTO_SOURCES
+                and membership.active
+                and membership.group_id != group.id
+            ):
                 membership.active = False
                 builder.summary.memberships_updated += 1
         builder.upsert_membership(
@@ -1100,11 +1216,16 @@ def rebuild_groups(
             sku,
             base_quantity=spec.base_quantity,
             base_unit=spec.base_unit,
-            confidence=spec.confidence,
-            source="auto",
+            confidence=confidence,
+            source=membership_source,
             notes=None,
             existing=next(
-                (m for m in existing_for_sku if m.group_id == group.id and m.source == "auto"),
+                (
+                    membership
+                    for membership in existing_for_sku
+                    if membership.group_id == group.id
+                    and membership.source in AUTO_SOURCES
+                ),
                 None,
             ),
         )
@@ -1129,3 +1250,253 @@ def rebuild_groups(
             builder.summary.groups_updated += 1
     session.flush()
     return builder.summary
+
+
+def _sku_by_public_id(session: Session, public_id: str) -> RetailerSku:
+    if "_" not in public_id:
+        raise ValueError(f"invalid product public id: {public_id}")
+    retailer_id, external_sku = public_id.split("_", 1)
+    sku = session.scalars(
+        select(RetailerSku).where(
+            RetailerSku.retailer_id == retailer_id,
+            RetailerSku.external_sku == external_sku,
+        )
+    ).first()
+    if sku is None:
+        raise ValueError(f"product not found: {public_id}")
+    return sku
+
+
+def _refresh_group_active(session: Session, group: ProductGroup) -> None:
+    count = session.scalar(
+        select(func.count())
+        .select_from(ProductGroupMembership)
+        .where(
+            ProductGroupMembership.group_id == group.id,
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+        )
+    ) or 0
+    group.active = count > 0
+
+
+def assign_sku_to_group(
+    session: Session,
+    *,
+    public_id: str,
+    group_slug: str,
+    confidence: Decimal = Decimal("1.0000"),
+    notes: str | None = None,
+) -> tuple[RetailerSku, ProductGroup]:
+    sku = _sku_by_public_id(session, public_id)
+    group = session.scalars(
+        select(ProductGroup).where(ProductGroup.slug == group_slug)
+    ).first()
+    if group is None:
+        raise ValueError(f"group not found: {group_slug}")
+    spec = semantic_spec(
+        name=sku.name,
+        brand=sku.brand,
+        category_path=sku.category_path,
+        pack_quantity=sku.pack_quantity,
+        pack_unit=sku.pack_unit,
+    )
+    if spec is None:
+        raise ValueError(f"product has no measurable pack size: {public_id}")
+    if spec.default_unit != group.default_unit:
+        raise ValueError(
+            f"unit mismatch: {public_id} is {spec.default_unit}, group is {group.default_unit}"
+        )
+    memberships = session.scalars(
+        select(ProductGroupMembership).where(
+            ProductGroupMembership.retailer_sku_id == sku.id
+        )
+    ).all()
+    target: ProductGroupMembership | None = None
+    for membership in memberships:
+        if membership.group_id == group.id:
+            target = membership
+            continue
+        if membership.active:
+            membership.active = False
+    if target is None:
+        target = ProductGroupMembership(
+            group_id=group.id,
+            retailer_sku_id=sku.id,
+            base_quantity=spec.base_quantity,
+            base_unit=spec.base_unit,
+            confidence=confidence,
+            source="manual",
+            is_primary=True,
+            active=True,
+            notes=notes,
+        )
+        session.add(target)
+    else:
+        target.base_quantity = spec.base_quantity
+        target.base_unit = spec.base_unit
+        target.confidence = confidence
+        target.source = "manual"
+        target.is_primary = True
+        target.active = True
+        target.notes = notes
+    attrs = dict(sku.attributes or {})
+    attrs.pop("grouping_override", None)
+    sku.attributes = attrs
+    group.active = True
+    session.flush()
+    return sku, group
+
+
+def unassign_sku_grouping(session: Session, *, public_id: str) -> RetailerSku:
+    sku = _sku_by_public_id(session, public_id)
+    memberships = session.scalars(
+        select(ProductGroupMembership).where(
+            ProductGroupMembership.retailer_sku_id == sku.id,
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.source.in_(AUTO_SOURCES + ("manual",)),
+        )
+    ).all()
+    affected = {membership.group_id for membership in memberships}
+    for membership in memberships:
+        membership.active = False
+    attrs = dict(sku.attributes or {})
+    attrs["grouping_override"] = EXCLUDE_OVERRIDE
+    sku.attributes = attrs
+    session.flush()
+    for group in session.scalars(
+        select(ProductGroup).where(ProductGroup.id.in_(affected))
+    ).all():
+        _refresh_group_active(session, group)
+    session.flush()
+    return sku
+
+
+def merge_groups(
+    session: Session, *, source_slug: str, target_slug: str
+) -> dict[str, int]:
+    if source_slug == target_slug:
+        raise ValueError("source and target groups must differ")
+    source = session.scalars(
+        select(ProductGroup).where(ProductGroup.slug == source_slug)
+    ).first()
+    target = session.scalars(
+        select(ProductGroup).where(ProductGroup.slug == target_slug)
+    ).first()
+    if source is None:
+        raise ValueError(f"group not found: {source_slug}")
+    if target is None:
+        raise ValueError(f"group not found: {target_slug}")
+    if source.default_unit != target.default_unit:
+        raise ValueError(
+            f"unit mismatch: {source.slug} is {source.default_unit}, "
+            f"{target.slug} is {target.default_unit}"
+        )
+    moved = 0
+    collapsed = 0
+    source_memberships = session.scalars(
+        select(ProductGroupMembership).where(
+            ProductGroupMembership.group_id == source.id,
+            ProductGroupMembership.active.is_(True),
+        )
+    ).all()
+    target_by_sku = {
+        m.retailer_sku_id: m
+        for m in session.scalars(
+            select(ProductGroupMembership).where(
+                ProductGroupMembership.group_id == target.id
+            )
+        ).all()
+    }
+    for membership in source_memberships:
+        existing = target_by_sku.get(membership.retailer_sku_id)
+        if existing is not None:
+            existing.active = True
+            if membership.confidence > existing.confidence:
+                existing.confidence = membership.confidence
+            membership.active = False
+            collapsed += 1
+        else:
+            membership.group_id = target.id
+            target_by_sku[membership.retailer_sku_id] = membership
+            moved += 1
+    attrs = dict(source.attributes or {})
+    attrs["merged_into"] = target.slug
+    source.attributes = attrs
+    source.active = False
+    _refresh_group_active(session, target)
+    session.flush()
+    return {"moved": moved, "collapsed": collapsed}
+
+
+def audit_groups(session: Session) -> dict[str, Any]:
+    groups = session.scalars(
+        select(ProductGroup).where(ProductGroup.active.is_(True))
+    ).all()
+    active_memberships = session.scalars(
+        select(ProductGroupMembership).where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+        )
+    ).all()
+    members_by_group: dict[Any, list[ProductGroupMembership]] = {}
+    for membership in active_memberships:
+        members_by_group.setdefault(membership.group_id, []).append(membership)
+    listed = 0
+    singleton_auto = 0
+    comparable_groups = 0
+    similar_only_groups = 0
+    gtin_groups = 0
+    for group in groups:
+        members = members_by_group.get(group.id, [])
+        if group.source == "curated" or len(members) >= 2:
+            listed += 1
+        if group.source != "curated" and len(members) < 2:
+            singleton_auto += 1
+        has_comparable = any(m.confidence >= COMPARABLE_CONFIDENCE for m in members)
+        if has_comparable:
+            comparable_groups += 1
+        elif members:
+            similar_only_groups += 1
+        if (group.attributes or {}).get("gtin"):
+            gtin_groups += 1
+    active_products = session.scalar(
+        select(func.count()).select_from(RetailerSku).where(RetailerSku.active.is_(True))
+    ) or 0
+    grouped_products = session.scalar(
+        select(func.count(func.distinct(ProductGroupMembership.retailer_sku_id)))
+        .select_from(ProductGroupMembership)
+        .join(RetailerSku, RetailerSku.id == ProductGroupMembership.retailer_sku_id)
+        .where(
+            RetailerSku.active.is_(True),
+            ProductGroupMembership.active.is_(True),
+        )
+    ) or 0
+    excluded = session.scalar(
+        select(func.count())
+        .select_from(RetailerSku)
+        .where(
+            RetailerSku.active.is_(True),
+            RetailerSku.attributes["grouping_override"].astext == EXCLUDE_OVERRIDE,
+        )
+    ) or 0
+    manual_memberships = sum(
+        1 for m in active_memberships if m.source == "manual"
+    )
+    low_confidence_memberships = sum(
+        1 for m in active_memberships if m.confidence < COMPARABLE_CONFIDENCE
+    )
+    return {
+        "active_groups": len(groups),
+        "listed_groups": listed,
+        "singleton_auto_groups": singleton_auto,
+        "comparable_groups": comparable_groups,
+        "similar_only_groups": similar_only_groups,
+        "gtin_groups": gtin_groups,
+        "active_products": int(active_products),
+        "grouped_products": int(grouped_products),
+        "ungrouped_products": int(active_products) - int(grouped_products),
+        "excluded_products": int(excluded),
+        "manual_memberships": manual_memberships,
+        "low_confidence_memberships": low_confidence_memberships,
+    }

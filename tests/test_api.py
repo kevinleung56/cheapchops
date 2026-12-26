@@ -391,3 +391,70 @@ def test_product_exposes_lifecycle_fields_and_sources_sweep(seeded_client, sessi
     assert coles["latest_sweep"]["status"] == "running"
     assert coles["latest_sweep"]["expected_pages"] == 709
     assert coles["latest_sweep"]["succeeded_pages"] == 3
+
+
+def test_product_history_and_freshness_tiering(seeded_client, session_factory):
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    from cheapchop.catalogue.grouping import rebuild_groups
+    from cheapchop.models import SourceHealth
+
+    with session_factory() as session:
+        health = session.get(SourceHealth, ("coles", "coles"))
+        health.stale_after_minutes = 43200  # 30d catalogue window
+        old = datetime.now(timezone.utc) - timedelta(hours=40)
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="mapped-old",
+            name="Truss Tomatoes 500g Old",
+            item_slug="truss-tomatoes",
+            canonical_unit="kg",
+            pack_quantity=0.5,
+            pack_unit="kg",
+            base_quantity=0.5,
+            base_unit="kg",
+            price_cents=380,
+            observed_at=old,
+            last_checked_at=old,
+        )
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="catalogue-old",
+            name="Catalogue Only Product 500g",
+            price_cents=500,
+            pack_quantity=500,
+            pack_unit="g",
+            observed_at=old,
+            last_checked_at=old,
+            category_path="Pantry > Cereal",
+        )
+        rebuild_groups(session)
+        session.commit()
+
+    mapped = seeded_client.get("/v1/products/coles_mapped-old").json()
+    assert mapped["current"]["freshness_tier"] == "tracked"
+    assert mapped["current"]["freshness"] == "stale"
+    catalogue = seeded_client.get("/v1/products/coles_catalogue-old").json()
+    assert catalogue["current"]["freshness_tier"] == "catalogue"
+    assert catalogue["current"]["freshness"] == "fresh"
+
+    history = seeded_client.get(
+        "/v1/products/coles_tom-500/history", params={"days": 180}
+    )
+    assert history.status_code == 200
+    body = history.json()
+    assert body["product"]["public_id"] == "coles_tom-500"
+    assert len(body["points"]) == 1
+    assert body["points"][0]["price_cents"] == 390
+    assert body["points"][0]["unit_price_cents"] == 780.0
+    assert body["points"][0]["base_unit"] == "kg"
+
+    missing = seeded_client.get("/v1/products/coles_missing/history")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+    groups = seeded_client.get("/v1/groups").json()
+    assert groups["categories"] and groups["categories"][0]["count"] >= 1

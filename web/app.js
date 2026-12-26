@@ -6,6 +6,7 @@
   const API_BASE = String(CONFIG.apiBase || "").replace(/\/+$/, "");
   const TOKEN_KEY = "cheapchop.apiToken";
   const LIST_KEY = "cheapchop.list.v1";
+  const WATCH_KEY = "cheapchop.watch.v1";
 
   const CATEGORY_LABELS = {
     produce: "Produce",
@@ -251,6 +252,100 @@
     }
   }
 
+  function loadSavedWatch() {
+    try {
+      const raw = JSON.parse(storage.get(WATCH_KEY) || "[]");
+      if (!Array.isArray(raw)) return [];
+      return raw.filter(
+        (entry) =>
+          entry &&
+          typeof entry.slug === "string" &&
+          Number.isFinite(Number(entry.targetCents)) &&
+          Number(entry.targetCents) > 0
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  function saveWatch() {
+    storage.set(WATCH_KEY, JSON.stringify(state.watch));
+  }
+
+  function watchFor(slug) {
+    return state.watch.find((entry) => entry.slug === slug) || null;
+  }
+
+  function setWatchTarget(slug, name) {
+    const existing = watchFor(slug);
+    const current = existing ? (Number(existing.targetCents) / 100).toFixed(2) : "";
+    const answer = window.prompt(
+      `Alert when ${name} has a fresh comparable price at or below ($ AUD):`,
+      current
+    );
+    if (answer === null) return;
+    const trimmed = answer.trim();
+    if (!trimmed) {
+      state.watch = state.watch.filter((entry) => entry.slug !== slug);
+      saveWatch();
+      toast("Price watch removed");
+      if (els.itemDialog.open) {
+        if (state.route.name === "product") renderProductDialogBody(state.route.publicId);
+        else renderItemDialogBody(slug);
+      }
+      return;
+    }
+    const value = Number(trimmed.replace(/[^0-9.]/g, ""));
+    if (!Number.isFinite(value) || value <= 0) {
+      toast("Enter a valid target price");
+      return;
+    }
+    const targetCents = Math.round(value * 100);
+    state.watch = [
+      ...state.watch.filter((entry) => entry.slug !== slug),
+      { slug, name, targetCents }
+    ];
+    saveWatch();
+    toast(`Watching ${name} at ${money(targetCents)}`);
+    if (els.itemDialog.open) {
+      if (state.route.name === "product") renderProductDialogBody(state.route.publicId);
+      else renderItemDialogBody(slug);
+    }
+    checkWatches();
+  }
+
+  async function checkWatches() {
+    if (!state.watch.length || state.unauthorized) return;
+    for (const entry of state.watch) {
+      const key = `${entry.slug}:${entry.targetCents}`;
+      if (state.watchAlerted.has(key)) continue;
+      let cheapest = null;
+      const item = getItem(entry.slug);
+      if (item && item.cheapest && isFreshOffer(item.cheapest)) {
+        cheapest = item.cheapest;
+      } else {
+        try {
+          const data = await api(`/v1/groups/${encodeURIComponent(entry.slug)}/prices`);
+          cheapest = data?.cheapest || null;
+        } catch {
+          continue;
+        }
+      }
+      if (cheapest && isFreshOffer(cheapest) && Number(cheapest.price_cents) <= entry.targetCents) {
+        state.watchAlerted.add(key);
+        const message = `${entry.name} is ${money(cheapest.price_cents)} at ${retailerName(cheapest.retailer_id, cheapest.retailer_name)} (target ${money(entry.targetCents)})`;
+        toast(message);
+        if ("Notification" in window && Notification.permission === "granted") {
+          try {
+            new Notification("cheapchop price alert", { body: message });
+          } catch {
+            // Notification failure should not break the catalogue.
+          }
+        }
+      }
+    }
+  }
+
   function parseRoute() {
     const raw = String(location.hash || "").replace(/^#\/?/, "");
     const parts = raw.split("/").filter(Boolean);
@@ -263,6 +358,15 @@
       }
       return { name: "item", slug };
     }
+    if (parts[0] === "product" && parts[1]) {
+      let publicId = parts[1];
+      try {
+        publicId = decodeURIComponent(publicId);
+      } catch {
+        // Keep the raw value if the URL is malformed.
+      }
+      return { name: "product", publicId };
+    }
     if (parts[0] === "list") return { name: "list" };
     if (parts[0] === "data") return { name: "data" };
     return { name: "catalogue" };
@@ -270,6 +374,7 @@
 
   function hashForRoute(route) {
     if (route.name === "item") return `#/item/${encodeURIComponent(route.slug)}`;
+    if (route.name === "product") return `#/product/${encodeURIComponent(route.publicId)}`;
     if (route.name === "list") return "#/list";
     if (route.name === "data") return "#/data";
     return "#/";
@@ -295,6 +400,7 @@
     route: parseRoute(),
     currentView: null,
     currentItemSlug: null,
+    currentProductId: null,
     itemFromApp: false,
     itemReturnHash: "#/",
     suppressItemDialogClose: false,
@@ -303,6 +409,7 @@
     refreshQueued: false,
     items: null,
     groupTotal: 0,
+    categoryFacets: null,
     groupPageSize: 60,
     groupsLoading: false,
     groupSearchSeq: 0,
@@ -324,6 +431,8 @@
     pricePromises: new Map(),
     cacheEpoch: 0,
     list: loadSavedList(),
+    watch: loadSavedWatch(),
+    watchAlerted: new Set(),
     compare: { key: null, status: "idle", data: null, error: null },
     planMode: "smart",
     lastListModel: null,
@@ -481,6 +590,7 @@
       const groups = (Array.isArray(data.groups) ? data.groups : []).map(normalizeGroup);
       state.items = append ? [...(state.items || []), ...groups] : groups;
       state.groupTotal = Number(data.total) || state.items.length;
+      if (!append && Array.isArray(data.categories)) state.categoryFacets = data.categories;
       state.itemsError = null;
       state.loading = false;
     } catch (error) {
@@ -523,6 +633,9 @@
   }
 
   function orderedCategories() {
+    if (Array.isArray(state.categoryFacets) && state.categoryFacets.length) {
+      return state.categoryFacets.map((facet) => facet.category);
+    }
     const present = new Set((state.items || []).map((item) => item.category));
     const ordered = CATEGORY_ORDER.filter((category) => present.has(category));
     for (const category of present) {
@@ -666,10 +779,17 @@
   function categoryButtonsMarkup() {
     const items = state.items || [];
     const counts = new Map();
-    for (const item of items) counts.set(item.category, (counts.get(item.category) || 0) + 1);
+    if (Array.isArray(state.categoryFacets) && state.categoryFacets.length) {
+      for (const facet of state.categoryFacets) counts.set(facet.category, Number(facet.count) || 0);
+    } else {
+      for (const item of items) counts.set(item.category, (counts.get(item.category) || 0) + 1);
+    }
+    const allCount = Array.isArray(state.categoryFacets) && state.categoryFacets.length
+      ? state.categoryFacets.reduce((sum, facet) => sum + (Number(facet.count) || 0), 0)
+      : Number(state.groupTotal) || items.length;
     const buttons = [
       `<button type="button" class="category-button" data-filter-category="all" aria-pressed="${state.category === "all"}">
-        <span>All items</span><span class="cat-count">${items.length}</span>
+        <span>All items</span><span class="cat-count">${allCount}</span>
       </button>`
     ];
     for (const category of orderedCategories()) {
@@ -706,6 +826,7 @@
   function heroMarkup(items) {
     const mappedItems = items.filter((item) => Number(item.offer_count ?? item.mapped_offer_count) > 0).length;
     const totalMappings = items.reduce((sum, item) => sum + (Number(item.offer_count ?? item.mapped_offer_count) || 0), 0);
+    const totalGroups = Number(state.groupTotal) || items.length;
     let sourceValue = "—";
     let sourceNote = "source health unavailable";
     if (Array.isArray(state.sources)) {
@@ -733,8 +854,8 @@
       <div class="hero-stats" aria-label="Catalogue at a glance">
         <div class="stat-tile">
           <span class="stat-label">Product groups</span>
-          <strong>${items.length}</strong>
-          <span class="stat-note">derived automatically</span>
+          <strong>${totalGroups}</strong>
+          <span class="stat-note">listed &amp; comparable</span>
         </div>
         <div class="stat-tile">
           <span class="stat-label">With prices</span>
@@ -854,11 +975,12 @@
         : "";
     return `<article class="product-result">
       <div class="product-result__main">
-        <strong>${esc(product.name)}</strong>
+        <button type="button" class="product-result__name" data-action="open-product" data-public-id="${esc(product.public_id)}">${esc(product.name)}</button>
         <span class="micro">${esc(meta)}</span>
       </div>
       <div class="product-result__side">
         ${price}
+        <button type="button" class="product-result__link" data-action="open-product" data-public-id="${esc(product.public_id)}">Details ${icon("arrow")}</button>
         ${action}
       </div>
     </article>`;
@@ -996,6 +1118,9 @@
     if (isSimilar) {
       chips.push(`<span class="badge badge--similar">Similar · ${Math.round(Number(offer.confidence) * 100)}%</span>`);
     }
+    if (offer.freshness_tier === "catalogue") {
+      chips.push('<span class="badge badge--similar">Catalogue snapshot</span>');
+    }
 
     const url = safeExternalUrl(offer.product_url);
     const link = url
@@ -1124,6 +1249,8 @@
       body = offersMarkup(cached.data);
     }
 
+    const watching = watchFor(slug);
+    const watchButton = `<button type="button" class="btn btn-outline" data-action="watch-item" data-slug="${esc(slug)}" data-name="${esc(item.name)}">${watching ? `Watching ≤ ${money(watching.targetCents)}` : "Watch price"}</button>`;
     els.itemDialogContent.innerHTML = `<div class="item-sheet-head">
         <div class="item-sheet-art" aria-hidden="true">${emoji}</div>
         <div class="item-sheet-intro">
@@ -1136,6 +1263,7 @@
               : "This product group has no retailer offers yet."}</p>
           <div class="item-sheet-actions">
             <button type="button" class="btn ${inList ? "btn-ink" : "btn-outline"}" data-action="toggle-list" data-slug="${esc(slug)}" aria-pressed="${inList}">${listToggleLabel(slug)}</button>
+            ${watchButton}
           </div>
         </div>
       </div>
@@ -1157,6 +1285,117 @@
       const cached = state.priceCache.get(slug);
       if (!cached || cached.status === "idle") ensurePrice(slug);
     }
+  }
+
+  function historySparklineMarkup(points, baseUnit) {
+    const usable = (points || [])
+      .filter((point) => Number.isFinite(Number(point.unit_price_cents)))
+      .map((point) => ({
+        at: point.observed_at,
+        value: Number(point.unit_price_cents),
+        label: point.promotion_label || point.promotion_type || ""
+      }));
+    if (usable.length < 2) {
+      return `<p class="micro">Not enough price history yet${usable.length === 1 ? " — one observation recorded." : "."}</p>`;
+    }
+    const width = 520;
+    const height = 120;
+    const padX = 12;
+    const padY = 14;
+    const values = usable.map((point) => point.value);
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const span = max - min || 1;
+    const coords = usable.map((point, index) => {
+      const x = padX + (index / (usable.length - 1)) * (width - padX * 2);
+      const y = height - padY - ((point.value - min) / span) * (height - padY * 2);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    return `<div class="history-chart" aria-label="Price history chart">
+      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Unit price history">
+        <polyline fill="none" stroke="var(--accent)" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" points="${coords.join(" ")}"></polyline>
+      </svg>
+      <div class="history-chart__meta">
+        <span>${usable.length} observations · last 6 months</span>
+        <span>Low ${money(Math.round(min))}/${esc(baseUnit || "unit")} · High ${money(Math.round(max))}/${esc(baseUnit || "unit")}</span>
+      </div>
+    </div>`;
+  }
+
+  async function renderProductDialogBody(publicId) {
+    if (!els.itemDialogContent) return;
+    state.currentProductId = publicId;
+    document.title = "Retailer product — cheapchop";
+    els.itemDialogContent.innerHTML = `<div class="loading-card loading-card--inline"><span class="spinner" aria-hidden="true"></span><p>Loading product details…</p></div>`;
+    let detail;
+    let history;
+    try {
+      const [detailResult, historyResult] = await Promise.all([
+        api(`/v1/products/${encodeURIComponent(publicId)}`),
+        api(`/v1/products/${encodeURIComponent(publicId)}/history?days=180`)
+      ]);
+      detail = detailResult;
+      history = historyResult;
+    } catch (error) {
+      els.itemDialogContent.innerHTML = `<div class="inline-empty">
+        <span class="inline-empty__art" aria-hidden="true">🧾</span>
+        <h2 id="item-dialog-title">Product unavailable</h2>
+        <p>${esc(errorMessage(error))}</p>
+        <button type="button" class="btn btn-ink" data-action="close-item-dialog">Back to the catalogue</button>
+      </div>`;
+      return;
+    }
+    document.title = `${detail.name} — cheapchop`;
+    const current = detail.current;
+    const fresh = current && current.freshness === "fresh";
+    const store = retailerName(detail.retailer_id, detail.retailer_name);
+    const external = safeExternalUrl(detail.product_url);
+    const watchSlug = detail.group_slug || null;
+    const watching = watchSlug ? watchFor(watchSlug) : null;
+    const lifecycle = detail.lifecycle_status || "active";
+    const lifecycleBadge = lifecycle !== "active"
+      ? `<span class="badge badge--unavailable">${esc(titleCase(lifecycle))}${detail.removal_reason ? ` · ${esc(detail.removal_reason)}` : ""}</span>`
+      : "";
+    const tierNote = current?.freshness_tier === "catalogue"
+      ? "Catalogue snapshot (bulk browse) · refreshed on the full-crawl cadence"
+      : "Tracked offer · refreshed on the short mapped-item cadence";
+    const priceMarkup = current
+      ? `<div class="product-detail__price">
+          <strong>${money(current.price_cents)}</strong>
+          <span>${esc(freshnessLabel(current.freshness))} · ${esc(tierNote)}</span>
+        </div>`
+      : `<p class="micro">No current price recorded.</p>`;
+    const groupActions = detail.group_slug
+      ? `${getItem(detail.group_slug) ? `<button type="button" class="btn btn-outline" data-action="open-item" data-slug="${esc(detail.group_slug)}">View group</button>` : ""}
+         <button type="button" class="btn btn-outline" data-action="watch-item" data-slug="${esc(detail.group_slug)}" data-name="${esc(detail.group_name || detail.name)}">${watching ? `Watching ≤ ${money(watching.targetCents)}` : "Watch price"}</button>`
+      : "";
+    els.itemDialogContent.innerHTML = `<div class="item-sheet-head">
+        <div class="item-sheet-art" aria-hidden="true">🧾</div>
+        <div class="item-sheet-intro">
+          <p class="eyebrow">${esc(store)} · ${esc(detail.external_sku)}</p>
+          <h2 id="item-dialog-title">${esc(detail.name)}</h2>
+          <p class="sheet-lead">${detail.brand ? `${esc(detail.brand)} · ` : ""}${detail.size_text ? `${esc(detail.size_text)} · ` : ""}${detail.group_name ? `Group: ${esc(detail.group_name)}` : "Not yet grouped"} ${lifecycleBadge}</p>
+          <div class="item-sheet-actions">
+            ${external ? `<a class="btn btn-ink" href="${esc(external)}" target="_blank" rel="noopener noreferrer">View at ${esc(store)} ${icon("external")}</a>` : ""}
+            ${groupActions}
+          </div>
+        </div>
+      </div>
+      <div class="product-detail">
+        ${priceMarkup}
+        <h3>Price history</h3>
+        ${historySparklineMarkup(history.points || [], history.points?.[0]?.base_unit)}
+        <p class="sheet-footnote">${icon("info")} Unit prices are normalised from recorded pack sizes. Lifecycle: ${esc(lifecycle)}${detail.missing_since ? ` since ${esc(absoluteTime(detail.missing_since))}` : ""}. Catalogue observations are not guaranteed shelf prices or stock.</p>
+      </div>`;
+  }
+
+  function openProductDialog(publicId) {
+    state.currentProductId = publicId;
+    if (!els.itemDialog.open) {
+      els.itemDialog.showModal();
+      document.documentElement.classList.add("modal-open");
+    }
+    renderProductDialogBody(publicId);
   }
 
   function closeItemDialogSilently() {
@@ -1835,6 +2074,10 @@
     }
   }
 
+  function isOverlayRoute(route) {
+    return Boolean(route) && (route.name === "item" || route.name === "product");
+  }
+
   function handleInitialRoute() {
     state.route = parseRoute();
     if (state.route.name === "item") {
@@ -1844,18 +2087,29 @@
       }
       return;
     }
+    if (state.route.name === "product") {
+      renderMain("catalogue");
+      if (!state.unauthorized) openProductDialog(state.route.publicId);
+      return;
+    }
     renderMain(state.route.name);
   }
 
   function handleHashChange() {
     const previous = state.route;
     const next = parseRoute();
-    if (previous.name === next.name && previous.slug === next.slug) return;
+    if (
+      previous.name === next.name &&
+      previous.slug === next.slug &&
+      previous.publicId === next.publicId
+    ) {
+      return;
+    }
     state.route = next;
 
-    if (next.name === "item") {
-      if (previous.name !== "item") {
-        state.itemFromApp = Boolean(previous && previous.name !== "item");
+    if (next.name === "item" || next.name === "product") {
+      if (!isOverlayRoute(previous)) {
+        state.itemFromApp = Boolean(previous && previous.name !== "item" && previous.name !== "product");
         state.itemReturnHash = previous ? hashForRoute(previous) : "#/";
       }
       if (!state.currentView) {
@@ -1865,19 +2119,23 @@
         renderMain(state.currentView, { preserveScroll: true });
         return;
       }
-      if (Array.isArray(state.items) && state.items.length) {
-        openItemDialog(next.slug);
-      } else if (!state.loading) {
-        renderMain(state.currentView, { preserveScroll: true });
+      if (next.name === "item") {
+        if (Array.isArray(state.items) && state.items.length) {
+          openItemDialog(next.slug);
+        } else if (!state.loading) {
+          renderMain(state.currentView, { preserveScroll: true });
+        }
+      } else {
+        openProductDialog(next.publicId);
       }
       return;
     }
 
-    const previousWasItem = previous.name === "item";
+    const previousWasOverlay = isOverlayRoute(previous);
     closeItemDialogSilently();
     const sameView = state.currentView === next.name;
-    renderMain(next.name, { preserveScroll: previousWasItem && sameView });
-    if (!previousWasItem || !sameView) window.scrollTo({ top: 0, behavior: "auto" });
+    renderMain(next.name, { preserveScroll: previousWasOverlay && sameView });
+    if (!previousWasOverlay || !sameView) window.scrollTo({ top: 0, behavior: "auto" });
   }
 
   function onItemDialogClose() {
@@ -1886,7 +2144,7 @@
       state.suppressItemDialogClose = false;
       return;
     }
-    if (state.route.name !== "item") return;
+    if (!isOverlayRoute(state.route)) return;
     if (state.itemFromApp) {
       history.back();
     } else {
@@ -1920,7 +2178,7 @@
     const scrollY = window.scrollY;
 
     if (!hadItems && !initial) {
-      renderMain(state.route.name === "item" ? "catalogue" : state.route.name);
+      renderMain(isOverlayRoute(state.route) ? "catalogue" : state.route.name);
     }
 
     try {
@@ -1935,6 +2193,9 @@
           : [];
         state.items = groups.map(normalizeGroup);
         state.groupTotal = Number(itemsResult.value.total) || state.items.length;
+        if (Array.isArray(itemsResult.value.categories)) {
+          state.categoryFacets = itemsResult.value.categories;
+        }
         state.itemsError = null;
       } else {
         state.itemsError = errorMessage(itemsResult.reason);
@@ -1975,9 +2236,15 @@
       } else {
         closeItemDialogSilently();
       }
+    } else if (state.route.name === "product") {
+      const underlying = state.currentView || "catalogue";
+      renderMain(underlying, { preserveScroll: true });
+      if (!state.unauthorized) openProductDialog(state.route.publicId);
+      else closeItemDialogSilently();
     } else {
       renderMain(state.route.name, { preserveScroll: true });
     }
+    checkWatches();
     requestAnimationFrame(() => window.scrollTo(0, scrollY));
   }
 
@@ -2118,6 +2385,23 @@
         } else {
           location.hash = `#/item/${encodeURIComponent(slug)}`;
         }
+        break;
+      }
+      case "open-product": {
+        event.preventDefault();
+        const publicId = actionEl.getAttribute("data-public-id");
+        if (!publicId) break;
+        const hash = `#/product/${encodeURIComponent(publicId)}`;
+        if (location.hash === hash) handleHashChange();
+        else location.hash = hash;
+        break;
+      }
+      case "watch-item": {
+        event.preventDefault();
+        setWatchTarget(
+          actionEl.getAttribute("data-slug"),
+          actionEl.getAttribute("data-name") || "this group"
+        );
         break;
       }
       case "toggle-list": {
