@@ -36,7 +36,7 @@ from cheapchop.catalogue.queries import (
     list_groups_page,
     list_items,
     list_products,
-    list_specials,
+    list_specials_page,
 )
 from cheapchop.catalogue.recipes import (
     RecipeFeaturedView,
@@ -657,59 +657,38 @@ def create_app(
         cached_page = cache_get(page_cache_key)
         if cached_page is not None:
             return cached_page
-        base = cache_get("specials:base")
-        if base is None:
-            all_specials = list_specials(
-                session,
-                settings=request.app.state.settings,
-            )
-            retailer_counts: dict[str, tuple[str, int]] = {}
-            category_counts: dict[str, int] = {}
-            for item in all_specials:
-                rid = item.offer.retailer_id
-                name, count = retailer_counts.get(rid, (item.offer.retailer_name, 0))
-                retailer_counts[rid] = (name, count + 1)
-                category_counts[item.group_category] = (
-                    category_counts.get(item.group_category, 0) + 1
-                )
-            base = cache_set(
-                "specials:base",
-                (
-                    all_specials,
-                    [
-                        {
-                            "retailer_id": rid,
-                            "retailer_name": retailer_counts[rid][0],
-                            "count": retailer_counts[rid][1],
-                        }
-                        for rid in sorted(
-                            retailer_counts,
-                            key=lambda value: (
-                                _retailer_order(value),
-                                retailer_counts[value][0],
-                            ),
-                        )
-                    ],
-                    [
-                        {"category": name, "count": count}
-                        for name, count in sorted(category_counts.items())
-                    ],
+        result = list_specials_page(
+            session,
+            retailer_id=retailer,
+            category=category,
+            limit=limit,
+            offset=offset,
+            settings=request.app.state.settings,
+        )
+        retailers = [
+            {
+                "retailer_id": rid,
+                "retailer_name": result.retailer_counts[rid][0],
+                "count": result.retailer_counts[rid][1],
+            }
+            for rid in sorted(
+                result.retailer_counts,
+                key=lambda value: (
+                    _retailer_order(value),
+                    result.retailer_counts[value][0],
                 ),
             )
-        all_specials, retailers, categories = base
-        filtered = [
-            item
-            for item in all_specials
-            if (not retailer or item.offer.retailer_id == retailer)
-            and (not category or item.group_category == category)
         ]
-        page = filtered[offset : offset + limit]
+        categories = [
+            {"category": name, "count": count}
+            for name, count in sorted(result.category_counts.items())
+        ]
         return cache_set(
             page_cache_key,
             {
-                "specials": [_special_json(item) for item in page],
-                "count": len(page),
-                "total": len(filtered),
+                "specials": [_special_json(item) for item in result.specials],
+                "count": len(result.specials),
+                "total": result.total,
                 "retailers": retailers,
                 "categories": categories,
             },

@@ -10,7 +10,12 @@ import yaml
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from cheapchop.catalogue.queries import OfferView, get_group_prices
+from cheapchop.catalogue.queries import (
+    GroupPrices,
+    OfferView,
+    get_group_prices,
+    get_groups_prices,
+)
 from cheapchop.models import Recipe
 from cheapchop.settings import Settings
 
@@ -239,6 +244,23 @@ def _enrich_recipe(
     )
 
 
+def _load_recipe_group_cache(
+    session: Session,
+    recipes: list[Recipe],
+    *,
+    settings: Settings,
+    now: datetime,
+) -> dict[str, GroupPrices | None]:
+    slugs: list[str] = []
+    for recipe in recipes:
+        for entry in recipe.ingredients or []:
+            slugs.append(str(entry["group_slug"]))
+        for entry in recipe.featured_items or []:
+            slugs.append(str(entry["group_slug"]))
+    prices = get_groups_prices(session, slugs, settings=settings, now=now)
+    return {slug: prices.get(slug) for slug in dict.fromkeys(slugs)}
+
+
 def list_recipes(
     session: Session,
     *,
@@ -254,7 +276,7 @@ def list_recipes(
     if retailer_id:
         stmt = stmt.where(Recipe.retailer_id == retailer_id)
     rows = list(session.scalars(stmt.order_by(Recipe.created_at, Recipe.slug)).all())
-    group_cache: dict[str, Any] = {}
+    group_cache = _load_recipe_group_cache(session, rows, settings=settings, now=now)
     return [
         _enrich_recipe(session, recipe, settings=settings, now=now, group_cache=group_cache)
         for recipe in rows
@@ -277,6 +299,7 @@ def get_recipe(
     ).first()
     if recipe is None:
         return None
+    group_cache = _load_recipe_group_cache(session, [recipe], settings=settings, now=now)
     return _enrich_recipe(
-        session, recipe, settings=settings, now=now, group_cache={}
+        session, recipe, settings=settings, now=now, group_cache=group_cache
     )

@@ -142,6 +142,14 @@ class SpecialView:
 
 
 @dataclass(frozen=True)
+class SpecialsPage:
+    specials: list[SpecialView]
+    total: int
+    retailer_counts: dict[str, tuple[str, int]]
+    category_counts: dict[str, int]
+
+
+@dataclass(frozen=True)
 class ItemComparison:
     item: ItemView
     offers: list[OfferView]
@@ -907,6 +915,45 @@ class _OfferLocation:
     name: str
 
 
+@dataclass(slots=True)
+class _GroupRow:
+    id: UUID
+    slug: str
+    name: str
+    category: str
+    default_unit: str
+    search_terms: list | None
+    source: str
+    active: bool
+    attributes: dict | None
+
+
+@dataclass(slots=True)
+class _SpecialCandidate:
+    sort_key: tuple
+    identity: tuple[UUID, UUID, UUID]
+    retailer_id: str
+    retailer_name: str
+    group_category: str
+
+
+_GROUP_COLUMNS = (
+    ProductGroup.id,
+    ProductGroup.slug,
+    ProductGroup.name,
+    ProductGroup.category,
+    ProductGroup.default_unit,
+    ProductGroup.search_terms,
+    ProductGroup.source,
+    ProductGroup.active,
+    ProductGroup.attributes,
+)
+
+
+def _group_row(row) -> _GroupRow:
+    return _GroupRow(*row)
+
+
 def _unpack_offer_row(row) -> tuple[
     _OfferMembership,
     _OfferSku,
@@ -1088,7 +1135,7 @@ def _offer_from_group_row(
 
 def _group_prices_map(
     session: Session,
-    groups: list[ProductGroup],
+    groups: Sequence[_GroupRow],
     *,
     location_id: UUID | None = None,
     settings: Settings,
@@ -1179,7 +1226,7 @@ def _group_prices_map(
 
 def _group_prices_for(
     session: Session,
-    group: ProductGroup,
+    group: _GroupRow,
     *,
     location_id: UUID | None = None,
     settings: Settings,
@@ -1269,7 +1316,7 @@ def group_category_counts(
 
 def _group_summaries_map(
     session: Session,
-    groups: list[ProductGroup],
+    groups: Sequence[_GroupRow],
     *,
     settings: Settings,
     now: datetime,
@@ -1461,9 +1508,10 @@ def list_groups_page(
     now = _aware(now or datetime.now(timezone.utc))
     base = _group_filter(session, q=q, category=category)
     total = session.scalar(select(func.count()).select_from(base.subquery())) or 0
+    stmt = base.with_only_columns(*_GROUP_COLUMNS)
     if q:
         needle = q.strip()
-        stmt = base.order_by(
+        stmt = stmt.order_by(
             case(
                 (ProductGroup.name.ilike(f"{needle}%"), 0),
                 (ProductGroup.name.ilike(f"%{needle}%"), 1),
@@ -1473,27 +1521,47 @@ def list_groups_page(
             ProductGroup.name,
         )
     else:
-        stmt = base.order_by(ProductGroup.category, ProductGroup.name)
+        stmt = stmt.order_by(ProductGroup.category, ProductGroup.name)
     if limit is not None:
         stmt = stmt.offset(offset).limit(limit)
-    groups = list(session.scalars(stmt).all())
+    groups = [_group_row(row) for row in session.execute(stmt).all()]
     summaries = _group_summaries_map(session, groups, settings=settings, now=now)
     return [summaries[group.id] for group in groups], int(total)
 
 
-def list_specials(
+def list_specials_page(
     session: Session,
     *,
     retailer_id: str | None = None,
     category: str | None = None,
+    limit: int | None = 200,
+    offset: int = 0,
     settings: Settings | None = None,
     now: datetime | None = None,
-) -> list[SpecialView]:
+) -> SpecialsPage:
     settings = settings or Settings()
     now = _aware(now or datetime.now(timezone.utc))
-    stmt = (
+    # First pass: compact rows for every special candidate. This avoids
+    # decoding variant attributes or building OfferViews for offers that are
+    # filtered out, sorted after the requested page, or past the page slice.
+    candidate_stmt = (
         select(
-            *_OFFER_COLUMNS,
+            ProductGroupMembership.group_id,
+            ProductGroupMembership.base_quantity,
+            ProductGroupMembership.base_unit,
+            ProductGroupMembership.retailer_sku_id,
+            RetailerSku.external_sku,
+            RetailerSku.retailer_id,
+            RetailerSku.name,
+            Retailer.name,
+            CurrentPrice.current_price_cents,
+            CurrentPrice.regular_price_cents,
+            CurrentPrice.source_type,
+            CurrentPrice.availability,
+            CurrentPrice.valid_until,
+            CurrentPrice.observed_at,
+            CurrentPrice.last_checked_at,
+            CurrentPrice.location_id,
             ProductGroup.slug,
             ProductGroup.name,
             ProductGroup.category,
@@ -1528,62 +1596,166 @@ def list_specials(
             ProductGroupMembership.source.desc(),
         )
     )
-    if retailer_id:
-        stmt = stmt.where(RetailerSku.retailer_id == retailer_id)
-    if category:
-        stmt = stmt.where(ProductGroup.category == category)
-    rows = session.execute(stmt).all()
+    rows = session.execute(candidate_stmt).all()
     health = _health_windows(session)
-    mapped_ids = _mapped_sku_ids(
-        session, list({row[5] for row in rows})
-    )
+    mapped_ids = _mapped_sku_ids(session, list({row[3] for row in rows}))
     today = local_today(now, settings.schedule_timezone)
     seen: set[tuple[UUID, UUID]] = set()
-    specials: list[SpecialView] = []
+    candidates: list[_SpecialCandidate] = []
+    retailer_counts: dict[str, tuple[str, int]] = {}
+    category_counts: dict[str, int] = {}
     for row in rows:
         (
-            membership,
-            sku,
-            retailer,
-            cp,
-            location,
-            raw_document_id,
-            group_fields,
-        ) = _unpack_offer_row(row)
-        group_slug, group_name, group_category, group_default_unit = group_fields
-        if membership.base_unit != group_default_unit:
+            group_id,
+            base_quantity,
+            base_unit,
+            sku_id,
+            external_sku,
+            sku_retailer_id,
+            sku_name,
+            retailer_name,
+            price_cents,
+            regular_price_cents,
+            source_type,
+            availability,
+            valid_until,
+            observed_at,
+            last_checked_at,
+            location_id,
+            group_slug,
+            group_name,
+            group_category,
+            group_default_unit,
+        ) = row
+        if base_unit != group_default_unit:
             continue
-        key = (sku.id, location.id)
+        key = (sku_id, location_id)
         if key in seen:
             continue
         seen.add(key)
-        offer = _offer_from_group_row(
-            membership,
-            sku,
-            retailer,
-            cp,
-            location,
-            raw_document_id,
-            settings=settings,
+        tracked = sku_id in mapped_ids
+        freshness = _freshness_for(
+            source_type=source_type,
+            availability=availability,
+            observed_at=observed_at,
+            last_checked_at=last_checked_at,
+            valid_until=valid_until,
             now=now,
+            retailer_id=sku_retailer_id,
             health=health,
-            tracked=sku.id in mapped_ids,
+            settings=settings,
+            tracked=tracked,
             today=today,
         )
-        if (
-            offer.freshness != "fresh"
-            or not offer.is_comparable
-            or offer.availability == "unavailable"
+        if freshness != "fresh" or availability == "unavailable":
+            continue
+        if not _is_comparable(
+            source_type=source_type,
+            freshness=freshness,
+            tracked=tracked,
+            last_checked_at=last_checked_at,
+            observed_at=observed_at,
+            now=now,
+            settings=settings,
         ):
             continue
-        regular = offer.regular_price_cents
         discount_cents: int | None = None
         discount_percent: float | None = None
-        if regular is not None and regular > offer.price_cents:
-            discount_cents = regular - offer.price_cents
-            discount_percent = round(discount_cents / regular * 100, 1)
-        specials.append(
-            SpecialView(
+        if regular_price_cents is not None and regular_price_cents > price_cents:
+            discount_cents = regular_price_cents - price_cents
+            discount_percent = round(discount_cents / regular_price_cents * 100, 1)
+        public_id = f"{sku_retailer_id}_{external_sku}"
+        candidates.append(
+            _SpecialCandidate(
+                sort_key=(
+                    -(discount_percent or 0),
+                    -(discount_cents or 0),
+                    _retailer_rank(sku_retailer_id),
+                    sku_name,
+                    public_id,
+                ),
+                identity=(group_id, sku_id, location_id),
+                retailer_id=sku_retailer_id,
+                retailer_name=retailer_name,
+                group_category=group_category,
+            )
+        )
+        name, count = retailer_counts.get(sku_retailer_id, (retailer_name, 0))
+        retailer_counts[sku_retailer_id] = (name, count + 1)
+        category_counts[group_category] = category_counts.get(group_category, 0) + 1
+
+    candidates.sort(key=lambda item: item.sort_key)
+    filtered = [
+        item
+        for item in candidates
+        if (not retailer_id or item.retailer_id == retailer_id)
+        and (not category or item.group_category == category)
+    ]
+    total = len(filtered)
+    if limit is None:
+        page = filtered[offset:]
+    else:
+        page = filtered[offset : offset + limit]
+    specials: list[SpecialView] = []
+    if page:
+        identities = [item.identity for item in page]
+        full_stmt = (
+            select(
+                *_OFFER_COLUMNS,
+                ProductGroup.slug,
+                ProductGroup.name,
+                ProductGroup.category,
+                ProductGroup.default_unit,
+            )
+            .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
+            .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+            .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+            .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+            .join(Location, Location.id == CurrentPrice.location_id)
+            .join(
+                PriceObservation,
+                PriceObservation.id == CurrentPrice.last_observation_id,
+            )
+            .where(
+                tuple_(
+                    ProductGroupMembership.group_id,
+                    RetailerSku.id,
+                    CurrentPrice.location_id,
+                ).in_(identities)
+            )
+        )
+        by_identity: dict[tuple[UUID, UUID, UUID], SpecialView] = {}
+        for row in session.execute(full_stmt).all():
+            (
+                membership,
+                sku,
+                retailer,
+                cp,
+                location,
+                raw_document_id,
+                group_fields,
+            ) = _unpack_offer_row(row)
+            group_slug, group_name, group_category, _group_default_unit = group_fields
+            offer = _offer_from_group_row(
+                membership,
+                sku,
+                retailer,
+                cp,
+                location,
+                raw_document_id,
+                settings=settings,
+                now=now,
+                health=health,
+                tracked=sku.id in mapped_ids,
+                today=today,
+            )
+            regular = offer.regular_price_cents
+            discount_cents = None
+            discount_percent = None
+            if regular is not None and regular > offer.price_cents:
+                discount_cents = regular - offer.price_cents
+                discount_percent = round(discount_cents / regular * 100, 1)
+            by_identity[(row[0], row[5], row[33])] = SpecialView(
                 offer=offer,
                 group_slug=group_slug,
                 group_name=group_name,
@@ -1591,17 +1763,35 @@ def list_specials(
                 discount_cents=discount_cents,
                 discount_percent=discount_percent,
             )
-        )
-    specials.sort(
-        key=lambda item: (
-            -(item.discount_percent or 0),
-            -(item.discount_cents or 0),
-            _retailer_rank(item.offer.retailer_id),
-            item.offer.name,
-            item.offer.public_id,
-        )
+        for item in page:
+            view = by_identity.get(item.identity)
+            if view is not None:
+                specials.append(view)
+    return SpecialsPage(
+        specials=specials,
+        total=total,
+        retailer_counts=retailer_counts,
+        category_counts=category_counts,
     )
-    return specials
+
+
+def list_specials(
+    session: Session,
+    *,
+    retailer_id: str | None = None,
+    category: str | None = None,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> list[SpecialView]:
+    return list_specials_page(
+        session,
+        retailer_id=retailer_id,
+        category=category,
+        limit=None,
+        offset=0,
+        settings=settings,
+        now=now,
+    ).specials
 
 
 def list_groups(
@@ -1634,18 +1824,53 @@ def get_group_prices(
 ) -> GroupPrices | None:
     settings = settings or Settings()
     now = _aware(now or datetime.now(timezone.utc))
-    group = session.scalars(
-        select(ProductGroup).where(ProductGroup.slug == slug, ProductGroup.active.is_(True))
+    row = session.execute(
+        select(*_GROUP_COLUMNS).where(
+            ProductGroup.slug == slug, ProductGroup.active.is_(True)
+        )
     ).first()
-    if group is None:
+    if row is None:
         return None
     return _group_prices_for(
         session,
-        group,
+        _group_row(row),
         location_id=_as_uuid(location_id),
         settings=settings,
         now=now,
     )
+
+
+def get_groups_prices(
+    session: Session,
+    slugs: Sequence[str],
+    *,
+    location_id: UUID | str | None = None,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> dict[str, GroupPrices]:
+    """Fetch prices for several groups in one set of bounded queries."""
+    unique_slugs = list(dict.fromkeys(slugs))
+    if not unique_slugs:
+        return {}
+    settings = settings or Settings()
+    now = _aware(now or datetime.now(timezone.utc))
+    groups = [
+        _group_row(row)
+        for row in session.execute(
+            select(*_GROUP_COLUMNS).where(
+                ProductGroup.slug.in_(unique_slugs),
+                ProductGroup.active.is_(True),
+            )
+        ).all()
+    ]
+    prices = _group_prices_map(
+        session,
+        groups,
+        location_id=_as_uuid(location_id),
+        settings=settings,
+        now=now,
+    )
+    return {group.slug: prices[group.id] for group in groups}
 
 
 def list_products(
@@ -1687,12 +1912,61 @@ def list_products(
     group_confidence = _group_scalar(ProductGroupMembership.confidence).label(
         "group_confidence"
     )
+    conditions = [RetailerSku.active.is_(True), Retailer.active.is_(True)]
+    if retailer_id:
+        conditions.append(RetailerSku.retailer_id == retailer_id)
+    if q:
+        pattern = f"%{q}%"
+        conditions.append(
+            or_(
+                RetailerSku.name.ilike(pattern),
+                RetailerSku.brand.ilike(pattern),
+                RetailerSku.size_text.ilike(pattern),
+                RetailerSku.external_sku.ilike(pattern),
+                RetailerSku.category_path.ilike(pattern),
+            )
+        )
     stmt = (
         select(
-            RetailerSku,
-            Retailer,
-            Location,
-            CurrentPrice,
+            RetailerSku.id,
+            RetailerSku.retailer_id,
+            RetailerSku.external_sku,
+            RetailerSku.name,
+            RetailerSku.brand,
+            RetailerSku.size_text,
+            RetailerSku.pack_quantity,
+            RetailerSku.pack_unit,
+            RetailerSku.product_url,
+            RetailerSku.image_url,
+            RetailerSku.category_path,
+            RetailerSku.lifecycle_status,
+            RetailerSku.last_seen_at,
+            RetailerSku.last_verified_at,
+            RetailerSku.missing_since,
+            RetailerSku.missing_sweeps,
+            RetailerSku.withdrawn_at,
+            RetailerSku.removal_reason,
+            Retailer.id,
+            Retailer.name,
+            Location.id,
+            Location.name,
+            CurrentPrice.current_price_cents,
+            CurrentPrice.regular_price_cents,
+            CurrentPrice.currency,
+            CurrentPrice.offer_kind,
+            CurrentPrice.promotion_type,
+            CurrentPrice.promotion_label,
+            CurrentPrice.valid_from,
+            CurrentPrice.valid_until,
+            CurrentPrice.availability,
+            CurrentPrice.multibuy_quantity,
+            CurrentPrice.multibuy_total_cents,
+            CurrentPrice.retailer_store_id,
+            CurrentPrice.store_context,
+            CurrentPrice.source_type,
+            CurrentPrice.observed_at,
+            CurrentPrice.last_checked_at,
+            CurrentPrice.last_run_id,
             PriceObservation.raw_document_id,
             group_slug,
             group_name,
@@ -1717,109 +1991,146 @@ def list_products(
             PriceObservation,
             PriceObservation.id == CurrentPrice.last_observation_id,
         )
-        .where(RetailerSku.active.is_(True), Retailer.active.is_(True))
+        .where(*conditions)
     )
-    if retailer_id:
-        stmt = stmt.where(RetailerSku.retailer_id == retailer_id)
-    if q:
-        pattern = f"%{q}%"
-        stmt = stmt.where(
-            or_(
-                RetailerSku.name.ilike(pattern),
-                RetailerSku.brand.ilike(pattern),
-                RetailerSku.size_text.ilike(pattern),
-                RetailerSku.external_sku.ilike(pattern),
-                RetailerSku.category_path.ilike(pattern),
-            )
-        )
-    total = session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    count_stmt = (
+        select(func.count())
+        .select_from(RetailerSku)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .where(*conditions)
+    )
+    total = session.scalar(count_stmt) or 0
     rows = session.execute(
         stmt.order_by(RetailerSku.retailer_id, RetailerSku.name)
         .offset(offset)
         .limit(limit)
     ).all()
     health = _health_windows(session)
-    mapped_ids = _mapped_sku_ids(session, [row[0].id for row in rows])
+    mapped_ids = _mapped_sku_ids(session, [row[0] for row in rows])
     results: list[ProductSummary] = []
-    for sku, retailer, location, cp, raw_document_id, g_slug, g_name, g_conf in rows:
+    for (
+        sku_id,
+        sku_retailer_id,
+        external_sku,
+        sku_name,
+        brand,
+        size_text,
+        sku_pack_quantity,
+        sku_pack_unit,
+        product_url,
+        image_url,
+        category_path,
+        lifecycle_status,
+        last_seen_at,
+        last_verified_at,
+        missing_since,
+        missing_sweeps,
+        withdrawn_at,
+        removal_reason,
+        retailer_id_,
+        retailer_name,
+        location_id,
+        location_name,
+        current_price_cents,
+        regular_price_cents,
+        currency,
+        offer_kind,
+        promotion_type,
+        promotion_label,
+        valid_from,
+        valid_until,
+        availability,
+        multibuy_quantity,
+        multibuy_total_cents,
+        retailer_store_id,
+        store_context,
+        source_type,
+        observed_at,
+        last_checked_at,
+        last_run_id,
+        raw_document_id,
+        g_slug,
+        g_name,
+        g_conf,
+    ) in rows:
         current = None
-        if cp is not None and location is not None:
-            tracked = sku.id in mapped_ids
+        if observed_at is not None and location_id is not None:
+            tracked = sku_id in mapped_ids
             freshness = _freshness_for(
-                source_type=cp.source_type,
-                availability=cp.availability,
-                observed_at=cp.observed_at,
-                last_checked_at=cp.last_checked_at,
-                valid_until=cp.valid_until,
+                source_type=source_type,
+                availability=availability,
+                observed_at=observed_at,
+                last_checked_at=last_checked_at,
+                valid_until=valid_until,
                 now=now,
-                retailer_id=retailer.id,
+                retailer_id=retailer_id_,
                 health=health,
                 settings=settings,
                 tracked=tracked,
             )
             current = ProductPriceView(
-                location_id=location.id,
-                location_name=location.name,
-                price_cents=cp.current_price_cents,
-                regular_price_cents=cp.regular_price_cents,
-                currency=cp.currency,
-                offer_kind=cp.offer_kind,
-                promotion_type=cp.promotion_type,
-                promotion_label=cp.promotion_label,
-                valid_from=cp.valid_from,
-                valid_until=cp.valid_until,
-                availability=cp.availability,
-                multibuy_quantity=cp.multibuy_quantity,
-                multibuy_total_cents=cp.multibuy_total_cents,
-                retailer_store_id=cp.retailer_store_id,
-                store_context=cp.store_context,
-                source_type=cp.source_type,
-                observed_at=cp.observed_at,
-                last_checked_at=cp.last_checked_at,
+                location_id=location_id,
+                location_name=location_name,
+                price_cents=current_price_cents,
+                regular_price_cents=regular_price_cents,
+                currency=currency,
+                offer_kind=offer_kind,
+                promotion_type=promotion_type,
+                promotion_label=promotion_label,
+                valid_from=valid_from,
+                valid_until=valid_until,
+                availability=availability,
+                multibuy_quantity=multibuy_quantity,
+                multibuy_total_cents=multibuy_total_cents,
+                retailer_store_id=retailer_store_id,
+                store_context=store_context,
+                source_type=source_type,
+                observed_at=observed_at,
+                last_checked_at=last_checked_at,
                 freshness=freshness,
                 is_stale=freshness != "fresh",
                 raw_document_id=raw_document_id,
-                run_id=cp.last_run_id,
+                run_id=last_run_id,
                 freshness_tier=(
                     "tracked"
                     if tracked
-                    else ("manual" if cp.source_type == "manual" else "catalogue")
+                    else ("manual" if source_type == "manual" else "catalogue")
                 ),
                 is_comparable=_is_comparable(
-                    source_type=cp.source_type,
+                    source_type=source_type,
                     freshness=freshness,
                     tracked=tracked,
-                    last_checked_at=cp.last_checked_at,
-                    observed_at=cp.observed_at,
+                    last_checked_at=last_checked_at,
+                    observed_at=observed_at,
                     now=now,
                     settings=settings,
                 ),
             )
         results.append(
             ProductSummary(
-                public_id=sku.public_id,
-                retailer_id=retailer.id,
-                retailer_name=retailer.name,
-                external_sku=sku.external_sku,
-                name=sku.name,
-                brand=sku.brand,
-                size_text=sku.size_text,
-                pack_quantity=sku.pack_quantity,
-                pack_unit=sku.pack_unit,
-                product_url=sku.product_url,
-                image_url=sku.image_url,
-                category_path=sku.category_path,
+                public_id=f"{sku_retailer_id}_{external_sku}",
+                retailer_id=retailer_id_,
+                retailer_name=retailer_name,
+                external_sku=external_sku,
+                name=sku_name,
+                brand=brand,
+                size_text=size_text,
+                pack_quantity=sku_pack_quantity,
+                pack_unit=sku_pack_unit,
+                product_url=product_url,
+                image_url=image_url,
+                category_path=category_path,
                 group_slug=g_slug,
                 group_name=g_name,
                 group_confidence=g_conf,
                 current=current,
-                lifecycle_status=sku.lifecycle_status,
-                last_seen_at=sku.last_seen_at,
-                last_verified_at=sku.last_verified_at,
-                missing_since=sku.missing_since,
-                missing_sweeps=sku.missing_sweeps,
-                withdrawn_at=sku.withdrawn_at,
-                removal_reason=sku.removal_reason,
+                lifecycle_status=lifecycle_status,
+                last_seen_at=last_seen_at,
+                last_verified_at=last_verified_at,
+                missing_since=missing_since,
+                missing_sweeps=missing_sweeps,
+                withdrawn_at=withdrawn_at,
+                removal_reason=removal_reason,
             )
         )
     return results, int(total)
