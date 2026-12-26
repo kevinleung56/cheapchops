@@ -14,9 +14,10 @@ sources:
     # /browse category tree (22 top-level aisles, 33,498 products, 48/page).
     # Page counts measured 2026-12-26 and refreshed daily from /browse index;
     # the adaptive scheduler refreshes each page on browse_refresh_minutes and
-    # prioritises /on-special + mapped SKUs. A 30-day freshness window covers
-    # the bounded crawl cadence.
-    stale_after_minutes: 43200
+    # prioritises /on-special + mapped SKUs. A 21-day source freshness window
+    # covers the crawl; catalogue-tier offers older than 7 days stay visible
+    # with provenance but are excluded from cheapest comparisons.
+    stale_after_minutes: 30240
     config:
       base_url: https://www.coles.com.au
       browse_scope: coles:browse:all

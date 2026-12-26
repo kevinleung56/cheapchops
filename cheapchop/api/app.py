@@ -102,6 +102,7 @@ def _offer_json(offer: OfferView) -> dict[str, Any]:
         "run_id": str(offer.run_id) if offer.run_id else None,
         "confidence": _float(offer.confidence),
         "freshness_tier": offer.freshness_tier,
+        "is_comparable": offer.is_comparable,
     }
 
 
@@ -165,6 +166,7 @@ def _product_price_json(price: ProductPriceView) -> dict[str, Any]:
         "raw_document_id": str(price.raw_document_id) if price.raw_document_id else None,
         "run_id": str(price.run_id) if price.run_id else None,
         "freshness_tier": price.freshness_tier,
+        "is_comparable": price.is_comparable,
     }
 
 

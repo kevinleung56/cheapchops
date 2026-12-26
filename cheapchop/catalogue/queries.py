@@ -95,6 +95,7 @@ class OfferView:
     run_id: UUID | None
     confidence: Decimal | None = None
     freshness_tier: str = "catalogue"
+    is_comparable: bool = True
 
 
 @dataclass(frozen=True)
@@ -161,6 +162,7 @@ class ProductPriceView:
     raw_document_id: UUID | None
     run_id: UUID | None
     freshness_tier: str = "catalogue"
+    is_comparable: bool = True
 
 
 @dataclass(frozen=True)
@@ -290,6 +292,25 @@ def _freshness_for(
         manual_freshness_days=settings.manual_freshness_days,
         timezone_name=settings.schedule_timezone,
     )
+
+
+def _is_comparable(
+    *,
+    source_type: str,
+    freshness: str,
+    tracked: bool,
+    last_checked_at: datetime,
+    observed_at: datetime,
+    now: datetime,
+    settings: Settings,
+) -> bool:
+    if freshness != "fresh":
+        return False
+    if tracked or source_type == "manual":
+        return True
+    window = timedelta(minutes=settings.catalogue_compare_minutes)
+    reference = _aware(last_checked_at) if source_type != "manual" else _aware(observed_at)
+    return now - reference <= window
 
 
 def _offer_sort_key(offer: OfferView) -> tuple:
@@ -428,6 +449,7 @@ def get_item_prices(
                 raw_document_id=raw_document_id,
                 run_id=cp.last_run_id,
                 freshness_tier="tracked",
+                is_comparable=freshness == "fresh",
             )
         )
 
@@ -484,7 +506,9 @@ def compare_items(
             visible = list(offers)
         else:
             visible = [o for o in offers if o.freshness in ("fresh", "unavailable")]
-        fresh = [o for o in offers if o.freshness == "fresh"]
+        fresh = [
+            o for o in offers if o.freshness == "fresh" and o.is_comparable
+        ]
         cheapest = min(fresh, key=_offer_sort_key) if fresh else None
         results.append(ItemComparison(item=item, offers=visible, cheapest=cheapest))
     return results
@@ -633,7 +657,20 @@ def _product_current_price(
         is_stale=freshness != "fresh",
         raw_document_id=raw_document_id,
         run_id=cp.last_run_id,
-        freshness_tier="tracked" if tracked else "catalogue",
+        freshness_tier=(
+            "tracked"
+            if tracked
+            else ("manual" if cp.source_type == "manual" else "catalogue")
+        ),
+        is_comparable=_is_comparable(
+            source_type=cp.source_type,
+            freshness=freshness,
+            tracked=tracked,
+            last_checked_at=cp.last_checked_at,
+            observed_at=cp.observed_at,
+            now=now,
+            settings=settings,
+        ),
     )
 
 
@@ -796,6 +833,20 @@ def _offer_from_group_row(
             Decimal("0.0001")
         )
     )
+    freshness_tier = (
+        "tracked"
+        if tracked
+        else ("manual" if cp.source_type == "manual" else "catalogue")
+    )
+    is_comparable = _is_comparable(
+        source_type=cp.source_type,
+        freshness=freshness,
+        tracked=tracked,
+        last_checked_at=cp.last_checked_at,
+        observed_at=cp.observed_at,
+        now=now,
+        settings=settings,
+    )
     return OfferView(
         public_id=sku.public_id,
         retailer_id=retailer.id,
@@ -834,7 +885,8 @@ def _offer_from_group_row(
         raw_document_id=raw_document_id,
         run_id=cp.last_run_id,
         confidence=membership.confidence,
-        freshness_tier="tracked" if tracked else "catalogue",
+        freshness_tier=freshness_tier,
+        is_comparable=is_comparable,
     )
 
 
@@ -906,7 +958,8 @@ def _group_prices_map(
     for group in groups:
         offers = sorted(offers_by_group[group.id], key=_offer_sort_key)
         similar = sorted(similar_by_group[group.id], key=_offer_sort_key)
-        fresh = [o for o in offers if o.freshness == "fresh"]
+        fresh_all = [o for o in offers if o.freshness == "fresh"]
+        fresh = [o for o in fresh_all if o.is_comparable]
         cheapest = min(fresh, key=_offer_sort_key) if fresh else None
         view = GroupView(
             id=group.id,
@@ -919,7 +972,7 @@ def _group_prices_map(
             active=group.active,
             attributes=dict(group.attributes or {}),
             offer_count=len(offers),
-            fresh_offer_count=len(fresh),
+            fresh_offer_count=len(fresh_all),
             similar_count=len(similar),
             comparable=bool(offers),
             cheapest=cheapest,
@@ -1220,7 +1273,20 @@ def list_products(
                 is_stale=freshness != "fresh",
                 raw_document_id=raw_document_id,
                 run_id=cp.last_run_id,
-                freshness_tier="tracked" if tracked else "catalogue",
+                freshness_tier=(
+                    "tracked"
+                    if tracked
+                    else ("manual" if cp.source_type == "manual" else "catalogue")
+                ),
+                is_comparable=_is_comparable(
+                    source_type=cp.source_type,
+                    freshness=freshness,
+                    tracked=tracked,
+                    last_checked_at=cp.last_checked_at,
+                    observed_at=cp.observed_at,
+                    now=now,
+                    settings=settings,
+                ),
             )
         results.append(
             ProductSummary(

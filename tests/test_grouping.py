@@ -317,3 +317,64 @@ def test_gtin_links_equivalent_products_across_retailers_and_audits(session):
     ).one()
     assert source.active is False
     assert source.attributes.get("merged_into") == "merge-target"
+
+
+def test_catalogue_snapshot_older_than_7_days_is_not_cheapest(session):
+    from datetime import timedelta
+
+    from cheapchop.catalogue.queries import get_group_prices
+    from cheapchop.models import SourceHealth
+    from cheapchop.settings import Settings
+    from .helpers import NOW, ensure_retailer
+
+    ensure_retailer(session, "coles")
+    session.add(
+        SourceHealth(
+            source_id="coles",
+            retailer_id="coles",
+            last_status="succeeded",
+            last_attempt_at=NOW,
+            last_success_at=NOW,
+            stale_after_minutes=30240,
+        )
+    )
+    old = NOW - timedelta(days=10)
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="yog-old",
+        name="Greek Style Natural Yogurt 1kg",
+        price_cents=100,
+        pack_quantity=1,
+        pack_unit="kg",
+        observed_at=old,
+        last_checked_at=old,
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="yog-new",
+        name="Greek Style Natural Yogurt 500g",
+        price_cents=300,
+        pack_quantity=500,
+        pack_unit="g",
+        observed_at=NOW,
+        last_checked_at=NOW,
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
+    rebuild_groups(session)
+    session.commit()
+    result = get_group_prices(
+        session, "greek-yoghurt", settings=Settings(), now=NOW
+    )
+    assert result is not None
+    by_sku = {offer.public_id: offer for offer in result.offers}
+    old_offer = by_sku["coles_yog-old"]
+    new_offer = by_sku["coles_yog-new"]
+    assert old_offer.freshness == "fresh"  # within 21-day source window
+    assert old_offer.freshness_tier == "catalogue"
+    assert old_offer.is_comparable is False  # older than 7-day comparison cap
+    assert new_offer.is_comparable is True
+    assert result.cheapest is not None
+    assert result.cheapest.public_id == "coles_yog-new"

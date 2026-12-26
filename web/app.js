@@ -181,6 +181,10 @@
     return Boolean(offer) && offer.freshness === "fresh" && offer.availability !== "unavailable";
   }
 
+  function isComparableOffer(offer) {
+    return isFreshOffer(offer) && offer.is_comparable !== false;
+  }
+
   function compareOffers(a, b) {
     return (
       Number(a.unit_price_cents) - Number(b.unit_price_cents) ||
@@ -646,7 +650,7 @@
 
   // ── Price slots and lazy loading ────────────────────────────────────────
   function bestFreshOffer(offers) {
-    const fresh = (offers || []).filter(isFreshOffer).sort(comparePackOffers);
+    const fresh = (offers || []).filter(isComparableOffer).sort(comparePackOffers);
     return fresh[0] || null;
   }
 
@@ -953,7 +957,7 @@
 
   function productCardMarkup(product) {
     const current = product.current;
-    const fresh = current && current.freshness === "fresh" && current.availability !== "unavailable";
+    const fresh = current && current.freshness === "fresh" && current.availability !== "unavailable" && current.is_comparable !== false;
     const store = retailerName(product.retailer_id, product.retailer_name);
     const group = product.group_slug ? getItem(product.group_slug) : null;
     const price = fresh
@@ -1119,7 +1123,11 @@
       chips.push(`<span class="badge badge--similar">Similar · ${Math.round(Number(offer.confidence) * 100)}%</span>`);
     }
     if (offer.freshness_tier === "catalogue") {
-      chips.push('<span class="badge badge--similar">Catalogue snapshot</span>');
+      chips.push(
+        offer.is_comparable === false
+          ? '<span class="badge badge--similar">Catalogue snapshot &gt;7d · not compared</span>'
+          : '<span class="badge badge--similar">Catalogue snapshot</span>'
+      );
     }
 
     const url = safeExternalUrl(offer.product_url);
@@ -1172,7 +1180,8 @@
       return rankA - rankB || compareOffers(a, b);
     });
     const fresh = sorted.filter(isFreshOffer);
-    const cheapest = fresh[0] || null;
+    const comparable = fresh.filter((offer) => offer.is_comparable !== false);
+    const cheapest = comparable[0] || null;
     const cheapestId = cheapest ? cheapest.public_id : null;
     const comparableMarkup = sorted.length
       ? `<div class="offers-head">
@@ -1357,7 +1366,9 @@
       ? `<span class="badge badge--unavailable">${esc(titleCase(lifecycle))}${detail.removal_reason ? ` · ${esc(detail.removal_reason)}` : ""}</span>`
       : "";
     const tierNote = current?.freshness_tier === "catalogue"
-      ? "Catalogue snapshot (bulk browse) · refreshed on the full-crawl cadence"
+      ? (current.is_comparable === false
+          ? "Catalogue snapshot older than 7 days · shown for reference, excluded from cheapest comparisons"
+          : "Catalogue snapshot (bulk browse) · within 7-day comparison window")
       : "Tracked offer · refreshed on the short mapped-item cadence";
     const priceMarkup = current
       ? `<div class="product-detail__price">
@@ -1446,7 +1457,7 @@
     for (const result of comparisons) {
       const offersByRetailer = new Map();
       for (const offer of result.offers || []) {
-        if (!isFreshOffer(offer)) continue;
+        if (!isComparableOffer(offer)) continue;
         const existing = offersByRetailer.get(offer.retailer_id);
         if (!existing || comparePackOffers(offer, existing) < 0) {
           offersByRetailer.set(offer.retailer_id, offer);

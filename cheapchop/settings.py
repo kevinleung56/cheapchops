@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     web_dir: Path = Path("web")
     schedule_timezone: str = "Australia/Sydney"
     stale_after_minutes: int = 36 * 60
+    catalogue_compare_minutes: int = 7 * 24 * 60
     manual_freshness_days: int = 14
     fetch_min_delay_seconds: float = 1.5
     fetch_timeout_seconds: float = 30.0
