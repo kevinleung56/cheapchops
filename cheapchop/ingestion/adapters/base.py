@@ -89,5 +89,9 @@ class SourceAdapter(ABC):
         """Optional catalogue-scope metadata parsed from an index request."""
         return None
 
+    def verification_url(self, sku: Any) -> str | None:
+        """URL used to verify a missing SKU; defaults to the public product URL."""
+        return getattr(sku, "product_url", None)
+
     def default_valid_until(self, fetched_at: datetime) -> date:
         return default_promotion_end(fetched_at)

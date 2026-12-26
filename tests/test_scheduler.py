@@ -810,3 +810,61 @@ def test_adaptive_browse_index_runs_before_browse_and_stale_sweep_aborts(
             select(CatalogSweep).order_by(CatalogSweep.started_at)
         ).all()
         assert [s.status for s in sweeps] == ["failed", "running"]
+
+
+def test_adaptive_verification_uses_adapter_verification_url(session_factory, tmp_path):
+    from sqlalchemy import select
+
+    from cheapchop.models import RetailerSku, SourceSchedule
+
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="verify-me",
+            name="Verify Me 1kg",
+            price_cents=100,
+            pack_quantity=1,
+            pack_unit="kg",
+        )
+    with session_factory() as session:
+        sku = session.scalars(
+            select(RetailerSku).where(RetailerSku.external_sku == "verify-me")
+        ).one()
+        sku.lifecycle_status = "missing"
+        sku.missing_sweeps = 2
+        sku.product_url = "https://example.test/public/verify-me"
+        session.add(
+            SourceSchedule(
+                source_id="fake",
+                last_discovery_success_at=START,
+                consecutive_successes=0,
+                consecutive_failures=0,
+                cooldown_level=0,
+                runs_attempted=0,
+                runs_succeeded=0,
+                runs_blocked=0,
+            )
+        )
+        session.commit()
+
+    class VerificationUrlAdapter(FakeAdapter):
+        def verification_url(self, sku):
+            return f"https://example.test/api/verify/{sku.external_sku}"
+
+    adapter = VerificationUrlAdapter(
+        requests=[FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials")],
+        include_product_refresh=False,
+        payloads={"verify:verify-me": [product_payload("verify-me", 100)]},
+    )
+    service, transport = make_service(session_factory, tmp_path, adapter, clock)
+    scheduler = make_scheduler(
+        session_factory, service, {"fake": adaptive_policy(min_spacing_minutes=10)}, clock
+    )
+    result = scheduler.tick_source("fake")
+    assert result.action == "ran"
+    assert result.request_kind == "verify"
+    assert result.request_key == "verify:verify-me"
+    assert transport.urls == ["https://example.test/api/verify/verify-me"]

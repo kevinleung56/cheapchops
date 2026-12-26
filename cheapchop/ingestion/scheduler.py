@@ -618,7 +618,8 @@ class IngestionScheduler:
                 )
             ).all()
             for index, sku in enumerate(candidates):
-                if not sku.product_url:
+                url = adapter.verification_url(sku)
+                if not url:
                     continue
                 verification_due.append(
                     (
@@ -626,7 +627,7 @@ class IngestionScheduler:
                         index,
                         FetchRequest(
                             key=f"verify:{sku.external_sku}",
-                            url=sku.product_url,
+                            url=url,
                             kind="verify",
                         ),
                     )
