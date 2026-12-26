@@ -802,15 +802,195 @@ def search_products(
 def _mapped_sku_ids(session: Session, sku_ids: list[UUID]) -> set[UUID]:
     if not sku_ids:
         return set()
-    return set(
-        session.scalars(
-            select(SkuMatch.retailer_sku_id)
-            .where(
-                SkuMatch.retailer_sku_id.in_(sku_ids),
-                SkuMatch.active.is_(True),
-            )
-            .distinct()
-        ).all()
+    wanted = set(sku_ids)
+    # Curated mappings are a small set; fetching them once avoids a huge IN list.
+    mapped = session.scalars(
+        select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
+    ).all()
+    return {sku_id for sku_id in mapped if sku_id in wanted}
+
+
+_OFFER_COLUMNS = (
+    ProductGroupMembership.group_id,
+    ProductGroupMembership.base_quantity,
+    ProductGroupMembership.base_unit,
+    ProductGroupMembership.confidence,
+    ProductGroupMembership.attributes,
+    RetailerSku.id,
+    RetailerSku.external_sku,
+    RetailerSku.name,
+    RetailerSku.brand,
+    RetailerSku.size_text,
+    RetailerSku.product_url,
+    RetailerSku.image_url,
+    RetailerSku.pack_quantity,
+    RetailerSku.pack_unit,
+    Retailer.id,
+    Retailer.name,
+    CurrentPrice.current_price_cents,
+    CurrentPrice.regular_price_cents,
+    CurrentPrice.currency,
+    CurrentPrice.offer_kind,
+    CurrentPrice.promotion_type,
+    CurrentPrice.promotion_label,
+    CurrentPrice.valid_from,
+    CurrentPrice.valid_until,
+    CurrentPrice.availability,
+    CurrentPrice.multibuy_quantity,
+    CurrentPrice.multibuy_total_cents,
+    CurrentPrice.retailer_store_id,
+    CurrentPrice.store_context,
+    CurrentPrice.source_type,
+    CurrentPrice.observed_at,
+    CurrentPrice.last_checked_at,
+    CurrentPrice.last_run_id,
+    Location.id,
+    Location.name,
+    PriceObservation.raw_document_id,
+)
+
+
+@dataclass(slots=True)
+class _OfferMembership:
+    group_id: UUID
+    base_quantity: Decimal
+    base_unit: str
+    confidence: Decimal
+    attributes: dict
+
+
+@dataclass(slots=True)
+class _OfferSku:
+    id: UUID
+    public_id: str
+    name: str
+    brand: str | None
+    size_text: str | None
+    product_url: str | None
+    image_url: str | None
+    pack_quantity: Decimal | None
+    pack_unit: str | None
+
+
+@dataclass(slots=True)
+class _OfferRetailer:
+    id: str
+    name: str
+
+
+@dataclass(slots=True)
+class _OfferPrice:
+    current_price_cents: int
+    regular_price_cents: int | None
+    currency: str
+    offer_kind: str
+    promotion_type: str | None
+    promotion_label: str | None
+    valid_from: date | None
+    valid_until: date | None
+    availability: str
+    multibuy_quantity: int | None
+    multibuy_total_cents: int | None
+    retailer_store_id: str | None
+    store_context: str
+    source_type: str
+    observed_at: datetime
+    last_checked_at: datetime
+    last_run_id: UUID | None
+
+
+@dataclass(slots=True)
+class _OfferLocation:
+    id: UUID
+    name: str
+
+
+def _unpack_offer_row(row) -> tuple[
+    _OfferMembership,
+    _OfferSku,
+    _OfferRetailer,
+    _OfferPrice,
+    _OfferLocation,
+    UUID | None,
+    list:
+]:
+    (
+        group_id,
+        base_quantity,
+        base_unit,
+        confidence,
+        attributes,
+        sku_id,
+        external_sku,
+        sku_name,
+        brand,
+        size_text,
+        product_url,
+        image_url,
+        pack_quantity,
+        pack_unit,
+        retailer_id,
+        retailer_name,
+        current_price_cents,
+        regular_price_cents,
+        currency,
+        offer_kind,
+        promotion_type,
+        promotion_label,
+        valid_from,
+        valid_until,
+        availability,
+        multibuy_quantity,
+        multibuy_total_cents,
+        retailer_store_id,
+        store_context,
+        source_type,
+        observed_at,
+        last_checked_at,
+        last_run_id,
+        location_id,
+        location_name,
+        raw_document_id,
+        *rest,
+    ) = row
+    return (
+        _OfferMembership(
+            group_id, base_quantity, base_unit, confidence, attributes
+        ),
+        _OfferSku(
+            sku_id,
+            f"{retailer_id}_{external_sku}",
+            sku_name,
+            brand,
+            size_text,
+            product_url,
+            image_url,
+            pack_quantity,
+            pack_unit,
+        ),
+        _OfferRetailer(retailer_id, retailer_name),
+        _OfferPrice(
+            current_price_cents,
+            regular_price_cents,
+            currency,
+            offer_kind,
+            promotion_type,
+            promotion_label,
+            valid_from,
+            valid_until,
+            availability,
+            multibuy_quantity,
+            multibuy_total_cents,
+            retailer_store_id,
+            store_context,
+            source_type,
+            observed_at,
+            last_checked_at,
+            last_run_id,
+        ),
+        _OfferLocation(location_id, location_name),
+        raw_document_id,
+        rest,
     )
 
 
@@ -914,14 +1094,7 @@ def _group_prices_map(
         return {}
     by_id = {group.id: group for group in groups}
     stmt = (
-        select(
-            ProductGroupMembership,
-            RetailerSku,
-            Retailer,
-            CurrentPrice,
-            Location,
-            PriceObservation.raw_document_id,
-        )
+        select(*_OFFER_COLUMNS)
         .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
         .join(Retailer, RetailerSku.retailer_id == Retailer.id)
         .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
@@ -942,13 +1115,16 @@ def _group_prices_map(
 
     health = _health_windows(session)
     rows = session.execute(stmt).all()
-    mapped_ids = _mapped_sku_ids(session, [row[1].id for row in rows])
+    mapped_ids = _mapped_sku_ids(session, [row[5] for row in rows])
     offers_by_group: dict[UUID, list[OfferView]] = {gid: [] for gid in by_id}
     similar_by_group: dict[UUID, list[OfferView]] = {gid: [] for gid in by_id}
-    for membership, sku, retailer, cp, location, raw_document_id in rows:
-        group = by_id.get(membership.group_id)
-        if group is None or membership.base_unit != group.default_unit:
+    for row in rows:
+        group = by_id.get(row[0])
+        if group is None or row[2] != group.default_unit:
             continue
+        membership, sku, retailer, cp, location, raw_document_id, _rest = (
+            _unpack_offer_row(row)
+        )
         offer = _offer_from_group_row(
             membership,
             sku,
@@ -1018,18 +1194,28 @@ def _group_filter(
     q: str | None,
     category: str | None,
 ) -> Any:
-    member_count = (
-        select(func.count(ProductGroupMembership.id))
+    member_counts = (
+        select(
+            ProductGroupMembership.group_id.label("group_id"),
+            func.count().label("member_count"),
+        )
         .where(
-            ProductGroupMembership.group_id == ProductGroup.id,
             ProductGroupMembership.active.is_(True),
             ProductGroupMembership.base_quantity.is_not(None),
         )
-        .scalar_subquery()
+        .group_by(ProductGroupMembership.group_id)
+        .subquery()
     )
-    stmt = select(ProductGroup).where(
-        ProductGroup.active.is_(True),
-        or_(ProductGroup.source == "curated", member_count >= 2),
+    stmt = (
+        select(ProductGroup)
+        .outerjoin(member_counts, member_counts.c.group_id == ProductGroup.id)
+        .where(
+            ProductGroup.active.is_(True),
+            or_(
+                ProductGroup.source == "curated",
+                func.coalesce(member_counts.c.member_count, 0) >= 2,
+            ),
+        )
     )
     if category:
         stmt = stmt.where(ProductGroup.category == category)
@@ -1121,13 +1307,11 @@ def list_specials(
     now = _aware(now or datetime.now(timezone.utc))
     stmt = (
         select(
-            ProductGroupMembership,
-            ProductGroup,
-            RetailerSku,
-            Retailer,
-            CurrentPrice,
-            Location,
-            PriceObservation.raw_document_id,
+            *_OFFER_COLUMNS,
+            ProductGroup.slug,
+            ProductGroup.name,
+            ProductGroup.category,
+            ProductGroup.default_unit,
         )
         .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
         .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
@@ -1165,12 +1349,22 @@ def list_specials(
     rows = session.execute(stmt).all()
     health = _health_windows(session)
     mapped_ids = _mapped_sku_ids(
-        session, list({row[2].id for row in rows})
+        session, list({row[5] for row in rows})
     )
     seen: set[tuple[UUID, UUID]] = set()
     specials: list[SpecialView] = []
-    for membership, group, sku, retailer, cp, location, raw_document_id in rows:
-        if membership.base_unit != group.default_unit:
+    for row in rows:
+        (
+            membership,
+            sku,
+            retailer,
+            cp,
+            location,
+            raw_document_id,
+            group_fields,
+        ) = _unpack_offer_row(row)
+        group_slug, group_name, group_category, group_default_unit = group_fields
+        if membership.base_unit != group_default_unit:
             continue
         key = (sku.id, location.id)
         if key in seen:
@@ -1203,9 +1397,9 @@ def list_specials(
         specials.append(
             SpecialView(
                 offer=offer,
-                group_slug=group.slug,
-                group_name=group.name,
-                group_category=group.category,
+                group_slug=group_slug,
+                group_name=group_name,
+                group_category=group_category,
                 discount_cents=discount_cents,
                 discount_percent=discount_percent,
             )
