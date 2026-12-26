@@ -128,8 +128,14 @@ class SchedulePolicy:
             claim_lease_minutes=positive_int("claim_lease_minutes", 10),
         )
 
-    def spacing_minutes_for(self, *, browse_backlog: bool) -> int:
-        if browse_backlog and self.browse_backfill_spacing_minutes is not None:
+    def spacing_minutes_for(
+        self, *, browse_backlog: bool, allow_backfill: bool = True
+    ) -> int:
+        if (
+            allow_backfill
+            and browse_backlog
+            and self.browse_backfill_spacing_minutes is not None
+        ):
             return self.browse_backfill_spacing_minutes
         return self.min_spacing_minutes
 
@@ -645,7 +651,8 @@ class IngestionScheduler:
             if not waiting_for_cooldown:
                 if schedule.last_attempt_at is not None:
                     spacing_minutes = policy.spacing_minutes_for(
-                        browse_backlog=plan.browse_backlog
+                        browse_backlog=plan.browse_backlog,
+                        allow_backfill=(schedule.runs_blocked == 0),
                     )
                     if spacing_minutes > 0:
                         spacing_until = ensure_aware(
@@ -709,7 +716,8 @@ class IngestionScheduler:
                 after = self._adaptive_plan(session, source_id, policy, schedule, finished)
                 spacing_until = finished + timedelta(
                     minutes=policy.spacing_minutes_for(
-                        browse_backlog=after.browse_backlog
+                        browse_backlog=after.browse_backlog,
+                        allow_backfill=(schedule.runs_blocked == 0),
                     )
                 )
                 schedule.next_attempt_at = self._next_from_demand(

@@ -636,6 +636,7 @@ def test_policy_accepts_browse_backfill_spacing_and_rejects_invalid():
     )
     assert policy.spacing_minutes_for(browse_backlog=True) == 1
     assert policy.spacing_minutes_for(browse_backlog=False) == 10
+    assert policy.spacing_minutes_for(browse_backlog=True, allow_backfill=False) == 10
     with pytest.raises(ValueError, match="browse_backfill_spacing_minutes"):
         SchedulePolicy.from_dict(
             {"mode": "adaptive", "browse_backfill_spacing_minutes": 0}
