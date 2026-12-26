@@ -640,3 +640,72 @@ def test_policy_accepts_browse_backfill_spacing_and_rejects_invalid():
         SchedulePolicy.from_dict(
             {"mode": "adaptive", "browse_backfill_spacing_minutes": 0}
         )
+
+
+def test_adaptive_browse_index_runs_before_browse_and_stale_sweep_aborts(
+    session_factory, tmp_path
+):
+    from cheapchop.models import CatalogSweep
+
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    with session_factory() as session:
+        session.add(
+            CatalogSweep(
+                source_id="fake",
+                scope_key="fake:scope",
+                status="running",
+                expected_pages=2,
+                succeeded_pages=0,
+                total_results=0,
+                started_at=START - timedelta(hours=2),
+            )
+        )
+        session.commit()
+    adapter = FakeAdapter(
+        requests=[
+            FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials"),
+            FetchRequest(
+                key="browse_index:/browse",
+                url=f"{BASE}/browse",
+                kind="browse_index",
+                catalog_scope="fake:scope",
+            ),
+            FetchRequest(
+                key="browse:/browse/a",
+                url=f"{BASE}/browse/a",
+                kind="browse",
+                catalog_scope="fake:scope",
+            ),
+        ],
+        include_product_refresh=False,
+        payloads={"browse:/browse/a": [product_payload("A", 100)]},
+    )
+    service, _transport = make_service(session_factory, tmp_path, adapter, clock)
+    policy = adaptive_policy(
+        min_spacing_minutes=10,
+        browse_backfill_spacing_minutes=1,
+        sweep_max_age_minutes=60,
+        browse_index_interval_minutes=1440,
+    )
+    scheduler = make_scheduler(session_factory, service, {"fake": policy}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.request_key == "specials"
+    with session_factory() as session:
+        old = session.scalars(select(CatalogSweep)).one()
+        assert old.status == "failed"
+        assert old.completed_at is not None
+
+    clock.advance(minutes=1)
+    second = scheduler.tick_source("fake")
+    assert second.request_key == "browse_index:/browse"
+
+    clock.advance(minutes=1)
+    third = scheduler.tick_source("fake")
+    assert third.request_key == "browse:/browse/a"
+    with session_factory() as session:
+        sweeps = session.scalars(
+            select(CatalogSweep).order_by(CatalogSweep.started_at)
+        ).all()
+        assert [s.status for s in sweeps] == ["failed", "running"]

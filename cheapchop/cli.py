@@ -28,7 +28,9 @@ from cheapchop.catalogue.queries import (
 )
 from cheapchop.catalogue.seed import load_seed
 from cheapchop.db import create_db_engine, create_session_factory
+from cheapchop.ingestion.blob import LocalBlobStore
 from cheapchop.ingestion.runner import IngestionService, RunReport
+from cheapchop.maintenance import run_maintenance
 from cheapchop.ingestion.scheduler import IngestionScheduler, SchedulePolicy, TickResult
 from cheapchop.models import IngestionRun, RetailerSku, SkuMatch, SourceHealth, SourceSchedule
 from cheapchop.settings import Settings
@@ -45,6 +47,7 @@ mappings_app = typer.Typer(help="Import or export versioned confirmed mappings")
 prices_app = typer.Typer(help="Show price comparisons")
 runs_app = typer.Typer(help="Inspect ingestion runs")
 sources_app = typer.Typer(help="Inspect source health")
+maintenance_app = typer.Typer(help="Retention and storage maintenance")
 for name, sub in [
     ("db", db_app),
     ("seed", seed_app),
@@ -57,6 +60,7 @@ for name, sub in [
     ("prices", prices_app),
     ("runs", runs_app),
     ("sources", sources_app),
+    ("maintenance", maintenance_app),
 ]:
     app.add_typer(sub, name=name)
 
@@ -838,6 +842,44 @@ def sources_status(json_output: bool = typer.Option(False, "--json")) -> None:
                 f"cooldown_level={schedule['cooldown_level']} "
                 f"last_outcome={schedule['last_outcome']}"
             )
+
+
+@maintenance_app.command("prune")
+def maintenance_prune(
+    observation_months: int = typer.Option(
+        6, "--observation-months", min=1, help="Keep observations newer than this many months"
+    ),
+    raw_days: int = typer.Option(
+        30, "--raw-days", min=1, help="Keep unreferenced raw snapshots newer than this many days"
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Report without deleting"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Prune old price observations and unreferenced raw snapshots."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    blob_store = LocalBlobStore(settings.raw_data_dir)
+    with factory() as session:
+        summary = run_maintenance(
+            session,
+            blob_store,
+            observation_months=observation_months,
+            raw_retain_days=raw_days,
+            dry_run=dry_run,
+        )
+    if json_output:
+        _echo_json(summary)
+        return
+    obs = summary["observations"]
+    raw = summary["raw"]
+    mode = "would remove" if dry_run else "removed"
+    typer.echo(
+        f"Observations {mode}: {obs['observations_would_remove']} older than {obs['cutoff']}."
+    )
+    typer.echo(
+        f"Raw snapshots {mode}: {raw['raw_documents_would_remove']} older than {raw['cutoff']}; "
+        f"blobs removed: {raw.get('blobs_removed', 0)}."
+    )
 
 
 @app.command("serve")

@@ -84,14 +84,18 @@ Inspect what was ingested and confirm mappings:
 .venv/bin/cheapchop match add --item mangoes --retailer coles --sku 409499 --base-quantity 1 --base-unit each
 .venv/bin/cheapchop match list --item mangoes
 .venv/bin/cheapchop prices show mangoes
+# Confirm mappings, derive groups and prune old data
 .venv/bin/cheapchop groups rebuild
 .venv/bin/cheapchop groups list --q yogurt
 .venv/bin/cheapchop groups show greek-yoghurt
+.venv/bin/cheapchop maintenance prune --observation-months 6 --raw-days 30 --dry-run
 .venv/bin/cheapchop sources status
 .venv/bin/cheapchop runs list
 ```
 
-`groups rebuild` also runs automatically inside every successful ingestion/replay. It derives groups for all active products from title/category/pack size and preserves confirmed canonical mappings (and their mappings) as curated groups at confidence `1.0`. Low-confidence groups stay searchable but are shown only as similar products, never as equivalent cheapest offers.
+`groups rebuild` runs automatically inside every successful ingestion/replay — incrementally for single-page/product runs and fully when a catalogue sweep completes. It derives groups for all active products from title/category/pack size and preserves confirmed canonical mappings as curated groups at confidence `1.0`. Low-confidence groups stay searchable but are shown only as similar products, never as equivalent cheapest offers.
+
+`maintenance prune` enforces retention: price observations older than six months are removed unless referenced by `current_prices`; unreferenced raw snapshots older than 30 days are removed with their blobs. New raw snapshots are gzip-compressed on disk (legacy uncompressed snapshots remain readable).
 
 ### Versioned mappings
 
@@ -142,9 +146,9 @@ The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` i
 | --- | --- |
 | `GET /health` | Liveness |
 | `GET /v1/sources` | Health per `(source_id, retailer_id)` row; manual rows are separate; includes `latest_sweep` progress |
-| `GET /v1/groups` | Derived product groups (`category`, `q`, `limit`, `offset`) with inline cheapest fresh comparable offer |
+| `GET /v1/groups` | Derived product groups (`category`, `q`, `limit`, `offset`), SQL-paginated; auto groups with fewer than 2 active members are hidden while curated groups stay listed |
 | `GET /v1/groups/{slug}/prices` | Comparable offers (`confidence >= 0.75`), separate `similar` offers below threshold, and `cheapest` |
-| `GET /v1/products` | Search retailer products by name/brand/size/category (`q`, `retailer`, `limit`, `offset`), with current price and group info |
+| `GET /v1/products` | Search active retailer products by name/brand/size/category (`q`, `retailer`, `limit`, `offset`), joined current price and group info |
 | `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`), including withdrawn products with category path, group info and lifecycle fields (`lifecycle_status`, `last_seen_at`, `missing_since`, `missing_sweeps`, `withdrawn_at`, `removal_reason`) |
 | `GET /v1/items` | Legacy canonical ingredient list (`category`, `q`, `limit`, `offset`) |
 | `GET /v1/items/{slug}/prices` | Confirmed canonical offers, with unit price, freshness, store context, multibuy fields and provenance |
@@ -175,7 +179,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 
 `web/` is served at `/` by `cheapchop serve` and the Docker image:
 
-- **Catalogue** — searchable, category-filtered product groups. Cards show comparable/similar counts and the cheapest fresh comparable offer directly from `/v1/groups`; search also queries `/v1/products` live for matching retailer products (grouped or standalone).
+- **Catalogue** — server-paginated, searchable product groups (60 per page with Load more) with category filters; cards show comparable/similar counts and cheapest fresh comparable offer directly from `/v1/groups`. Search also queries `/v1/products` live for matching retailer products.
 - **Group sheets** — comparable offers with pack price, normalised unit price, freshness, promotion/multibuy notes, store context, last-checked time and a link to the retailer page. Lower-confidence matches appear in a separate **Similar products** section and are never ranked as equivalent. Stale/expired offers remain visible for reference.
 - **My list** — saved in `localStorage` on that device. Compares fresh offers and switches between best two-stop, cheapest split and best one-stop plans. Estimates buy one pack of each priced item at the lowest pack price; items without a fresh price are listed separately. Copy list gives a plain-text shop.
 - **Data** — source health and latest-run stats from `/v1/sources`, plus freshness rules and token/install controls.
@@ -217,9 +221,11 @@ It runs `cheapchop ingest tick --source all` every 15 minutes via `StartInterval
 **How the scheduler behaves**
 
 - **Interval sources** (ALDI; manual defaults to the same): run the adapter's full request plan when due, normally every 720 minutes, then back off (15m → 30m → 60m → 120m → 360m + jitter) on failure.
-- **Adaptive Coles:** makes at most one request per due tick. Discovery (`/on-special`) is due every 12 hours; mapped product pages are due once their default-location `last_checked_at` is over 24 hours old, least-recently-checked first; missing-SKU verification runs next; full-catalogue `/browse/<category>` pages fill the remaining ticks and refresh after 14 days. Priority is `/on-special` discovery → due mapped pages → missing verification → browse pages. During the initial browse backfill (any page never seen), spacing allows one request per 5-minute tick; once all 709 pages have been seen once, steady spacing reverts to ~1 request per 15 minutes.
-- **Full Coles browse coverage:** `/browse` is robots-allowed and server-rendered; 22 top-level categories (33,498 products at 48/page) are listed in `config/sources.yml` as 709 `browse_paths` page requests measured 2026-12-26. Initial backfill runs in roughly 2.5–4 days at one request per 5-minute tick if Coles stays reachable, longer if challenge cooldowns engage. Coles offers use a 30-day freshness window to cover the crawl cadence; mapped Coles items are still refreshed daily.
-- **Sweeps and removal:** each full traverse is recorded in `catalog_sweeps` / `catalog_sweep_pages`; only a complete sweep updates `catalog_sku_presence`. Baseline sweep learns presence; later complete sweeps mark previously-seen absence as `missing` (counted), and after 2 missing sweeps a direct verify request decides active vs `withdrawn` (404/410). Partial or challenged sweeps never trigger absence.
+- **Adaptive Coles:** makes at most one request per due tick. Priority is `/on-special` discovery → daily `/browse` index (`catalog_scopes` refresh) → mapped product pages due after 24h → missing-SKU verification → full-catalogue `/browse/<category>` pages (refresh after 14 days). During the initial browse backfill (any page never seen), spacing allows one request per 5-minute tick; once all pages have been seen once, steady spacing reverts to ~1 request per 15 minutes.
+- **Full Coles browse coverage:** `/browse` is robots-allowed and server-rendered; a daily `/browse` index updates the category/page plan in `catalog_scopes` (22 categories, ~33,498 products, 48/page, ~709 pages measured 2026-12-26), with `config/sources.yml` `browse_paths` as fallback. Initial backfill runs in roughly 2.5–4 days at one request per 5-minute tick if Coles stays reachable, longer if challenge cooldowns engage. Coles offers use a 30-day freshness window to cover the crawl cadence; mapped Coles items are still refreshed daily.
+- **Sweeps and removal:** each full traverse is recorded in `catalog_sweeps` / `catalog_sweep_pages`; only a complete sweep updates `catalog_sku_presence`. Baseline sweep learns presence; later complete sweeps mark previously-seen absence as `missing` (counted), and after 2 missing sweeps a direct verify request decides active vs `withdrawn` (404/410). Partial or challenged sweeps never trigger absence. A running sweep older than `sweep_max_age_minutes` (20 days default) is failed and restarted; browse 404/410 beyond a shrunk category is treated as an empty page; unvisited pages in a running sweep are due immediately.
+- **Retention and backups:** raw snapshots are compressed gzip on disk; `cheapchop maintenance prune` keeps price observations for 6 months (current observations always kept) and prunes unreferenced raw snapshots after 30 days. The VM cron runs this daily; `scripts/backup.sh` writes rotated local Postgres dumps and can rsync to `CHEAPCHOP_BACKUP_RSYNC` once an off-host target is configured. Log rotation template: `deploy/logrotate-cheapchop`.
+- **Scaling:** product/group search lists use SQL pagination and joined queries (no per-row N+1); trigram GIN indexes cover names/brands/size/category/group search text; single-run grouping updates only touched SKUs while sweep completion/CLI does a full reconcile.
 - **Challenges:** the first challenge stops the attempt (`blocked`) and starts a persisted cooldown. The cooldown level increases 4h → 12h → 24h → 48h on repeated challenges (capped at 48h, ±10% jitter); each success steps the level down one tier.
 - **State** lives in `source_schedules` (due time, cooldown level/until, last request, consecutive successes/failures and run counters), survives restarts, and is shown by `cheapchop sources status` and the `/v1/sources` API/PWA Data view. An overlapping tick claims a due source with a short in-flight hold, so it cannot double-fetch.
 - **No bypass:** Coles `/search/` stays disabled; only robots-allowed discovery and product pages are used.
@@ -262,6 +268,7 @@ CI (`.github/workflows/ci.yml`) runs the same tests against PostgreSQL 16 on fre
 ## Free / low-cost hosting
 
 See **`docs/hosting-options.md`** for the checked 2026 comparison, caveats and step-by-step recipes. The short version:
+
 
 - **Recommended free-if-possible:** Northflank Developer Sandbox in Melbourne (`australia-southeast`), one Docker service serving API + PWA at `/`, Postgres 16 addon, persistent volume at `/data` for raw snapshots, and a Sydney-timezone cron job running `cheapchop ingest tick --source all` every 15–30 minutes. It has a US$20/mo resource allowance but needs a card and its overage behaviour is not fully documented. Plan only — nothing has been signed up or deployed.
 - **Truly zero-cap runner-up:** Oracle Cloud Always Free VM in Sydney (self-managed; idle-reclaim and capacity caveats), or GCP Cloud Run + Neon Free + Scheduler + GCS as a billing-account-based near-free split.

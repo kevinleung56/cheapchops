@@ -83,5 +83,11 @@ class SourceAdapter(ABC):
         """Optional same-run links discovered in a response (e.g. pagination/subcategories)."""
         return []
 
+    def parse_scope_update(
+        self, response: RawResponse, request: FetchRequest
+    ) -> dict | None:
+        """Optional catalogue-scope metadata parsed from an index request."""
+        return None
+
     def default_valid_until(self, fetched_at: datetime) -> date:
         return default_promotion_end(fetched_at)

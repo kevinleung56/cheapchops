@@ -191,6 +191,21 @@ class SkuMatch(Base):
     )
 
 
+class CatalogScope(Base):
+    __tablename__ = "catalog_scopes"
+
+    scope_key: Mapped[str] = mapped_column(String(200), primary_key=True)
+    source_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    pages: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    total_results: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
 class CatalogSweep(Base):
     __tablename__ = "catalog_sweeps"
     __table_args__ = (

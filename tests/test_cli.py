@@ -224,6 +224,16 @@ def test_groups_rebuild_list_and_show_cli(cli_env, session):
         pack_unit="kg",
         category_path="Dairy, Eggs & Fridge > Yogurt",
     )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="yog-500g",
+        name="Greek Style Thick & Creamy Natural Yogurt 500g",
+        price_cents=300,
+        pack_quantity=500,
+        pack_unit="g",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
     rebuilt = cli_env.invoke(app, ["groups", "rebuild"])
     assert rebuilt.exit_code == 0, rebuilt.output
     assert "Groups rebuilt" in rebuilt.output
@@ -239,7 +249,7 @@ def test_groups_rebuild_list_and_show_cli(cli_env, session):
     assert shown.exit_code == 0, shown.output
     payload = json.loads(shown.output)
     assert payload["group"]["slug"] == "greek-yoghurt"
-    assert len(payload["offers"]) == 1
+    assert len(payload["offers"]) == 2
     assert payload["similar"] == []
 
     missing = cli_env.invoke(app, ["groups", "show", "not-a-group"])

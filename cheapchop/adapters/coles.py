@@ -83,7 +83,26 @@ class ColesAdapter(SourceAdapter):
 
     def plan_requests(self, context: PlanContext) -> list[FetchRequest]:
         requests: list[FetchRequest] = []
-        paths = self.config.get("discovery_paths") or ["/on-special"]
+        config = context.config if context.config else self.config
+        index_path = config.get("browse_index_path") or self.config.get(
+            "browse_index_path"
+        )
+        scope = str(
+            config.get("browse_scope")
+            or self.config.get("browse_scope")
+            or "coles:browse:all"
+        )
+        if index_path:
+            index_url = urljoin(self.base_url + "/", str(index_path).lstrip("/"))
+            requests.append(
+                FetchRequest(
+                    key=f"browse_index:{index_path}",
+                    url=index_url,
+                    kind="browse_index",
+                    catalog_scope=scope,
+                )
+            )
+        paths = config.get("discovery_paths") or ["/on-special"]
         for entry in paths:
             if isinstance(entry, dict):
                 path = str(entry["path"])
@@ -102,7 +121,7 @@ class ColesAdapter(SourceAdapter):
                     canonical_hint=hint,
                 )
             )
-        for entry in self.config.get("browse_paths") or []:
+        for entry in config.get("browse_paths") or []:
             if isinstance(entry, dict):
                 path = str(entry["path"])
                 pages = max(1, int(entry.get("pages") or 1))
@@ -110,7 +129,6 @@ class ColesAdapter(SourceAdapter):
                 path = str(entry)
                 pages = 1
             base_path = path if path.startswith("/") else f"/{path}"
-            scope = self.config.get("browse_scope") or "coles:browse:all"
             for page in range(1, pages + 1):
                 suffix = f"?page={page}" if page > 1 else ""
                 requests.append(
@@ -118,7 +136,7 @@ class ColesAdapter(SourceAdapter):
                         key=f"browse:{base_path}{suffix}",
                         url=f"{self.base_url}{base_path}{suffix}",
                         kind="browse",
-                        catalog_scope=str(scope),
+                        catalog_scope=scope,
                     )
                 )
         if self.config.get("enable_search"):
@@ -153,7 +171,50 @@ class ColesAdapter(SourceAdapter):
 
     # ── parsing ────────────────────────────────────────────────────────────
 
+    def parse_scope_update(
+        self, response: RawResponse, request: FetchRequest
+    ) -> dict | None:
+        if request.kind != "browse_index":
+            return None
+        return self._parse_browse_index(response, request)
+
+    def _parse_browse_index(
+        self, response: RawResponse, request: FetchRequest
+    ) -> dict:
+        data = _extract_next_data(response.text)
+        props = _page_props(data)
+        all_categories = props.get("allProductCategories")
+        if not isinstance(all_categories, dict):
+            raise ParseError("Coles browse index missing allProductCategories")
+        groups = all_categories.get("catalogGroupView")
+        if not isinstance(groups, list):
+            raise ParseError("Coles browse index missing catalogGroupView")
+        pages: list[dict[str, Any]] = []
+        total = 0
+        for entry in groups:
+            if not isinstance(entry, dict):
+                continue
+            seo_token = entry.get("seoToken")
+            if not seo_token:
+                continue
+            try:
+                count = int(entry.get("productCount") or 0)
+            except (TypeError, ValueError):
+                count = 0
+            if count <= 0:
+                continue
+            page_count = (count + 47) // 48
+            pages.append({"path": f"/browse/{seo_token}", "pages": page_count})
+            total += count
+        if not pages:
+            raise ParseError("Coles browse index produced no category pages")
+        scope_key = request.catalog_scope or "coles:browse:all"
+        return {"scope_key": scope_key, "pages": pages, "total_results": total}
+
     def parse(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
+        if request.kind == "browse_index":
+            self._parse_browse_index(response, request)
+            return []
         if request.kind in ("product", "verify"):
             return self._parse_product_page(response, request)
         if request.kind in ("specials", "search", "category", "browse"):

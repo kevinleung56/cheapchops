@@ -302,6 +302,11 @@
     refreshing: false,
     refreshQueued: false,
     items: null,
+    groupTotal: 0,
+    groupPageSize: 60,
+    groupsLoading: false,
+    groupSearchSeq: 0,
+    groupSearchTimer: null,
     sources: null,
     itemsError: null,
     sourcesError: null,
@@ -446,6 +451,62 @@
   function getItem(slug) {
     if (!Array.isArray(state.items)) return null;
     return state.items.find((item) => item.slug === slug) || null;
+  }
+
+  function normalizeGroup(group) {
+    return {
+      ...group,
+      mapped_offer_count:
+        (Number(group.offer_count) || 0) + (Number(group.similar_count) || 0)
+    };
+  }
+
+  function groupQueryString(offset = 0) {
+    const params = new URLSearchParams({
+      limit: String(state.groupPageSize),
+      offset: String(offset)
+    });
+    if (state.query.trim()) params.set("q", state.query.trim());
+    if (state.category && state.category !== "all") params.set("category", state.category);
+    return params.toString();
+  }
+
+  async function fetchGroupsPage({ append = false } = {}) {
+    const seq = ++state.groupSearchSeq;
+    state.groupsLoading = true;
+    if (state.currentView === "catalogue") updateCatalogueResults();
+    try {
+      const data = await api(`/v1/groups?${groupQueryString(append ? (state.items || []).length : 0)}`);
+      if (seq !== state.groupSearchSeq) return;
+      const groups = (Array.isArray(data.groups) ? data.groups : []).map(normalizeGroup);
+      state.items = append ? [...(state.items || []), ...groups] : groups;
+      state.groupTotal = Number(data.total) || state.items.length;
+      state.itemsError = null;
+      state.loading = false;
+    } catch (error) {
+      if (seq !== state.groupSearchSeq) return;
+      if (error instanceof AuthError) {
+        state.unauthorized = true;
+        renderMain(state.currentView || "catalogue", { preserveScroll: true });
+        return;
+      }
+      toast(errorMessage(error));
+    } finally {
+      if (seq === state.groupSearchSeq) {
+        state.groupsLoading = false;
+        if (state.currentView === "catalogue" && !state.unauthorized) {
+          updateCatalogueResults();
+        }
+      }
+    }
+  }
+
+  function queueGroupReload(delay = 220) {
+    if (state.groupSearchTimer) clearTimeout(state.groupSearchTimer);
+    state.groupSearchTimer = setTimeout(() => {
+      state.groupSearchTimer = null;
+      fetchGroupsPage({ append: false });
+    }, delay);
   }
 
   function filteredItems() {
@@ -741,11 +802,14 @@
     if (!grid || !meta) return;
 
     const filtered = filteredItems();
-    const total = Array.isArray(state.items) ? state.items.length : 0;
+    const total = Number(state.groupTotal) || (Array.isArray(state.items) ? state.items.length : 0);
     const filtersActive = Boolean(state.query.trim()) || state.category !== "all";
     const categoryText = state.category === "all" ? "all aisles" : categoryLabel(state.category);
-    meta.innerHTML = `<span><strong>${filtered.length}</strong> of ${total} tracked items${filtersActive ? ` · ${esc(categoryText)}` : ""}</span>
-      <span class="meta-sort">Sorted for browsing</span>`;
+    const loadMore = (state.items || []).length < total
+      ? `<button type="button" class="btn btn-outline" data-action="load-more-groups" ${state.groupsLoading ? "disabled" : ""}>${state.groupsLoading ? "Loading…" : `Load more groups (${(state.items || []).length} of ${total})`}</button>`
+      : "";
+    meta.innerHTML = `<span><strong>${(state.items || []).length}</strong> of ${total} groups${filtersActive ? ` · ${esc(categoryText)}` : ""}</span>
+      <span class="meta-sort">${loadMore || "Sorted for browsing"}</span>`;
 
     const categoryButtons = $$("[data-filter-category]");
     categoryButtons.forEach((button) => {
@@ -871,6 +935,7 @@
       const clear = $(".search-clear");
       if (clear) clear.hidden = !state.query;
       updateCatalogueResults();
+      queueGroupReload();
       scheduleProductSearch(state.query);
     });
 
@@ -882,6 +947,7 @@
         const clear = $(".search-clear");
         if (clear) clear.hidden = true;
         updateCatalogueResults();
+        queueGroupReload(0);
         scheduleProductSearch("");
       }
     });
@@ -1846,6 +1912,8 @@
     state.productSearchStatus = "idle";
     state.productSearchError = null;
     state.productSearchSeq += 1;
+    state.groupSearchSeq += 1;
+    state.groupsLoading = false;
     state.compare = { key: null, status: "idle", data: null, error: null };
     state.lastListModel = null;
     const hadItems = Array.isArray(state.items);
@@ -1857,17 +1925,16 @@
 
     try {
       const [itemsResult, sourcesResult] = await Promise.allSettled([
-        api("/v1/groups?limit=500"),
+        api(`/v1/groups?${groupQueryString(0)}`),
         api("/v1/sources")
       ]);
 
       if (itemsResult.status === "fulfilled") {
-        const groups = Array.isArray(itemsResult.value.groups) ? itemsResult.value.groups : [];
-        state.items = groups.map((group) => ({
-          ...group,
-          mapped_offer_count:
-            (Number(group.offer_count) || 0) + (Number(group.similar_count) || 0)
-        }));
+        const groups = Array.isArray(itemsResult.value.groups)
+          ? itemsResult.value.groups
+          : [];
+        state.items = groups.map(normalizeGroup);
+        state.groupTotal = Number(itemsResult.value.total) || state.items.length;
         state.itemsError = null;
       } else {
         state.itemsError = errorMessage(itemsResult.reason);
@@ -2010,6 +2077,7 @@
         const clear = $(".search-clear");
         if (clear) clear.hidden = true;
         updateCatalogueResults();
+        queueGroupReload(0);
         scheduleProductSearch("");
         break;
       }
@@ -2022,7 +2090,13 @@
         const clear = $(".search-clear");
         if (clear) clear.hidden = true;
         updateCatalogueResults();
+        queueGroupReload(0);
         scheduleProductSearch("");
+        break;
+      }
+      case "load-more-groups": {
+        event.preventDefault();
+        if (!state.groupsLoading) fetchGroupsPage({ append: true });
         break;
       }
       case "refresh-data": {
@@ -2114,6 +2188,7 @@
         event.preventDefault();
         state.category = categoryEl.getAttribute("data-filter-category") || "all";
         updateCatalogueResults();
+        queueGroupReload(0);
         return;
       }
 

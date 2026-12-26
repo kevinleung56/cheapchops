@@ -181,3 +181,49 @@ def test_unmeasured_product_stays_in_product_inventory_but_not_grouped(session):
     assert products[0].current is not None
     assert products[0].current.price_cents == 199
     assert list_groups(session, q="Loose Mystery") == []
+
+
+def test_incremental_grouping_and_singleton_list_filter(session):
+    from sqlalchemy import select
+
+    from cheapchop.catalogue.queries import list_groups_page
+    from cheapchop.models import RetailerSku
+
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="greek-1kg",
+        name="Greek Style Natural Yogurt 1kg",
+        price_cents=500,
+        pack_quantity=1,
+        pack_unit="kg",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
+    rebuild_groups(session)
+    session.commit()
+    # Auto groups with only one product are hidden from the default group list
+    # but the product remains searchable in product inventory.
+    groups, total = list_groups_page(session, q="greek")
+    assert total == 0 and groups == []
+
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="greek-500g",
+        name="Greek Style Thick & Creamy Natural Yogurt 500g",
+        price_cents=300,
+        pack_quantity=500,
+        pack_unit="g",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
+    new_sku = session.scalars(
+        select(RetailerSku).where(RetailerSku.external_sku == "greek-500g")
+    ).one()
+    summary = rebuild_groups(session, sku_ids=[new_sku.id])
+    session.commit()
+    assert summary.memberships_created == 1
+    groups, total = list_groups_page(session, q="greek")
+    assert total == 1
+    assert groups[0].slug == "greek-yoghurt"
+    assert groups[0].offer_count == 2
+    assert groups[0].cheapest.retailer_id == "aldi"

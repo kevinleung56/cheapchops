@@ -1,0 +1,19 @@
+/home/ubuntu/cheapchop-tick.log {
+  weekly
+  rotate 4
+  compress
+  delaycompress
+  missingok
+  notifempty
+  copytruncate
+}
+
+/home/ubuntu/cheapchop-maintenance.log {
+  weekly
+  rotate 4
+  compress
+  delaycompress
+  missingok
+  notifempty
+  copytruncate
+}

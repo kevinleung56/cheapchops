@@ -10,7 +10,7 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Iterable
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -279,6 +279,32 @@ _FILLER_WORDS = {
     "set",
     "bean",
     "beans",
+    "medium",
+    "large",
+    "small",
+    "extra",
+    "special",
+    "finest",
+    "selected",
+    "loose",
+    "bulk",
+    "twin",
+    "bag",
+    "bunch",
+    "punnet",
+    "tray",
+    "australian",
+    "local",
+    "imported",
+    "ripe",
+    "ready",
+    "washed",
+    "cut",
+    "diced",
+    "sliced",
+    "whole",
+    "baby",
+    "mixed",
     "g",
     "kg",
     "ml",
@@ -287,6 +313,12 @@ _FILLER_WORDS = {
 }
 
 _LEAF_TO_CATEGORY = {
+    "berries-cherries": "produce",
+    "berries": "produce",
+    "fruit": "produce",
+    "vegetables": "produce",
+    "packaged-salad": "produce",
+    "slaws-salad-kits": "produce",
     "produce": "produce",
     "fruits-vegetables": "produce",
     "fresh-fruits": "produce",
@@ -662,12 +694,29 @@ def _merge_terms(existing: list[str] | None, additions: list[str]) -> list[str]:
 
 
 class _GroupBuilder:
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, *, load_all: bool = True):
         self.session = session
-        self.groups = list(session.scalars(select(ProductGroup).order_by(ProductGroup.slug)).all())
+        self.groups = (
+            list(session.scalars(select(ProductGroup).order_by(ProductGroup.slug)).all())
+            if load_all
+            else []
+        )
         self.by_slug = {group.slug: group for group in self.groups}
         self.by_id = {group.id: group for group in self.groups}
         self.summary = GroupRebuildSummary()
+
+    def _lookup_slug(self, slug: str) -> ProductGroup | None:
+        if slug in self.by_slug:
+            return self.by_slug[slug]
+        group = self.session.scalars(
+            select(ProductGroup).where(ProductGroup.slug == slug)
+        ).first()
+        if group is not None:
+            self.by_slug[group.slug] = group
+            self.by_id[group.id] = group
+            if group not in self.groups:
+                self.groups.append(group)
+        return group
 
     def resolve(
         self,
@@ -681,7 +730,7 @@ class _GroupBuilder:
         candidates = [base_slug, f"{base_slug}-{spec.default_unit.lower()}"]
         group: ProductGroup | None = None
         for candidate in candidates:
-            existing = self.by_slug.get(candidate)
+            existing = self._lookup_slug(candidate)
             if existing is None:
                 break
             if existing.default_unit == spec.default_unit:
@@ -690,16 +739,17 @@ class _GroupBuilder:
                 break
             slug = candidate
         if group is None:
-            existing = self.by_slug.get(slug)
+            existing = self._lookup_slug(slug)
             if existing is not None and existing.default_unit == spec.default_unit:
                 group = existing
         if group is None:
-            if slug != base_slug and slug not in self.by_slug:
+            if slug != base_slug and self._lookup_slug(slug) is None:
                 name = f"{spec.name} ({spec.default_unit})"
             # Avoid colliding with a different curated group with the same slug.
-            if slug in self.by_slug and self.by_slug[slug].default_unit != spec.default_unit:
+            existing = self._lookup_slug(slug)
+            if existing is not None and existing.default_unit != spec.default_unit:
                 suffix = 2
-                while f"{slug}-{suffix}" in self.by_slug:
+                while self._lookup_slug(f"{slug}-{suffix}") is not None:
                     suffix += 1
                 slug = f"{slug}-{suffix}"
                 name = f"{spec.name} ({spec.default_unit})"
@@ -793,8 +843,113 @@ class _GroupBuilder:
         return membership
 
 
-def rebuild_groups(session: Session) -> GroupRebuildSummary:
-    """Sync curated canonical mappings and auto groups over all active SKUs."""
+def _rebuild_groups_incremental(
+    session: Session, sku_ids: Iterable[Any]
+) -> GroupRebuildSummary:
+    ids = list({sku_id for sku_id in sku_ids if sku_id is not None})
+    builder = _GroupBuilder(session, load_all=False)
+    if not ids:
+        return builder.summary
+    skus = session.scalars(select(RetailerSku).where(RetailerSku.id.in_(ids))).all()
+    memberships = session.scalars(
+        select(ProductGroupMembership).where(
+            ProductGroupMembership.retailer_sku_id.in_(ids)
+        )
+    ).all()
+    memberships_by_sku: dict[Any, list[ProductGroupMembership]] = {}
+    for membership in memberships:
+        memberships_by_sku.setdefault(membership.retailer_sku_id, []).append(membership)
+
+    affected_groups: set[Any] = set()
+    for sku in skus:
+        existing_for_sku = memberships_by_sku.get(sku.id, [])
+        if not sku.active:
+            for membership in existing_for_sku:
+                if membership.source == "auto" and membership.active:
+                    membership.active = False
+                    affected_groups.add(membership.group_id)
+                    builder.summary.memberships_updated += 1
+            continue
+        if any(
+            membership.active and membership.source in ("canonical", "manual")
+            for membership in existing_for_sku
+        ):
+            continue
+        spec = semantic_spec(
+            name=sku.name,
+            brand=sku.brand,
+            category_path=sku.category_path,
+            pack_quantity=sku.pack_quantity,
+            pack_unit=sku.pack_unit,
+        )
+        if spec is None:
+            for membership in existing_for_sku:
+                if membership.source == "auto" and membership.active:
+                    membership.active = False
+                    affected_groups.add(membership.group_id)
+                    builder.summary.memberships_updated += 1
+            continue
+        group = builder.resolve(spec, source="auto")
+        for membership in existing_for_sku:
+            if (
+                membership.source == "auto"
+                and membership.active
+                and membership.group_id != group.id
+            ):
+                membership.active = False
+                affected_groups.add(membership.group_id)
+                builder.summary.memberships_updated += 1
+        builder.upsert_membership(
+            group,
+            sku,
+            base_quantity=spec.base_quantity,
+            base_unit=spec.base_unit,
+            confidence=spec.confidence,
+            source="auto",
+            notes=None,
+            existing=next(
+                (
+                    membership
+                    for membership in existing_for_sku
+                    if membership.group_id == group.id and membership.source == "auto"
+                ),
+                None,
+            ),
+        )
+        affected_groups.add(group.id)
+
+    session.flush()
+    for group_id in affected_groups:
+        group = session.get(ProductGroup, group_id)
+        if group is None:
+            continue
+        count = session.scalar(
+            select(func.count())
+            .select_from(ProductGroupMembership)
+            .where(
+                ProductGroupMembership.group_id == group_id,
+                ProductGroupMembership.active.is_(True),
+                ProductGroupMembership.base_quantity.is_not(None),
+            )
+        ) or 0
+        wanted = count > 0
+        if group.active != wanted:
+            group.active = wanted
+            builder.summary.groups_updated += 1
+    session.flush()
+    return builder.summary
+
+
+def rebuild_groups(
+    session: Session, *, sku_ids: Iterable[Any] | None = None
+) -> GroupRebuildSummary:
+    """Sync curated groups and auto groups.
+
+    With ``sku_ids`` only those products are regrouped (fast path used after a
+    single page/product ingestion). Without it a full reconciliation runs.
+    """
+    if sku_ids is not None:
+        return _rebuild_groups_incremental(session, sku_ids)
     builder = _GroupBuilder(session)
 
     # 1) Curated groups from canonical items that currently have active mappings.

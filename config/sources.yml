@@ -12,12 +12,15 @@ sources:
     enabled: true
     # Full-catalogue browse pages were discovered from Coles' robots-allowed
     # /browse category tree (22 top-level aisles, 33,498 products, 48/page).
-    # Page counts measured 2026-12-26; the adaptive scheduler refreshes each
-    # page on browse_refresh_minutes and prioritises /on-special + mapped SKUs.
-    # A 30-day freshness window covers the bounded crawl cadence.
+    # Page counts measured 2026-12-26 and refreshed daily from /browse index;
+    # the adaptive scheduler refreshes each page on browse_refresh_minutes and
+    # prioritises /on-special + mapped SKUs. A 30-day freshness window covers
+    # the bounded crawl cadence.
     stale_after_minutes: 43200
     config:
       base_url: https://www.coles.com.au
+      browse_scope: coles:browse:all
+      browse_index_path: /browse
       discovery_paths:
         - /on-special
       browse_paths:
@@ -53,6 +56,8 @@ sources:
       discovery_interval_minutes: 720
       product_refresh_after_minutes: 1440
       browse_refresh_minutes: 20160
+      browse_index_interval_minutes: 1440
+      sweep_max_age_minutes: 28800
       # VM cron ticks every 5 minutes. During the first full browse sweep
       # (backfill), 1m spacing lets the next 5m tick run (~1 request/5m);
       # once all 709 pages have been seen, 10m spacing yields ~1 request/15m.

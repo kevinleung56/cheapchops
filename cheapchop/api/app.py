@@ -28,7 +28,7 @@ from cheapchop.catalogue.queries import (
     get_group_prices,
     get_item_prices,
     get_product,
-    list_groups,
+    list_groups_page,
     list_items,
     list_products,
 )
@@ -496,17 +496,18 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
-        all_groups = list_groups(
+        page, total = list_groups_page(
             session,
             q=q,
             category=category,
+            limit=limit,
+            offset=offset,
             settings=request.app.state.settings,
         )
-        page = all_groups[offset : offset + limit]
         return {
             "groups": [_group_json(g) for g in page],
             "count": len(page),
-            "total": len(all_groups),
+            "total": total,
         }
 
     @app.get("/v1/groups/{slug}/prices")

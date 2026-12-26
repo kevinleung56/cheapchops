@@ -38,6 +38,8 @@ class SchedulePolicy:
     product_refresh_after_minutes: int = 1440
     # Full-catalogue browse pages are re-crawled slowly; default 14 days.
     browse_refresh_minutes: int = 20160
+    browse_index_interval_minutes: int = 1440
+    sweep_max_age_minutes: int = 28800
     # While the first full catalogue sweep is incomplete, use a faster spacing.
     browse_backfill_spacing_minutes: int | None = None
     withdraw_after_missing_sweeps: int = 2
@@ -113,6 +115,8 @@ class SchedulePolicy:
             discovery_interval_minutes=positive_int("discovery_interval_minutes", 720),
             product_refresh_after_minutes=positive_int("product_refresh_after_minutes", 1440),
             browse_refresh_minutes=positive_int("browse_refresh_minutes", 20160),
+            browse_index_interval_minutes=positive_int("browse_index_interval_minutes", 1440),
+            sweep_max_age_minutes=positive_int("sweep_max_age_minutes", 28800),
             browse_backfill_spacing_minutes=browse_backfill_spacing_minutes,
             withdraw_after_missing_sweeps=positive_int("withdraw_after_missing_sweeps", 2),
             min_spacing_minutes=positive_int("min_spacing_minutes", 60),
@@ -446,8 +450,13 @@ class IngestionScheduler:
         adapter = self.service.adapters[source_id]
         requests = self.service.plan_source_requests(source_id, session)
         browse = [request for request in requests if request.kind == "browse"]
+        index_requests = [
+            request for request in requests if request.kind == "browse_index"
+        ]
         discovery = [
-            request for request in requests if request.kind not in ("product", "browse")
+            request
+            for request in requests
+            if request.kind not in ("product", "browse", "browse_index")
         ]
         products = [request for request in requests if request.kind == "product"]
 
@@ -461,6 +470,20 @@ class IngestionScheduler:
                     minutes=policy.discovery_interval_minutes
                 )
             due_candidates.append(discovery_due)
+
+        index_due: datetime | None = None
+        if index_requests:
+            index_last = _browse_last_success(
+                session, adapter.retailer_id, [request.key for request in index_requests]
+            )
+            checked = index_last.get(index_requests[0].key)
+            if checked is None:
+                index_due = now
+            else:
+                index_due = checked + timedelta(
+                    minutes=policy.browse_index_interval_minutes
+                )
+            due_candidates.append(index_due)
 
         last_checked = _mapped_last_checked(session, adapter.retailer_id)
         product_due: list[tuple[datetime, str, FetchRequest]] = []
@@ -488,15 +511,20 @@ class IngestionScheduler:
                 adapter.retailer_id,
                 browse_keys,
             )
-            running_sweeps = {
-                sweep.scope_key: sweep
-                for sweep in session.scalars(
-                    select(CatalogSweep).where(
-                        CatalogSweep.source_id == source_id,
-                        CatalogSweep.status == "running",
-                    )
-                ).all()
-            }
+            running_sweeps: dict[str, CatalogSweep] = {}
+            for sweep in session.scalars(
+                select(CatalogSweep).where(
+                    CatalogSweep.source_id == source_id,
+                    CatalogSweep.status == "running",
+                )
+            ).all():
+                if now >= ensure_aware(sweep.started_at) + timedelta(
+                    minutes=policy.sweep_max_age_minutes
+                ):
+                    sweep.status = "failed"
+                    sweep.completed_at = now
+                    continue
+                running_sweeps[sweep.scope_key] = sweep
             succeeded_by_sweep: dict[UUID, set[str]] = {}
             for sweep in running_sweeps.values():
                 succeeded_by_sweep[sweep.id] = set(
@@ -569,6 +597,9 @@ class IngestionScheduler:
         if discovery_due is not None and discovery and discovery_due <= now:
             chosen = discovery[0]
             chosen_due = discovery_due
+        elif index_due is not None and index_requests and index_due <= now:
+            chosen = index_requests[0]
+            chosen_due = index_due
         elif product_due and product_due[0][0] <= now:
             due, _key, request = product_due[0]
             chosen = request
@@ -668,7 +699,12 @@ class IngestionScheduler:
                 schedule.last_outcome = "succeeded"
                 schedule.last_error = None
                 schedule.cooldown_until = None
-                if chosen_request.kind not in ("product", "browse", "verify"):
+                if chosen_request.kind not in (
+                    "product",
+                    "browse",
+                    "browse_index",
+                    "verify",
+                ):
                     schedule.last_discovery_success_at = finished
                 after = self._adaptive_plan(session, source_id, policy, schedule, finished)
                 spacing_until = finished + timedelta(

@@ -45,6 +45,7 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 "source_schedules",
                 "product_groups",
                 "product_group_memberships",
+                "catalog_scopes",
                 "catalog_sweeps",
                 "catalog_sweep_pages",
                 "catalog_sku_presence",

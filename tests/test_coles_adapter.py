@@ -256,3 +256,104 @@ def test_browse_listing_parses_same_search_results_shape():
     )
     offers = adapter.parse(_response("listing.html", request, request.url), request)
     assert {o.external_sku for o in offers} == {"5191256", "5485993"}
+
+
+def test_browse_index_parse_and_plan_request():
+    import json
+
+    adapter = ColesAdapter(
+        config={
+            "base_url": BASE,
+            "browse_index_path": "/browse",
+            "browse_paths": [{"path": "/browse/old", "pages": 1}],
+        }
+    )
+    requests = adapter.plan_requests(PlanContext())
+    keys = [r.key for r in requests]
+    assert "browse_index:/browse" in keys
+    assert "browse:/browse/old" in keys
+    payload = {
+        "props": {
+            "pageProps": {
+                "allProductCategories": {
+                    "catalogGroupView": [
+                        {"seoToken": "fruit-vegetables", "productCount": 49},
+                        {"seoToken": "empty", "productCount": 0},
+                        {"seoToken": "pantry", "productCount": 48},
+                    ]
+                }
+            }
+        }
+    }
+    html = (
+        '<html><body><script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps(payload)
+        + "</script></body></html>"
+    )
+    request = FetchRequest(
+        key="browse_index:/browse",
+        url=f"{BASE}/browse",
+        kind="browse_index",
+        catalog_scope="coles:browse:all",
+    )
+    response = RawResponse(
+        request=request,
+        url=request.url,
+        status_code=200,
+        content_type="text/html",
+        body=html.encode(),
+        fetched_at=FETCHED,
+    )
+    update = adapter.parse_scope_update(response, request)
+    assert update["scope_key"] == "coles:browse:all"
+    assert update["total_results"] == 97
+    assert update["pages"] == [
+        {"path": "/browse/fruit-vegetables", "pages": 2},
+        {"path": "/browse/pantry", "pages": 1},
+    ]
+    assert adapter.parse(response, request) == []
+
+
+def test_catalog_scope_pages_override_adapter_config(session_factory, tmp_path):
+    from cheapchop.ingestion.adapters.base import PlanContext
+    from cheapchop.models import CatalogScope
+
+    with session_factory() as session:
+        session.add(
+            CatalogScope(
+                scope_key="coles:browse:all",
+                source_id="coles",
+                pages=[{"path": "/browse/dynamic", "pages": 2}],
+                total_results=96,
+            )
+        )
+        session.commit()
+    adapter = ColesAdapter(
+        config={
+            "base_url": BASE,
+            "browse_index_path": "/browse",
+            "browse_paths": [{"path": "/browse/static", "pages": 1}],
+        }
+    )
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        fetch_min_delay_seconds=0,
+        fetch_max_retries=0,
+        config_dir=tmp_path / "config",
+    )
+    service = IngestionService(session_factory, settings=settings)
+    service.register(
+        adapter,
+        config={
+            "base_url": BASE,
+            "browse_index_path": "/browse",
+            "browse_paths": [{"path": "/browse/static", "pages": 1}],
+        },
+    )
+    with session_factory() as session:
+        requests = service.plan_source_requests("coles", session)
+    browse_keys = [r.key for r in requests if r.kind == "browse"]
+    assert browse_keys == [
+        "browse:/browse/dynamic",
+        "browse:/browse/dynamic?page=2",
+    ]

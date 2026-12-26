@@ -7,7 +7,15 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 FetchKind = Literal[
-    "specials", "search", "category", "browse", "product", "verify", "sitemap", "manual"
+    "specials",
+    "search",
+    "category",
+    "browse",
+    "browse_index",
+    "product",
+    "verify",
+    "sitemap",
+    "manual",
 ]
 PackUnit = Literal["g", "kg", "mL", "L", "each"]
 

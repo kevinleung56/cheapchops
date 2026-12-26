@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import re
 from dataclasses import dataclass
@@ -32,8 +33,20 @@ class LocalBlobStore:
         path = self.root / key
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
-            path.write_bytes(content)
+            # Compress on disk; gzip magic byte allows transparent reads of old raw files.
+            path.write_bytes(gzip.compress(content, compresslevel=6))
         return StoredBlob(sha256=digest, storage_key=key, byte_size=len(content))
 
     def read(self, storage_key: str) -> bytes:
-        return (self.root / storage_key).read_bytes()
+        body = (self.root / storage_key).read_bytes()
+        if body[:2] == b"\x1f\x8b":
+            return gzip.decompress(body)
+        return body
+
+    def delete(self, storage_key: str) -> bool:
+        path = self.root / storage_key
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        return True
