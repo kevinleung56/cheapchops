@@ -446,11 +446,13 @@ def create_app(
     def cache_set(key: Any, value: Any) -> Any:
         now_mono = monotonic()
         with read_cache_lock:
-            if len(read_cache) >= 64:
+            if key not in read_cache and len(read_cache) >= 128:
                 for stale_key in [
                     k for k, (expires_at, _) in read_cache.items() if expires_at <= now_mono
                 ]:
                     read_cache.pop(stale_key, None)
+            while key not in read_cache and len(read_cache) >= 128:
+                read_cache.pop(next(iter(read_cache)))
             read_cache[key] = (now_mono + cache_ttl_seconds, value)
         return value
 
@@ -507,6 +509,9 @@ def create_app(
     def sources(
         request: Request, session: Session = Depends(get_session)
     ) -> dict[str, Any]:
+        cached = cache_get("sources")
+        if cached is not None:
+            return cached
         rows = session.scalars(
             select(SourceHealth).order_by(SourceHealth.source_id, SourceHealth.retailer_id)
         ).all()
@@ -527,7 +532,7 @@ def create_app(
             select(CatalogSweep).order_by(CatalogSweep.started_at.asc())
         ).all():
             sweeps[sweep.source_id] = sweep
-        return {
+        payload = {
             "sources": [
                 _source_json(
                     row,
@@ -538,6 +543,7 @@ def create_app(
                 for row in rows
             ]
         }
+        return cache_set("sources", payload)
 
     @app.get("/v1/items")
     def items(
@@ -548,9 +554,20 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
+        cache_key = ("items", category, q, limit, offset)
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return cached
         all_items = list_items(session, category=category, q=q)
         page = all_items[offset : offset + limit]
-        return {"items": [_item_json(i) for i in page], "count": len(page), "total": len(all_items)}
+        return cache_set(
+            cache_key,
+            {
+                "items": [_item_json(i) for i in page],
+                "count": len(page),
+                "total": len(all_items),
+            },
+        )
 
     @app.get("/v1/items/{slug}/prices")
     def item_prices(
@@ -600,12 +617,18 @@ def create_app(
         retailer: str | None = None,
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
+        cached = cache_get(("recipes", retailer))
+        if cached is not None:
+            return cached
         rows = list_recipes(
             session,
             retailer_id=retailer,
             settings=request.app.state.settings,
         )
-        return {"recipes": [_recipe_json(row) for row in rows], "count": len(rows)}
+        return cache_set(
+            ("recipes", retailer),
+            {"recipes": [_recipe_json(row) for row in rows], "count": len(rows)},
+        )
 
     @app.get("/v1/recipes/{slug}")
     def recipe(
@@ -613,10 +636,13 @@ def create_app(
         request: Request,
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
+        cached = cache_get(("recipe", slug))
+        if cached is not None:
+            return cached
         result = get_recipe(session, slug, settings=request.app.state.settings)
         if result is None:
             raise HTTPException(status_code=404, detail=f"recipe not found: {slug}")
-        return _recipe_json(result)
+        return cache_set(("recipe", slug), _recipe_json(result))
 
     @app.get("/v1/specials")
     def specials(
@@ -627,6 +653,10 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
+        page_cache_key = ("specials:page", retailer, category, limit, offset)
+        cached_page = cache_get(page_cache_key)
+        if cached_page is not None:
+            return cached_page
         base = cache_get("specials:base")
         if base is None:
             all_specials = list_specials(
@@ -674,13 +704,16 @@ def create_app(
             and (not category or item.group_category == category)
         ]
         page = filtered[offset : offset + limit]
-        return {
-            "specials": [_special_json(item) for item in page],
-            "count": len(page),
-            "total": len(filtered),
-            "retailers": retailers,
-            "categories": categories,
-        }
+        return cache_set(
+            page_cache_key,
+            {
+                "specials": [_special_json(item) for item in page],
+                "count": len(page),
+                "total": len(filtered),
+                "retailers": retailers,
+                "categories": categories,
+            },
+        )
 
     @app.get("/v1/groups")
     def groups(
@@ -737,6 +770,10 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
+        cache_key = ("products", q, retailer, limit, offset)
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return cached
         rows, total = list_products(
             session,
             q=q,
@@ -745,11 +782,14 @@ def create_app(
             offset=offset,
             settings=request.app.state.settings,
         )
-        return {
-            "products": [_product_summary_json(p) for p in rows],
-            "count": len(rows),
-            "total": total,
-        }
+        return cache_set(
+            cache_key,
+            {
+                "products": [_product_summary_json(p) for p in rows],
+                "count": len(rows),
+                "total": total,
+            },
+        )
 
     @app.get("/v1/products/{public_id}/history")
     def product_history(
