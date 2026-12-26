@@ -63,6 +63,7 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 "ix_price_observations_supersedes",
                 "ix_price_observations_raw_document",
                 "ix_retailer_skus_name_trgm",
+                "ix_retailer_skus_retailer_id_name",
                 "ix_source_schedules_next_attempt_at",
             } <= indexes
             schedule_columns = {
