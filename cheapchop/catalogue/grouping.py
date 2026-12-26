@@ -629,7 +629,7 @@ LEAF_FAMILIES: dict[str, tuple[str, str]] = {
     "iced coffee": ("iced-coffee", "Iced Coffee"),
     "hot drinks": ("hot-drinks", "Hot Drinks"),
     "tooth paste": ("toothpaste", "Toothpaste"),
-    "tooth brushes": ("toothbrush", "Toothbrushes"),
+    "tooth brushes": ("toothbrush", "Toothbrush"),
     "gums, mints and medicated": ("mouth-care", "Gums, Mints & Medicated"),
     "chocolate bars": ("chocolate", "Chocolate"),
     "chocolate blocks": ("chocolate", "Chocolate"),
@@ -848,6 +848,15 @@ _GENERIC_CHEESE_GUARD = (
     "cake",
 )
 
+# Established plural family names that generic/leaf fallbacks must reuse.
+_CANONICAL_TYPE_FAMILIES: dict[str, tuple[str, str]] = {
+    "biscuit": ("biscuits", "Biscuits & Cookies"),
+    "egg": ("eggs", "Eggs"),
+    "nut": ("nuts", "Nuts & Dried Fruit"),
+    "olive": ("olives", "Olives"),
+    "sausage": ("sausages", "Sausages"),
+}
+
 _NON_FOOD_LEAF_HINTS = (
     "health and beauty",
     "household",
@@ -970,6 +979,89 @@ def _find_type(tokens: list[str]) -> tuple[str | None, list[str]]:
 
 def _title_tokens(tokens: list[str]) -> str:
     return " ".join(token.capitalize() for token in tokens if token)
+
+
+_NON_PLURAL_S_WORDS = {
+    "asparagus",
+    "bass",
+    "beans",
+    "chassis",
+    "chips",
+    "citrus",
+    "couscous",
+    "crisps",
+    "gas",
+    "glass",
+    "grass",
+    "greens",
+    "hummus",
+    "molasses",
+    "news",
+    "noodles",
+    "oats",
+    "peas",
+    "series",
+    "species",
+}
+_IRREGULAR_SINGULARS = {
+    "berries": "berry",
+    "blackberries": "blackberry",
+    "blueberries": "blueberry",
+    "cherries": "cherry",
+    "chillies": "chilli",
+    "cranberries": "cranberry",
+    "fries": "fry",
+    "mangoes": "mango",
+    "potatoes": "potato",
+    "raspberries": "raspberry",
+    "strawberries": "strawberry",
+    "tomatoes": "tomato",
+}
+_COORDINATORS = {"&", "and", "or", "with"}
+
+
+def _singularize_word(word: str) -> str:
+    """Conservatively singularize a fallback family head word."""
+    if not word.isalpha() or word in _NON_PLURAL_S_WORDS:
+        return word
+    if word in _IRREGULAR_SINGULARS:
+        return _IRREGULAR_SINGULARS[word]
+    if word.endswith(("ches", "shes", "sses", "xes", "zes")):
+        return word[:-2]
+    if word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def _singularize_phrase(phrase: str) -> str:
+    words = phrase.split()
+    if not words:
+        return phrase
+    words[-1] = _singularize_word(words[-1])
+    return " ".join(words)
+
+
+def _canonical_type_family(phrase: str) -> tuple[str, str]:
+    normalized = _singularize_phrase(phrase)
+    return _CANONICAL_TYPE_FAMILIES.get(
+        normalized, (normalized.replace(" ", "-"), normalized.title())
+    )
+
+
+def _canonical_leaf(leaf: str) -> tuple[str, str]:
+    """Normalize simple leaf names without rewriting coordinated aisles."""
+    words = leaf.split()
+    if not words or any("," in word or word in _COORDINATORS for word in words):
+        return _slugify(leaf), leaf.title()
+    return _canonical_type_family(leaf)
+
+
+for _phrase, _slug, _display in _PRODUCE_ALIASES:
+    _raw_phrase = " ".join(_phrase)
+    _CANONICAL_TYPE_FAMILIES.setdefault(_raw_phrase, (_slug, _display))
+    _CANONICAL_TYPE_FAMILIES.setdefault(
+        _singularize_phrase(_raw_phrase), (_slug, _display)
+    )
 
 
 def _search_aliases(name: str, extra_terms: list[str] | None = None) -> list[str]:
@@ -1288,6 +1380,7 @@ def semantic_spec(
     # 5) Bread / bakery families.
     if not non_food_path and "crackers crisp breads" not in leaf and (
         any(key in leaf for key in ("bread", "bakery", "wrap and flatbread", "rolls and bagels"))
+        or leaf == "rolls"
         or has("sourdough")
         or has_phrase("garlic bread")
         or type_tokens in ("bread", "sourdough")
@@ -1335,6 +1428,15 @@ def semantic_spec(
                 None,
             )
             return finish("bread", "Bread", family_category="bakery", variety=variety)
+
+    if not non_food_path:
+        if "spring" in tokens and (
+            type_tokens in ("roll", "rolls")
+            or any(word in tokens for word in ("roll", "rolls"))
+        ):
+            return finish("spring-rolls", "Spring Rolls", family_category="pantry")
+        if "fruit" in tokens and type_tokens in ("roll", "rolls"):
+            return finish("fruit-rolls", "Fruit Rolls", family_category="pantry")
 
     # 6) Pasta sauces and condiment sauces.
     if not non_food_path:
@@ -1461,6 +1563,11 @@ def semantic_spec(
             return finish("butter", "Butter", family_category="dairy")
 
         # 9) Produce / protein families from the title type.
+        if type_tokens in ("cake", "cakes") and (
+            "fish" in leaf
+            or any(word in tokens for word in ("fish", "salmon", "tuna", "prawn", "seafood"))
+        ):
+            return finish("fish-cakes", "Fish Cakes", family_category="protein")
         if category == "produce":
             for phrase, slug, display in _PRODUCE_ALIASES:
                 if _remove_phrase_tokens(tokens, phrase)[1]:
@@ -1479,7 +1586,8 @@ def semantic_spec(
                     family_category="protein" if type_tokens in ("salmon", "tuna", "chicken", "beef", "pork", "lamb", "bacon", "ham") else category,
                 )
             if category == "produce":
-                return finish(type_tokens.replace(" ", "-"), type_tokens.title())
+                canonical_slug, canonical_display = _canonical_type_family(type_tokens)
+                return finish(canonical_slug, canonical_display)
 
         # 10) Coffee / tea.
         if "coffee" in leaf and "instant coffee" in leaf:
@@ -1542,9 +1650,10 @@ def semantic_spec(
             "sanitizer",
         }
         if tokens and set(tokens) & non_food_title and type_tokens:
+            canonical_slug, canonical_display = _canonical_type_family(type_tokens)
             return finish(
-                type_tokens.replace(" ", "-"),
-                type_tokens.title(),
+                canonical_slug,
+                canonical_display,
                 family_category="other",
                 confidence=LOW_CONFIDENCE,
             )
@@ -1587,15 +1696,17 @@ def semantic_spec(
             "tomatoes",
         }
         if type_tokens and type_tokens not in blocked:
-            return finish(type_tokens.replace(" ", "-"), type_tokens.title())
+            canonical_slug, canonical_display = _canonical_type_family(type_tokens)
+            return finish(canonical_slug, canonical_display)
 
+    canonical_slug, canonical_display = _canonical_leaf(leaf)
     if leaf and leaf not in GENERIC_LEAVES and not non_food_path:
-        return finish(_slugify(leaf), leaf.title())
+        return finish(canonical_slug, canonical_display)
 
     if leaf and leaf not in GENERIC_LEAVES and non_food_path:
         return finish(
-            _slugify(leaf),
-            leaf.title(),
+            canonical_slug,
+            canonical_display,
             confidence=LOW_CONFIDENCE,
         )
 

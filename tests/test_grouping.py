@@ -9,6 +9,155 @@ from cheapchop.models import ProductGroup
 from .helpers import add_offer
 
 
+def test_singular_plural_type_fallbacks_collapse_to_one_family():
+    muffin_bar = semantic_spec(
+        name="Banana Muffin Bars 10 Pack 420g",
+        category_path="Bakery",
+        pack_quantity=420,
+        pack_unit="g",
+    )
+    muffins = semantic_spec(
+        name="Blueberry Muffins 4 Pack 420g",
+        category_path="Bakery",
+        pack_quantity=420,
+        pack_unit="g",
+    )
+    assert muffin_bar and muffins
+    assert muffin_bar.slug == muffins.slug == "muffin"
+    assert muffin_bar.name == muffins.name == "Muffin"
+
+
+def test_singular_plural_leaf_fallbacks_collapse_to_one_family():
+    coles_softener = semantic_spec(
+        name="Fabric Softener Concentrate Sandalwood",
+        category_path="Cleaning & Laundry > Laundry > Fabric Softener",
+        pack_quantity=1,
+        pack_unit="L",
+    )
+    iga_softener = semantic_spec(
+        name="Comfort Fabric Conditioner Paris",
+        category_path="Grocery > Household > Laundry > Fabric Softeners",
+        pack_quantity=1,
+        pack_unit="L",
+    )
+    aldi_melon = semantic_spec(
+        name="Golden Melon each",
+        category_path="Fruits Vegetables > Fresh Fruits",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    coles_melon = semantic_spec(
+        name="Rockmelon Whole",
+        category_path="Fruit & Vegetables > Fruit > Melons",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    iga_toothbrush = semantic_spec(
+        name="Colgate Toothbrush 360 Degrees Soft",
+        category_path="Grocery > Health and Beauty > Dental Care > Tooth Brushes",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    coles_toothbrush = semantic_spec(
+        name="Zig Zag Value Pack Soft Toothbrush",
+        category_path="Health & Beauty > Dental Care > Toothbrushes",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    assert coles_softener and iga_softener
+    assert coles_softener.slug == iga_softener.slug == "fabric-softener"
+    assert coles_softener.name == iga_softener.name == "Fabric Softener"
+    assert aldi_melon and coles_melon
+    assert aldi_melon.slug == coles_melon.slug == "melon"
+    assert iga_toothbrush and coles_toothbrush
+    assert iga_toothbrush.slug == coles_toothbrush.slug == "toothbrush"
+    assert iga_toothbrush.name == coles_toothbrush.name == "Toothbrush"
+
+
+def test_fish_cakes_and_rolls_stay_out_of_bakery_families():
+    cake = semantic_spec(
+        name="Chocolate Mud Cake 600g",
+        category_path="Bakery",
+        pack_quantity=600,
+        pack_unit="g",
+    )
+    fish_cakes = semantic_spec(
+        name="Fish Cakes 290g/ 2pk",
+        category_path="Meat Seafood",
+        pack_quantity=290,
+        pack_unit="g",
+    )
+    coles_fish_cakes = semantic_spec(
+        name="Frozen Crunchy Crumb Fish Cakes 6 Pack",
+        category_path="Frozen > Frozen Fish & Seafood > Fish Fingers & Cakes",
+        pack_quantity=300,
+        pack_unit="g",
+    )
+    spring_roll = semantic_spec(
+        name="Pandaroo Ingredients Rice Paper Spring Roll",
+        category_path="Grocery > Pantry > International Foods > Asian and Thai",
+        pack_quantity=150,
+        pack_unit="g",
+    )
+    fruit_rolls = semantic_spec(
+        name="Fruit Rolls 6 Pack 94g",
+        category_path="Pantry",
+        pack_quantity=94,
+        pack_unit="g",
+    )
+    bread_rolls = semantic_spec(
+        name="Community Co Pane Di Casa Mini Plain",
+        category_path="Grocery > Bakery > Fresh, and In-Store Bakery > Rolls",
+        pack_quantity=310,
+        pack_unit="g",
+    )
+    assert cake and cake.slug == "cake"
+    assert fish_cakes and coles_fish_cakes
+    assert fish_cakes.slug == coles_fish_cakes.slug == "fish-cakes"
+    assert spring_roll and spring_roll.slug == "spring-rolls"
+    assert fruit_rolls and fruit_rolls.slug == "fruit-rolls"
+    assert bread_rolls and bread_rolls.slug == "bread-rolls"
+
+
+def test_fallback_families_reuse_established_plural_slugs():
+    cases = [
+        (
+            ("Wheat Biscuits Value Pack 1.12kg", "Pantry > Cereals Muesli", 1120, "g"),
+            ("Monte Carlo Cream Biscuits 250g", "Pantry > Biscuit Cookies", 250, "g"),
+            "biscuits",
+        ),
+        (
+            ("White Cocktail Onions 150g", "Pantry > Canned Food", 150, "g"),
+            ("Brown Onions 1kg", "Fruits Vegetables", 1000, "g"),
+            "onions",
+        ),
+        (
+            ("Baby Cucumbers 680g", "Pantry > Canned Food", 680, "g"),
+            ("Lebanese Cucumbers 600g", "Fruits Vegetables > Fresh Vegetables", 600, "g"),
+            "cucumbers",
+        ),
+        (
+            ("Mixed Nuts Roasted & Salted 1kg", "Pantry", 1000, "g"),
+            ("Natural Walnuts 500g", "Pantry > Dried Fruits Nuts Jerky", 500, "g"),
+            "nuts",
+        ),
+        (
+            ("Sausage Selection Pack", "Meat & Seafood > Bbq, Sausages & Burgers > Sausages", 1, "kg"),
+            ("Pork Sausages 500g", "Meat Seafood", 500, "g"),
+            "sausages",
+        ),
+    ]
+    for left, right, expected in cases:
+        left_spec = semantic_spec(
+            name=left[0], category_path=left[1], pack_quantity=left[2], pack_unit=left[3]
+        )
+        right_spec = semantic_spec(
+            name=right[0], category_path=right[1], pack_quantity=right[2], pack_unit=right[3]
+        )
+        assert left_spec and right_spec
+        assert left_spec.slug == right_spec.slug == expected
+
+
 def test_semantic_spec_groups_yoghurt_variants_without_false_equivalence():
     greek_1kg = semantic_spec(
         name="Greek Style Natural Yogurt 1kg",
