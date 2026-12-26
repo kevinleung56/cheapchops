@@ -165,6 +165,69 @@ class SkuMatch(Base):
     )
 
 
+class ProductGroup(Base):
+    __tablename__ = "product_groups"
+    __table_args__ = (
+        CheckConstraint(
+            "default_unit IN ('kg', 'L', 'each')", name="ck_product_group_default_unit"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
+    slug: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    name: Mapped[str] = mapped_column(String(240), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False, default="other")
+    default_unit: Mapped[str] = mapped_column(String(16), nullable=False, default="each")
+    search_terms: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    attributes: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="auto")
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class ProductGroupMembership(Base):
+    __tablename__ = "product_group_memberships"
+    __table_args__ = (
+        UniqueConstraint("group_id", "retailer_sku_id", name="uq_group_sku"),
+        CheckConstraint(
+            "base_quantity IS NULL OR base_quantity > 0", name="ck_membership_base_positive"
+        ),
+        CheckConstraint(
+            "base_unit IS NULL OR base_unit IN ('kg', 'L', 'each')",
+            name="ck_membership_base_unit",
+        ),
+        CheckConstraint(
+            "confidence >= 0 AND confidence <= 1", name="ck_membership_confidence"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("product_groups.id"), nullable=False, index=True
+    )
+    retailer_sku_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("retailer_skus.id"), nullable=False, index=True
+    )
+    base_quantity: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    base_unit: Mapped[str | None] = mapped_column(String(16))
+    confidence: Mapped[Decimal] = mapped_column(Numeric(5, 4), nullable=False, default=Decimal("0.8000"))
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="auto")
+    is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    notes: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
 class IngestionRun(Base):
     __tablename__ = "ingestion_runs"
 

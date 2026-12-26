@@ -43,6 +43,8 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 "current_prices",
                 "source_health",
                 "source_schedules",
+                "product_groups",
+                "product_group_memberships",
                 "raw_documents",
             } <= tables
             indexes = {

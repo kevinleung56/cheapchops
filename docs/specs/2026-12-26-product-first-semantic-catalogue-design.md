@@ -1,8 +1,8 @@
 # Product-first catalogue with semantic grouping — direction
 
 - **Date:** 2026-12-26
-- **Status:** direction agreed in discussion; detailed design and implementation plan are still to be written
-- **Supersedes in part:** `docs/specs/2026-12-25-cheapchop-catalogue-design.md` — specifically the demand-driven canonical-item assumptions in sections 2 and 3 where they conflict. The deployed system still implements the v1 canonical-first design until this pivot is designed and migrated.
+- **Status:** direction agreed; first implementation pass completed 2026-12-26 (deterministic grouping, ALDI link discovery, groups/products API and PWA)
+- **Supersedes in part:** `docs/specs/2026-12-25-cheapchop-catalogue-design.md` — specifically the demand-driven canonical-item assumptions in sections 2 and 3 where they conflict.
 
 ## Why this pivot
 
@@ -62,15 +62,26 @@ Separate three concerns that are currently mixed in one adapter run:
 
 As of 2026-12-26 the deployed Oracle Always Free stack still runs the v1 canonical-first model: 24 canonical items, confirmed mappings in `config/mappings.yml`, and an adaptive scheduler for ingestion. No schema or API changes for semantic grouping have been made yet.
 
-## Open questions / next decisions
+## First implementation pass (2026-12-26)
 
-- Pilot ALDI dairy/yoghurt: how to discover more than the first 30 tiles (pagination/subcategories), what products/attributes we get, and how well automatic grouping performs.
-- Grouping engine: rules + GTIN first, semantic/LLM classifier as assist? Which model, cost, runtime, and how are confidence thresholds set?
-- Price history policy for a broad product catalogue (latest-only vs change-only vs retention windows).
-- How existing canonical items/sku matches migrate; whether to keep groups hierarchical and editable.
-- PWA/API UX: search across products and groups, category browsing, group detail with pack variants, “similar” vs “cheapest equivalent” presentation.
-- Maintenance: inactive product/SKU retirement, pack-size changes, approximate-weight flags, group correction workflow, backups/retention.
+Chosen defaults now in code, schema migration `b4e8c2a1d9f0`:
 
-## Immediate next step
+- **Discovery:** `AldiAdapter` follows category links discovered on fetched category pages (`follow_links: true` in `config/sources.yml`) — same-aisle subcategories and `?page=N` pagination, bounded to 6 pages per category and 120 requests per run. No `/results` or search; still polite 1.5 s request spacing and no challenge bypass. Coles remains `/on-special` + mapped product pages.
+- **Schema:** `product_groups` (slug, name, category, default_unit, search_terms, attributes, source, active) and `product_group_memberships` (group, retailer SKU, base quantity/unit, confidence, source, primary/active, notes). `retailer_skus` remain primary; existing `canonical_items`/`sku_matches` are kept for backward compatibility.
+- **Grouping engine (first pass):** deterministic rules over title, brand, ALDI category path and pack size (`catalogue/grouping.py`). Known product types with a category get confidence `0.80`; uncertain/fallback groups get `0.65`; confirmed canonical mappings create curated groups at `1.00` and preserve their members. Rebuild runs after every live ingestion/replay and via `cheapchop groups rebuild`; grouping makes no retailer requests.
+- **Comparable threshold:** `COMPARABLE_CONFIDENCE = 0.75`. Members at/above threshold form `offers` and can be `cheapest`; members below are returned only in `similar` and never ranked as equivalent. Pack variants in a group compare by normalised unit price.
+- **API/PWA:** `GET /v1/groups`, `GET /v1/groups/{slug}/prices`, `GET /v1/products` (search), enriched `GET /v1/products/{public_id}`; legacy `/v1/items` and `/v1/compare` remain (compare falls back to group offers). PWA catalogue lists groups with inline cheapest prices, searches retailer products live, and separates “Comparable offers” from “Similar products”.
+- **History:** first pass writes observations/current prices as before for all ingested products; narrower history retention/tiering is still open.
 
-Run a bounded ALDI exploration/pilot for dairy/yoghurt discovery and semantic grouping before committing to a schema migration or rewriting the pipeline. This document captures the agreed direction; a detailed technical design and plan should follow the pilot.
+## Open questions remaining after first pass
+
+- GTIN-based cross-retailer linking and semantic/LLM grouping assistance for types not covered by rules.
+- Price-history policy/tiering for the broader catalogue (latest-only vs change-only vs retention windows).
+- Group correction workflow/UI, hierarchy, and whether to retire legacy canonical item management entirely.
+- Maintenance: inactive product/SKU retirement and review of approximate-weight mappings.
+- Broader Coles discovery (constrained by challenge/robots) and Woolworths/IGA adapters.
+- Backups/retention for the growing raw snapshot store.
+
+## Original immediate next step (completed)
+
+The bounded ALDI dairy/yoghurt exploration confirmed 30 tiles per page across subcategory and `?page=N` pages; that led directly to the first implementation pass above.

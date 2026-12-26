@@ -4,7 +4,7 @@ This file is the entry point for anyone (human or agent) working in this repo. K
 
 ## What this is
 
-cheapchop is a catalogue-first grocery price data layer for Australia (personal, non-commercial) plus an installable PWA. It ingests retailer product/pricing pages and manual entries into PostgreSQL, records provenance/freshness, normalises pack sizes and serves a read-only API + PWA.
+cheapchop is a product-first grocery price catalogue for Australia (personal, non-commercial) plus an installable PWA. Retailer products are stored and searchable without pre-creating canonical items; deterministic semantic grouping is layered over them with confidence. It ingests retailer product/pricing pages and manual entries into PostgreSQL, records provenance/freshness, normalises pack sizes and serves a read-only API + PWA.
 
 - **Repo:** https://github.com/kevinleung56/cheapchops (public; keep secrets/raw snapshots/personal paths out)
 - **Stack:** Python 3.12, FastAPI, SQLAlchemy 2, Alembic, psycopg 3, Pydantic v2, httpx, selectolax, Typer, pytest, PostgreSQL 16. PWA is plain HTML/CSS/JS with no build step.
@@ -22,12 +22,12 @@ cheapchop is a catalogue-first grocery price data layer for Australia (personal,
 
 ## Repo layout
 
-- `cheapchop/` — Python package: adapters (`adapters/`), ingestion runner/replay/scheduler (`ingestion/`), catalogue queries/matching/seed/mapping I/O (`catalogue/`), FastAPI app (`api/app.py`), CLI (`cli.py`), models (`models.py`), settings.
-- `web/` — PWA: `index.html`, `styles.css`, `app.js`, `config.js`, `manifest.webmanifest`, `sw.js`, icons. Served by FastAPI at `/`. Cached assets use `cheapchop-shell-v2`.
-- `migrations/` — Alembic; head is `9b7f2c4d1a6e` (adds `source_schedules`).
-- `config/` — `sources.yml` (adapter + schedule config), `seed/canonical_items.yml` (24 canonical items), `mappings.yml` (versioned confirmed mappings: 15 active — 6 ALDI + 9 Coles), `manual_prices.yml`.
+- `cheapchop/` — Python package: adapters (`adapters/`), ingestion runner/replay/scheduler (`ingestion/`), catalogue queries/grouping/seed/matching/mapping I/O (`catalogue/`), FastAPI app (`api/app.py`), CLI (`cli.py`), models (`models.py`), settings.
+- `web/` — PWA: `index.html`, `styles.css`, `app.js`, `config.js`, `manifest.webmanifest`, `sw.js`, icons. Served by FastAPI at `/`. Catalogue shows derived product groups with inline cheapest prices plus live retailer-product search. Cached assets use `cheapchop-shell-v2` and API cache `cheapchop-api-v1`.
+- `migrations/` — Alembic; head is `b4e8c2a1d9f0` (adds `product_groups` + `product_group_memberships`).
+- `config/` — `sources.yml` (adapter + schedule config), `seed/canonical_items.yml` (legacy 24 canonical items), `mappings.yml` (versioned confirmed mappings: 15 active — 6 ALDI + 9 Coles), `manual_prices.yml`.
 - `deploy/Caddyfile`, `docker-compose.prod.yml`, `Dockerfile`, `.dockerignore`, `fly.toml` (optional template).
-- `tests/` — 98 offline tests (unit, fixtures, runner/replay/scheduler, API, web, migrations). Requires Postgres 16.
+- `tests/` — 110 offline tests (unit, fixtures, grouping, runner/replay/scheduler, API, web, migrations). Requires Postgres 16.
 - `docs/specs/` — design docs. `docs/plans/` — implementation plans. `docs/hosting-options.md` — hosting research. `docs/phase0-report.md` — live Coles/ALDI access probes.
 
 ## Commands
@@ -45,6 +45,9 @@ node --check web/app.js && node --check web/sw.js
 .venv/bin/cheapchop match add --item <slug> --retailer <retailer> --sku <sku> --base-quantity <qty> --base-unit <kg|L|each> [--notes ...]
 .venv/bin/cheapchop match list --item <slug> --json
 .venv/bin/cheapchop skus list --retailer <retailer> [--unmapped] [--json]
+.venv/bin/cheapchop groups rebuild
+.venv/bin/cheapchop groups list [--q ...] [--category ...] [--json]
+.venv/bin/cheapchop groups show <slug> [--json]
 
 # Ingestion
 .venv/bin/cheapchop ingest run --source <aldi|coles|manual> [--dry-run]  # forced full plan
@@ -59,37 +62,39 @@ cd /opt/cheapchops && docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml exec -T api cheapchop db upgrade
 docker compose -f docker-compose.prod.yml exec -T api cheapchop seed load
 docker compose -f docker-compose.prod.yml exec -T api cheapchop mappings import
+docker compose -f docker-compose.prod.yml exec -T api cheapchop groups rebuild
 docker compose -f docker-compose.prod.yml exec -T api cheapchop ingest tick --source all
 ```
 
 ## Current architecture and invariants
 
-- **Canonical-first (v1, deployed):** canonical items → confirmed `sku_matches` → `retailer_skus` → `price_observations` → `current_prices`. The PWA/API only show canonical items and their confirmed mapped offers.
+- **Product-first (implemented):** `retailer_skus` are primary searchable products; every ingested product is stored/searchable without canonical setup. `product_groups` + `product_group_memberships` are a derived overlay with confidence/facets; grouping rebuild runs automatically after every live ingestion/replay and via `cheapchop groups rebuild`.
+- **Confidence:** deterministic title/category/pack-size rules (`catalogue/grouping.py`) assign `0.80` to known product types with a category, `0.65` to uncertain matches, and `1.00` to existing confirmed canonical mappings (curated groups). Membership threshold `COMPARABLE_CONFIDENCE = 0.75`: offers at/above threshold participate in comparable price rankings; lower-confidence offers are returned only as `similar`, never as cheapest/equivalent. `canonical_items`/`sku_matches` and `/v1/items` remain for backward compatibility and curated mappings. LLM/GTIN-assisted grouping and price-history tiering remain future work.
 - **Money:** integer cents; unit price normalised per canonical base unit (`kg`, `L`, `each`). Never floats for money.
-- **Freshness:** automated offers fresh for source window (36h default) from `last_checked_at`; manual offers fresh through `valid_until` otherwise `observed_at + 14 days`; unchanged re-import never extends freshness. Promotions without source end date expire Tuesday 23:59 Sydney. Stale/expired offers stay visible in item details but are excluded from comparisons/plans.
+- **Freshness:** automated offers fresh for source window (36h default) from `last_checked_at`; manual offers fresh through `valid_until` otherwise `observed_at + 14 days`; unchanged re-import never extends freshness. Promotions without source end date expire Tuesday 23:59 Sydney. Stale/expired offers stay visible in group details but are excluded from comparisons/plans.
 - **Provenance:** raw snapshots under `data/raw/` (local, gitignored; `/data/raw` volume in prod) + DB references; replay uses `supersedes_observation_id` and never extends freshness.
-- **Mappings:** only confirmed mappings make prices appear. Pack-size change suspends mapping (`pack_size_changed`). `config/mappings.yml` is the portable record; re-export after CLI changes and commit it. Approximate-weight products are flagged in mapping notes (e.g. Kent pumpkin, yellow nectarines).
+- **Mappings:** confirmed mappings become curated high-confidence group memberships. Pack-size change suspends mapping (`pack_size_changed`); the product remains searchable and may still join an auto group. `config/mappings.yml` is the portable record; re-export after CLI changes and commit it. Approximate-weight products are flagged in mapping notes (e.g. Kent pumpkin, yellow nectarines).
+- **ALDI discovery:** `sources.yml` roots major aisles with `follow_links: true`; within one run the adapter follows same-aisle subcategory links and `?page=N` pagination discovered on category pages, bounded by `max_category_pages: 6` and `max_requests: 120` (no `/results` or search). Coles remains `/on-special` + mapped product pages.
 - **Scheduler:** `ingest tick` is persisted in `source_schedules`. ALDI/manual use interval mode (~720 min) with failure backoff. Coles uses adaptive mode: at most one robots-allowed request per due event, discovery every 12h, mapped product refresh after 24h, minimum 60m spacing, challenge → `blocked` + persisted cooldown 4h→12h→24h→48h (jitter, cap), step down one tier per success. Never retry in a burst.
 - **Source/risk posture:** personal use; honest UA; polite throttling; **no challenge/CAPTCHA/login/paywall bypass**, no headless browser. Coles `/search/` and ALDI `/results` are robots-disallowed and search remains disabled. A challenge is a recorded failed source run, not something to defeat. Public/commercial use needs licensed/official data or consent.
 - **PWA auth:** if `CHEAPCHOP_API_TOKEN` is set, `/v1/*` requires `Authorization: Bearer <token>` (`/health` and static shell are open). `serve` refuses non-loopback without a token. PWA stores the token in browser localStorage and clears the API cache when token changes. `web/config.js` has `apiBase` only; optional `CHEAPCHOP_CORS_ORIGINS` for split hosting.
-- **Provenance/API:** `/v1/sources` returns source health + `latest_run` + `schedule`; `/v1/items` has `mapped_offer_count`; `/v1/items/{slug}/prices`, `/v1/compare`, `/v1/products/{public_id}`. See the API table in `README.md`.
+- **Provenance/API:** `/v1/sources` returns source health + `latest_run` + `schedule`; `/v1/groups` (q/category/limit/offset) lists derived groups with inline cheapest comparable offer; `/v1/groups/{slug}/prices` returns `offers`, `similar` and `cheapest`; `/v1/products` searches retailer products and `/v1/products/{public_id}` returns one product with group info; `/v1/items`, `/v1/items/{slug}/prices` and `/v1/compare` remain (compare falls back to group offers and excludes low-confidence similar offers). See the API table in `README.md`.
+- **PWA:** catalogue lists product groups with inline cheapest prices and category/search filters; search also queries `/v1/products` for matching retailer products; group sheets show comparable offers plus a separate "Similar products" section; existing list/compare planner uses group slugs. Static data caches remain `cheapchop-shell-v2` / `cheapchop-api-v1`.
 - **Tests:** tests run offline (no live retailer calls). Add/adjust tests for behaviour changes; run full suite before pushing. Commit/push to `main` (repo is public).
 
-## Agreed design direction — product-first catalogue with semantic grouping (not yet implemented)
+## Agreed design direction — product-first catalogue with semantic grouping (implemented first pass)
 
-Triggered by a yoghurt search: the live catalogue showed one unpriced canonical “Greek yoghurt” while ALDI sells many yoghurts. The current 24-item canonical list and manual mappings are a bottleneck for a broader “search groceries, compare prices” product.
+Triggered by a yoghurt search: the live catalogue showed one unpriced canonical “Greek yoghurt” while ALDI sells many yoghurts. Full detail: `docs/specs/2026-12-26-product-first-semantic-catalogue-design.md`.
 
-Agreed direction (full detail: `docs/specs/2026-12-26-product-first-semantic-catalogue-design.md`):
+First pass implemented 2026-12-26:
 
-- **Retailer products are primary.** Every discoverable product can be stored/searched without pre-creating a canonical item.
-- **Semantic grouping is an overlay:** categories/hierarchy, product groups (e.g. plain Greek yoghurt), facets (brand, flavour, fat, protein, organic, pack size). Pack sizes remain separate products inside a group, compared by unit price.
-- **Grouping confidence matters:** GTIN + deterministic attributes + semantic/LLM suggestions; high-confidence = eligible for “cheapest equivalent”; low-confidence = “similar products” only; user corrections override. No false equivalence.
-- **Pipeline split:** broad low-frequency discovery → lightweight product inventory + latest prices; narrow adaptive refresh for grouped/tracked products → full history; derived grouping pass (must not increase retailer request volume). Keep current no-bypass/Coles adaptive scheduler rules.
-- **Source reality:** ALDI deeper discovery needs subcategory/pagination investigation; Coles remains limited to `/on-special` + seeded product URLs (no full-catalogue source without official/licensed access); Woolworths/IGA future.
-- **Open questions:** grouping engine/model/cost, confidence thresholds, price-history policy for broad catalogue (latest-only vs change-only vs retention), migration from `canonical_items`/`sku_matches` to groups/memberships, API/PWA UX.
-- **Immediate next step:** bounded ALDI dairy/yoghurt discovery + semantic grouping pilot before any schema/API rewrite.
+- Retailer products are primary and searchable via `/v1/products` and PWA product search; no canonical pre-creation required.
+- Derived groups (`product_groups`) + memberships (`product_group_memberships`) with category, search terms, attributes and confidence; pack variants compare by unit price.
+- High-confidence comparable offers vs low-confidence “similar only” offers; curated canonical mappings preserved at confidence 1.0.
+- ALDI category-page link discovery for same-aisle subcategories and pagination (bounded, polite).
+- Still future: LLM/semantic grouping assist, GTIN-based cross-retailer linking, price-history tiering/retention, group correction UI, broader Coles discovery, Woolworths/IGA.
 
-The old v1 design is in `docs/specs/2026-12-25-cheapchop-catalogue-design.md`; the adaptive scheduler design is in `docs/specs/2026-12-26-adaptive-ingestion-scheduler-design.md`. The deployed system still implements v1 canonical-first until this pivot is designed and migrated.
+The old v1 design is in `docs/specs/2026-12-25-cheapchop-catalogue-design.md`; the adaptive scheduler design is in `docs/specs/2026-12-26-adaptive-ingestion-scheduler-design.md`.
 
 ## Working agreements
 

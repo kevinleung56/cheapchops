@@ -13,6 +13,7 @@ import yaml
 from sqlalchemy import select
 
 from cheapchop.adapters import AldiAdapter, ColesAdapter, ManualAdapter
+from cheapchop.catalogue.grouping import rebuild_groups
 from cheapchop.catalogue.mapping_io import (
     MappingImportSummary,
     import_mappings,
@@ -20,7 +21,9 @@ from cheapchop.catalogue.mapping_io import (
 )
 from cheapchop.catalogue.matching import list_matches, upsert_match
 from cheapchop.catalogue.queries import (
+    get_group_prices,
     get_item_prices,
+    list_groups,
     search_products,
 )
 from cheapchop.catalogue.seed import load_seed
@@ -35,6 +38,7 @@ db_app = typer.Typer(help="Database migrations")
 seed_app = typer.Typer(help="Seed reference data")
 ingest_app = typer.Typer(help="Run or replay ingestion")
 products_app = typer.Typer(help="Browse ingested retailer products")
+groups_app = typer.Typer(help="Inspect derived product groups")
 skus_app = typer.Typer(help="Inspect retailer SKUs")
 match_app = typer.Typer(help="Confirm canonical item mappings")
 mappings_app = typer.Typer(help="Import or export versioned confirmed mappings")
@@ -46,6 +50,7 @@ for name, sub in [
     ("seed", seed_app),
     ("ingest", ingest_app),
     ("products", products_app),
+    ("groups", groups_app),
     ("skus", skus_app),
     ("match", match_app),
     ("mappings", mappings_app),
@@ -339,6 +344,144 @@ def products_search(
         source = (sku.attributes or {}).get("last_request_key") or "unknown source"
         typer.echo(
             f"{sku.public_id}  {sku.name}  [{sku.size_text or 'size?'}]  ({source})"
+        )
+
+
+@groups_app.command("rebuild")
+def groups_rebuild() -> None:
+    """Rebuild automatic product groups and curated group memberships."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    with factory() as session:
+        summary = rebuild_groups(session)
+        session.commit()
+    typer.echo(
+        f"Groups rebuilt: {summary.groups_created} created, {summary.groups_updated} updated, "
+        f"{summary.memberships_created} memberships created, "
+        f"{summary.memberships_updated} updated."
+    )
+
+
+@groups_app.command("list")
+def groups_list(
+    q: str | None = typer.Option(None, "--q", help="Search name/slug/terms"),
+    category: str | None = typer.Option(None, "--category"),
+    limit: int = typer.Option(100, "--limit", min=1, max=500),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """List derived product groups with comparable counts."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    with factory() as session:
+        groups = list_groups(session, q=q, category=category, settings=settings)
+    rows = groups[:limit]
+    payload = [
+        {
+            "slug": group.slug,
+            "name": group.name,
+            "category": group.category,
+            "default_unit": group.default_unit,
+            "source": group.source,
+            "comparable": group.comparable,
+            "offer_count": group.offer_count,
+            "fresh_offer_count": group.fresh_offer_count,
+            "similar_count": group.similar_count,
+            "cheapest": (
+                {
+                    "retailer_id": group.cheapest.retailer_id,
+                    "price_cents": group.cheapest.price_cents,
+                    "unit_price_cents": group.cheapest.unit_price_cents,
+                    "base_unit": group.cheapest.base_unit,
+                    "name": group.cheapest.name,
+                }
+                if group.cheapest
+                else None
+            ),
+        }
+        for group in rows
+    ]
+    if json_output:
+        _echo_json(payload)
+        return
+    if not payload:
+        typer.echo("No groups found. Run `cheapchop groups rebuild` after ingestion.")
+    for row in payload:
+        cheapest = row["cheapest"]
+        price = (
+            f"${cheapest['price_cents'] / 100:.2f} (${cheapest['unit_price_cents'] / 100:.2f}/"
+            f"{cheapest['base_unit']} {cheapest['retailer_id']})"
+            if cheapest
+            else ("similar only" if row["similar_count"] else "no offers")
+        )
+        typer.echo(
+            f"{row['slug']:<42} {row['category']:<8} {row['source']:<8} "
+            f"{row['fresh_offer_count']}/{row['offer_count']} fresh  {price}"
+        )
+
+
+@groups_app.command("show")
+def groups_show(
+    slug: str = typer.Argument(...),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show comparable and lower-confidence offers for a group."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    with factory() as session:
+        result = get_group_prices(session, slug, settings=settings)
+    if result is None:
+        typer.echo(f"Group not found: {slug}", err=True)
+        raise typer.Exit(1)
+    if json_output:
+        _echo_json(
+            {
+                "group": {
+                    "slug": result.group.slug,
+                    "name": result.group.name,
+                    "category": result.group.category,
+                    "default_unit": result.group.default_unit,
+                    "offer_count": result.group.offer_count,
+                    "fresh_offer_count": result.group.fresh_offer_count,
+                    "similar_count": result.group.similar_count,
+                    "comparable": result.group.comparable,
+                },
+                "offers": [
+                    {
+                        "retailer_id": offer.retailer_id,
+                        "name": offer.name,
+                        "price_cents": offer.price_cents,
+                        "unit_price_cents": offer.unit_price_cents,
+                        "base_unit": offer.base_unit,
+                        "freshness": offer.freshness,
+                        "confidence": offer.confidence,
+                    }
+                    for offer in result.offers
+                ],
+                "similar": [
+                    {
+                        "retailer_id": offer.retailer_id,
+                        "name": offer.name,
+                        "price_cents": offer.price_cents,
+                        "unit_price_cents": offer.unit_price_cents,
+                        "base_unit": offer.base_unit,
+                        "freshness": offer.freshness,
+                        "confidence": offer.confidence,
+                    }
+                    for offer in result.similar
+                ],
+            }
+        )
+        return
+    typer.echo(
+        f"{result.group.name} ({result.group.slug}) — per {result.group.default_unit} · "
+        f"{result.group.fresh_offer_count} fresh of {result.group.offer_count} comparable"
+    )
+    for offer in [*result.offers, *result.similar]:
+        tag = "" if offer.confidence is None or offer.confidence >= 0.75 else " [similar]"
+        typer.echo(
+            f"  {offer.retailer_id:<10} ${offer.price_cents / 100:>7.2f}  "
+            f"${offer.unit_price_cents / 100:>7.2f}/{offer.base_unit}  "
+            f"{offer.freshness:<10} {offer.name}{tag}"
         )
 
 

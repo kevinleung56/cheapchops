@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 from selectolax.lexbor import LexborHTMLParser
 
@@ -100,8 +100,32 @@ def _normalise_words(text: str) -> set[str]:
 
 
 def _category_slug(url: str) -> str | None:
-    match = re.search(r"/products/([^/]+)/", urlparse(url).path)
+    # Top-level: /products/fruits-vegetables/k/950000000
+    # Subcategory: /products/dairy-eggs-fridge/yogurt/k/1111111164
+    match = re.search(r"/products/(?:[^/]+/)*?([^/]+)/k/", urlparse(url).path)
     return match.group(1) if match else None
+
+
+def _add_page(url: str, page: int) -> str:
+    if page <= 1:
+        return url
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "page"]
+    query.append(("page", str(page)))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def _category_path(url: str) -> str | None:
+    parsed = urlparse(url)
+    marker = "/products/"
+    if marker not in parsed.path:
+        return None
+    segments = [segment for segment in parsed.path.split(marker, 1)[1].split("/") if segment]
+    if "k" in segments:
+        segments = segments[: segments.index("k")]
+    if not segments:
+        return None
+    return " > ".join(segment.replace("-", " ").title() for segment in segments)
 
 
 def _validate_category_page(tree: LexborHTMLParser, response: RawResponse, request: FetchRequest) -> None:
@@ -141,6 +165,76 @@ class AldiAdapter(SourceAdapter):
         self.base_url = str(self.config.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
         self.store_context = str(self.config.get("store_context") or "catalogue")
         self.store_id = self.config.get("store_id")
+        self.follow_links = bool(self.config.get("follow_links"))
+        self.max_category_pages = max(1, int(self.config.get("max_category_pages") or 1))
+
+    def _category_follow_ups(
+        self, response: RawResponse, request: FetchRequest
+    ) -> list[FetchRequest]:
+        if not self.follow_links or request.kind != "category":
+            return []
+        page_url = response.url or request.url
+        page = urlparse(page_url)
+        origin = _origin(page_url)
+        root = page.path.split("/")
+        # /products/<aisle>/k/<id> or /products/<aisle>/<subcategory>/k/<id>
+        if "products" not in root:
+            return []
+        start = root.index("products") + 1
+        if start >= len(root):
+            return []
+        aisle = root[start]
+        tree = LexborHTMLParser(response.text)
+        found: list[FetchRequest] = []
+        seen: set[str] = set()
+        for anchor in tree.css("a[href]"):
+            href = anchor.attributes.get("href")
+            if not href:
+                continue
+            absolute = urljoin(page_url, href)
+            parsed = urlparse(absolute)
+            if _origin(absolute) != origin:
+                continue
+            segments = [part for part in parsed.path.split("/") if part]
+            if "products" not in segments:
+                continue
+            idx = segments.index("products")
+            tail = segments[idx + 1 :]
+            # Only categories within this aisle, at most one subcategory deep.
+            if not tail or tail[0] != aisle or "k" not in tail:
+                continue
+            category_tail = tail[: tail.index("k")]
+            if len(category_tail) > 2:
+                continue
+            pages = parse_qsl(parsed.query, keep_blank_values=True)
+            page_number = 1
+            for key, value in pages:
+                if key == "page":
+                    try:
+                        page_number = int(value)
+                    except ValueError:
+                        page_number = 1
+            if page_number < 1 or page_number > self.max_category_pages:
+                continue
+            # Keep only the page parameter in canonical follow-up URLs.
+            query = f"page={page_number}" if page_number > 1 else ""
+            canonical = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
+            if canonical in seen:
+                continue
+            seen.add(canonical)
+            key = f"category:{parsed.path}{'?' + query if query else ''}"
+            found.append(FetchRequest(key=key, url=canonical, kind="category"))
+        return found
+
+    def follow_up_requests(
+        self, response: RawResponse, request: FetchRequest
+    ) -> list[FetchRequest]:
+        if request.kind != "category" or not self.follow_links:
+            return []
+        try:
+            return self._category_follow_ups(response, request)
+        except Exception:
+            return []
 
     def plan_requests(self, context: PlanContext) -> list[FetchRequest]:
         requests: list[FetchRequest] = []
@@ -148,17 +242,22 @@ class AldiAdapter(SourceAdapter):
             if isinstance(entry, dict):
                 path = str(entry["path"])
                 hint = entry.get("canonical_hint")
+                pages = max(1, int(entry.get("pages") or 1))
             else:
                 path = str(entry)
                 hint = None
-            requests.append(
-                FetchRequest(
-                    key=f"category:{path}",
-                    url=urljoin(self.base_url + "/", path.lstrip("/")),
-                    kind="category",
-                    canonical_hint=hint,
+                pages = 1
+            base_url = urljoin(self.base_url + "/", path.lstrip("/"))
+            for page in range(1, pages + 1):
+                key_path = path if page == 1 else f"{path}{'&' if '?' in path else '?'}page={page}"
+                requests.append(
+                    FetchRequest(
+                        key=f"category:{key_path}",
+                        url=_add_page(base_url, page),
+                        kind="category",
+                        canonical_hint=hint,
+                    )
                 )
-            )
         if self.config.get("enable_search"):
             template = str(
                 self.config.get("search_url_template") or "{base_url}/results?query={query}"
@@ -210,6 +309,7 @@ class AldiAdapter(SourceAdapter):
         if not tiles:
             raise ParseError("ALDI category page has no product tiles")
         origin = _origin(response.url or request.url)
+        category_path = _category_path(response.url or request.url)
         offers: list[SourceOffer] = []
         for tile in tiles:
             link = tile.css_first("a.product-tile__link")
@@ -263,6 +363,7 @@ class AldiAdapter(SourceAdapter):
                     availability=availability,  # type: ignore[arg-type]
                     retailer_store_id=str(self.store_id) if self.store_id else None,
                     store_context=self.store_context,  # type: ignore[arg-type]
+                    category_path=category_path,
                     product_url=product_url,
                     image_url=image_url,
                     unit_price_cents=unit_price_cents,
@@ -325,6 +426,7 @@ class AldiAdapter(SourceAdapter):
             availability="in_stock",
             retailer_store_id=str(self.store_id) if self.store_id else None,
             store_context=self.store_context,  # type: ignore[arg-type]
+            category_path=_category_path(request.url),
             product_url=product_url,
             image_url=image_url,
             unit_price_cents=unit_price_cents,

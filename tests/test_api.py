@@ -280,3 +280,73 @@ def test_unknown_item_and_product_return_error_envelope(seeded_client):
     r2 = seeded_client.get("/v1/products/coles_missing")
     assert r2.status_code == 404
     assert r2.json()["error"]["code"] == "not_found"
+
+
+def test_groups_and_product_search_endpoints(seeded_client, session_factory):
+    from cheapchop.catalogue.grouping import rebuild_groups
+
+    with session_factory() as session:
+        rebuild_groups(session)
+        session.commit()
+
+    groups = seeded_client.get("/v1/groups").json()
+    by_slug = {g["slug"]: g for g in groups["groups"]}
+    assert "truss-tomatoes" in by_slug
+    assert by_slug["truss-tomatoes"]["source"] == "curated"
+    assert by_slug["truss-tomatoes"]["comparable"] is True
+    assert by_slug["truss-tomatoes"]["offer_count"] == 3
+    assert by_slug["truss-tomatoes"]["fresh_offer_count"] == 2
+    assert by_slug["truss-tomatoes"]["cheapest"]["retailer_id"] == "aldi"
+
+    searched = seeded_client.get("/v1/groups", params={"q": "truss"}).json()
+    assert [g["slug"] for g in searched["groups"]] == ["truss-tomatoes"]
+
+    prices = seeded_client.get("/v1/groups/truss-tomatoes/prices").json()
+    assert prices["group"]["slug"] == "truss-tomatoes"
+    assert len(prices["offers"]) == 3
+    assert prices["similar"] == []
+    assert prices["cheapest"]["retailer_id"] == "aldi"
+
+    products = seeded_client.get("/v1/products", params={"q": "tom"}).json()
+    assert products["total"] == 3
+    assert all(p["group_slug"] == "truss-tomatoes" for p in products["products"])
+    assert {p["retailer_id"] for p in products["products"]} == {"aldi", "coles", "woolworths"}
+
+    detail = seeded_client.get("/v1/products/coles_tom-500").json()
+    assert detail["group_slug"] == "truss-tomatoes"
+    assert detail["category_path"] is None
+
+
+def test_group_endpoint_separates_low_confidence_similar_products(seeded_client, session_factory):
+    from cheapchop.catalogue.grouping import rebuild_groups
+
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="aldi",
+            external_sku="mystery-200g",
+            name="Mystery Item 200g",
+            price_cents=250,
+            pack_quantity=200,
+            pack_unit="g",
+            category_path="Pantry > Miscellaneous",
+        )
+        rebuild_groups(session)
+        session.commit()
+
+    prices = seeded_client.get("/v1/groups/mystery-item/prices").json()
+    assert prices["group"]["comparable"] is False
+    assert prices["group"]["similar_count"] == 1
+    assert prices["offers"] == []
+    assert prices["cheapest"] is None
+    assert len(prices["similar"]) == 1
+    assert prices["similar"][0]["confidence"] < 0.75
+
+    compared = seeded_client.get("/v1/compare", params={"items": "mystery-item"}).json()
+    assert compared["comparisons"][0]["offers"] == []
+    assert compared["comparisons"][0]["cheapest"] is None
+
+    products = seeded_client.get("/v1/products", params={"q": "mystery"}).json()
+    assert products["total"] == 1
+    assert products["products"][0]["group_slug"] == "mystery-item"
+    assert products["products"][0]["group_confidence"] < 0.75

@@ -238,3 +238,139 @@ def test_aldi_run_end_to_end_with_mock_transport(session_factory, tmp_path):
         health = session.get(SourceHealth, ("aldi", "aldi"))
         assert health is not None and health.last_status == "succeeded"
         assert session.scalar(select(func.count()).select_from(SourceHealth)) == 1
+
+
+def test_aldi_follow_up_discovers_same_aisle_subcategories_and_pages_only():
+    adapter = AldiAdapter(
+        config={
+            "base_url": BASE,
+            "follow_links": True,
+            "max_category_pages": 3,
+        }
+    )
+    request = FetchRequest(
+        key="category:/products/fruits-vegetables/k/950000000",
+        url=f"{BASE}/products/fruits-vegetables/k/950000000",
+        kind="category",
+    )
+    html = """<html><head><title>Fruits & Vegetables</title></head><body>
+      <h1>Fruits & Vegetables</h1>
+      <a href="/products/fruits-vegetables/fresh-fruits/k/1111111152">Fresh Fruits</a>
+      <a href="/products/fruits-vegetables/k/950000000?page=2">2</a>
+      <a href="/products/fruits-vegetables/k/950000000?page=99">99</a>
+      <a href="/products/dairy-eggs-fridge/yogurt/k/1111111164">Yogurt</a>
+      <a href="/products/fruits-vegetables/fresh-fruits/k/1111111152?page=2">Fresh Fruits page 2</a>
+      <a href="/results?query=mango">Search</a>
+      <a href="https://evil.example/products/fruits-vegetables/k/950000000?page=2">External</a>
+    </body></html>"""
+    response = RawResponse(
+        request=request,
+        url=request.url,
+        status_code=200,
+        content_type="text/html",
+        body=html.encode(),
+        fetched_at=FETCHED,
+    )
+    follow_ups = adapter.follow_up_requests(response, request)
+    assert {r.key for r in follow_ups} == {
+        "category:/products/fruits-vegetables/fresh-fruits/k/1111111152",
+        "category:/products/fruits-vegetables/fresh-fruits/k/1111111152?page=2",
+        "category:/products/fruits-vegetables/k/950000000?page=2",
+    }
+    assert all(r.kind == "category" for r in follow_ups)
+    assert all(r.url.startswith(BASE + "/products/fruits-vegetables/") for r in follow_ups)
+
+
+def test_aldi_follow_links_disabled_by_default():
+    adapter = AldiAdapter(config={"base_url": BASE})
+    request = FetchRequest(
+        key="category:/products/fruits-vegetables/k/950000000",
+        url=f"{BASE}/products/fruits-vegetables/k/950000000",
+        kind="category",
+    )
+    html = '<a href="/products/fruits-vegetables/k/950000000?page=2">2</a>'
+    response = RawResponse(
+        request=request,
+        url=request.url,
+        status_code=200,
+        content_type="text/html",
+        body=html.encode(),
+        fetched_at=FETCHED,
+    )
+    assert adapter.follow_up_requests(response, request) == []
+
+
+def test_aldi_run_fetches_discovered_page_and_subcategory(session_factory, tmp_path):
+    seed_path = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+    with session_factory() as session:
+        load_seed(session, seed_path)
+    root_page = (FIXTURES / "category.html").read_text().replace(
+        "</div></body>",
+        '</div><a href="/products/fruits-vegetables/k/950000000?page=2">2</a>'
+        '<a href="/products/fruits-vegetables/fresh-fruits/k/1111111152">Fresh Fruits</a></body>',
+    )
+    page_two = """<html><head><title>Fruits & Vegetables</title></head><body>
+      <h1>Fruits &amp; Vegetables</h1>
+      <div class="product-tile" title="Bananas 1kg">
+        <a class="product-tile__link" href="/product/no-brand-bananas-1kg-000000000000888888"></a>
+        <span data-test="product-tile__name">Bananas 1kg</span>
+        <span data-test="product-tile__price">$2.90</span>
+        <span data-test="product-tile__unit-of-measurement">1kg</span>
+      </div></body></html>"""
+    fresh_fruits_page = """<html><head><title>Fresh Fruits</title></head><body>
+      <h1>Fresh Fruits</h1>
+      <div class="product-tile" title="Apple 1kg">
+        <a class="product-tile__link" href="/product/no-brand-apple-1kg-000000000000999999"></a>
+        <span data-test="product-tile__name">Apple 1kg</span>
+        <span data-test="product-tile__price">$3.50</span>
+        <span data-test="product-tile__unit-of-measurement">1kg</span>
+      </div></body></html>"""
+    hits: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        hits.append(url)
+        if "fresh-fruits" in url:
+            return httpx.Response(200, text=fresh_fruits_page, headers={"content-type": "text/html"})
+        if "page=2" in url:
+            return httpx.Response(200, text=page_two, headers={"content-type": "text/html"})
+        return httpx.Response(200, text=root_page, headers={"content-type": "text/html"})
+
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        fetch_min_delay_seconds=0,
+        fetch_max_retries=0,
+        config_dir=tmp_path / "config",
+    )
+    service = IngestionService(
+        session_factory,
+        settings=settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    adapter = AldiAdapter(
+        config={
+            "base_url": BASE,
+            "category_paths": ["/products/fruits-vegetables/k/950000000"],
+            "follow_links": True,
+            "max_category_pages": 2,
+            "max_requests": 10,
+        }
+    )
+    service.register(adapter)
+    report = service.run_source("aldi")
+    assert report.status == "succeeded", report.errors
+    assert report.request_count == 3
+    assert sorted(hits) == sorted(
+        [
+            f"{BASE}/products/fruits-vegetables/k/950000000",
+            f"{BASE}/products/fruits-vegetables/k/950000000?page=2",
+            f"{BASE}/products/fruits-vegetables/fresh-fruits/k/1111111152",
+        ]
+    )
+    assert report.offer_count == 5  # 3 tiles on root, 1 on page 2, 1 on fresh fruits
+    with session_factory() as session:
+        sku = session.scalars(
+            select(RetailerSku).where(RetailerSku.external_sku == "000000000000999999")
+        ).first()
+        assert sku is not None
+        assert sku.category_path == "Fruits Vegetables > Fresh Fruits"

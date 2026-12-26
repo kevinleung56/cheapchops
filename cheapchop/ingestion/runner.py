@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm import aliased
 
+from cheapchop.catalogue.grouping import rebuild_groups
 from cheapchop.ingestion.adapters.base import (
     MappedSku,
     ParseError,
@@ -664,10 +665,33 @@ class IngestionService:
         started_at = self.clock()
 
         fetched: list[Fetched] = []
-        for index, request in enumerate(requests):
-            if index > 0 and self.settings.fetch_min_delay_seconds > 0:
+        requests = list(requests)
+        max_requests = int(
+            (self.source_configs.get(source_id) or {}).get("max_requests") or 150
+        )
+        seen_keys = {request.key for request in requests}
+        seen_urls = {request.url for request in requests}
+        index = 0
+        while index < len(requests) and len(fetched) < max_requests:
+            request = requests[index]
+            index += 1
+            if fetched and self.settings.fetch_min_delay_seconds > 0:
                 self.sleep(self.settings.fetch_min_delay_seconds)
-            fetched.append(self._fetch_one(adapter, request))
+            item = self._fetch_one(adapter, request)
+            fetched.append(item)
+            if item.response is None or item.error is not None:
+                continue
+            request_limit = int(
+                (self.source_configs.get(source_id) or {}).get("max_requests") or 150
+            )
+            for follow_up in adapter.follow_up_requests(item.response, request):
+                if len(requests) >= request_limit:
+                    break
+                if follow_up.key in seen_keys or follow_up.url in seen_urls:
+                    continue
+                seen_keys.add(follow_up.key)
+                seen_urls.add(follow_up.url)
+                requests.append(follow_up)
 
         outcomes: list[Outcome] = []
         for item in fetched:
@@ -817,6 +841,7 @@ class IngestionService:
                         stale_after_minutes=None,
                         message=message,
                     )
+            rebuild_groups(session)
             session.commit()
             run_id = run.id
 
@@ -1074,6 +1099,7 @@ class IngestionService:
                 "observations_added": added,
                 "observations_superseded": superseded,
             }
+            rebuild_groups(session)
             session.commit()
             replay_id = replay.id
 

@@ -16,15 +16,21 @@ from sqlalchemy.orm import Session, sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from cheapchop.catalogue.queries import (
+    GroupPrices,
+    GroupView,
     ItemComparison,
     ItemView,
     OfferView,
     ProductDetail,
     ProductPriceView,
+    ProductSummary,
     compare_items,
+    get_group_prices,
     get_item_prices,
     get_product,
+    list_groups,
     list_items,
+    list_products,
 )
 from cheapchop.db import create_db_engine, create_session_factory
 from cheapchop.models import IngestionRun, SourceHealth, SourceSchedule
@@ -92,6 +98,34 @@ def _offer_json(offer: OfferView) -> dict[str, Any]:
         "is_stale": offer.is_stale,
         "raw_document_id": str(offer.raw_document_id) if offer.raw_document_id else None,
         "run_id": str(offer.run_id) if offer.run_id else None,
+        "confidence": _float(offer.confidence),
+    }
+
+
+def _group_json(group: GroupView) -> dict[str, Any]:
+    return {
+        "slug": group.slug,
+        "name": group.name,
+        "category": group.category,
+        "default_unit": group.default_unit,
+        "search_terms": group.search_terms,
+        "source": group.source,
+        "active": group.active,
+        "attributes": group.attributes,
+        "offer_count": group.offer_count,
+        "fresh_offer_count": group.fresh_offer_count,
+        "similar_count": group.similar_count,
+        "comparable": group.comparable,
+        "cheapest": _offer_json(group.cheapest) if group.cheapest else None,
+    }
+
+
+def _group_prices_json(result: GroupPrices) -> dict[str, Any]:
+    return {
+        "group": _group_json(result.group),
+        "offers": [_offer_json(o) for o in result.offers],
+        "similar": [_offer_json(o) for o in result.similar],
+        "cheapest": _offer_json(result.cheapest) if result.cheapest else None,
     }
 
 
@@ -146,6 +180,31 @@ def _product_json(product: ProductDetail) -> dict[str, Any]:
         "active": product.active,
         "unit_price_cents": _float(product.unit_price_cents),
         "unit_price_measure": product.unit_price_measure,
+        "category_path": product.category_path,
+        "group_slug": product.group_slug,
+        "group_name": product.group_name,
+        "group_confidence": _float(product.group_confidence),
+        "current": _product_price_json(product.current) if product.current else None,
+    }
+
+
+def _product_summary_json(product: ProductSummary) -> dict[str, Any]:
+    return {
+        "public_id": product.public_id,
+        "retailer_id": product.retailer_id,
+        "retailer_name": product.retailer_name,
+        "external_sku": product.external_sku,
+        "name": product.name,
+        "brand": product.brand,
+        "size_text": product.size_text,
+        "pack_quantity": _float(product.pack_quantity),
+        "pack_unit": product.pack_unit,
+        "product_url": product.product_url,
+        "image_url": product.image_url,
+        "category_path": product.category_path,
+        "group_slug": product.group_slug,
+        "group_name": product.group_name,
+        "group_confidence": _float(product.group_confidence),
         "current": _product_price_json(product.current) if product.current else None,
     }
 
@@ -389,6 +448,68 @@ def create_app(
         return {
             "include_stale": include_stale,
             "comparisons": [_comparison_json(r) for r in results],
+        }
+
+    @app.get("/v1/groups")
+    def groups(
+        request: Request,
+        category: str | None = None,
+        q: str | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        all_groups = list_groups(
+            session,
+            q=q,
+            category=category,
+            settings=request.app.state.settings,
+        )
+        page = all_groups[offset : offset + limit]
+        return {
+            "groups": [_group_json(g) for g in page],
+            "count": len(page),
+            "total": len(all_groups),
+        }
+
+    @app.get("/v1/groups/{slug}/prices")
+    def group_prices(
+        slug: str,
+        request: Request,
+        location_id: UUID | None = None,
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        result = get_group_prices(
+            session,
+            slug,
+            location_id=location_id,
+            settings=request.app.state.settings,
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"group not found: {slug}")
+        return _group_prices_json(result)
+
+    @app.get("/v1/products")
+    def products(
+        request: Request,
+        q: str | None = None,
+        retailer: str | None = None,
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        rows, total = list_products(
+            session,
+            q=q,
+            retailer_id=retailer,
+            limit=limit,
+            offset=offset,
+            settings=request.app.state.settings,
+        )
+        return {
+            "products": [_product_summary_json(p) for p in rows],
+            "count": len(rows),
+            "total": total,
         }
 
     @app.get("/v1/products/{public_id}")

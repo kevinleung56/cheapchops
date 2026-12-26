@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+from decimal import Decimal
+
+from cheapchop.catalogue.grouping import rebuild_groups, semantic_spec
+from cheapchop.catalogue.queries import get_group_prices, list_groups, list_products
+from cheapchop.models import ProductGroup
+
+from .helpers import add_offer
+
+
+def test_semantic_spec_groups_yoghurt_variants_without_false_equivalence():
+    greek_1kg = semantic_spec(
+        name="Greek Style Natural Yogurt 1kg",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+        pack_quantity=1000,
+        pack_unit="g",
+    )
+    greek_500g = semantic_spec(
+        name="Greek Style Thick & Creamy Natural Yogurt 500g",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+        pack_quantity=500,
+        pack_unit="g",
+    )
+    vanilla = semantic_spec(
+        name="Greek Style Vanilla Yogurt 1kg",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+        pack_quantity=1,
+        pack_unit="kg",
+    )
+    mango = semantic_spec(
+        name="Mango Yogurt 170g",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+        pack_quantity=170,
+        pack_unit="g",
+    )
+    assert greek_1kg and greek_500g and vanilla and mango
+    assert greek_1kg.slug == greek_500g.slug == "greek-yoghurt"
+    assert vanilla.slug == "vanilla-greek-yoghurt"
+    assert vanilla.slug != greek_1kg.slug
+    assert mango.slug != vanilla.slug
+    assert greek_1kg.default_unit == "kg"
+    assert greek_1kg.base_quantity == Decimal("1.0000")
+    assert greek_500g.base_quantity == Decimal("0.5000")
+    assert greek_1kg.confidence >= Decimal("0.75")
+    assert "yogurt" in mango.search_terms
+
+
+def test_plain_yoghurt_separates_flavoured_and_keeps_product_searchable():
+    plain = semantic_spec(
+        name="Organic Natural Yogurt 1kg",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+        pack_quantity=1,
+        pack_unit="kg",
+    )
+    assert plain and plain.name == "Plain Yoghurt"
+    assert plain.slug == "plain-yoghurt"
+
+
+def test_rebuild_groups_combines_pack_sizes_using_unit_prices(session):
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="yog-1kg",
+        name="Greek Style Natural Yogurt 1kg",
+        price_cents=500,
+        pack_quantity=1,
+        pack_unit="kg",
+        size_text="1kg",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="yog-500g",
+        name="Greek Style Thick & Creamy Natural Yogurt 500g",
+        price_cents=300,
+        pack_quantity=500,
+        pack_unit="g",
+        size_text="500g",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
+    summary = rebuild_groups(session)
+    session.commit()
+    assert summary.groups_created >= 1
+
+    result = get_group_prices(session, "greek-yoghurt")
+    assert result is not None
+    assert result.group.comparable is True
+    assert len(result.offers) == 2
+    assert [o.retailer_id for o in result.offers] == ["aldi", "coles"]
+    assert result.offers[0].unit_price_cents == 500.0
+    assert result.offers[1].unit_price_cents == 600.0
+    assert result.cheapest is not None
+    assert result.cheapest.retailer_id == "aldi"
+    assert result.offers[0].confidence == Decimal("0.8000")
+
+    # Running again updates rather than duplicating.
+    again = rebuild_groups(session)
+    session.commit()
+    assert again.groups_created == 0
+    assert again.memberships_created == 0
+    assert session.query(ProductGroup).filter_by(slug="greek-yoghurt").count() == 1
+
+
+def test_low_confidence_products_are_similar_only(session):
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="mystery-200g",
+        name="Mystery Item 200g",
+        price_cents=250,
+        pack_quantity=200,
+        pack_unit="g",
+        size_text="200g",
+        category_path="Pantry > Miscellaneous",
+    )
+    rebuild_groups(session)
+    session.commit()
+
+    result = get_group_prices(session, "mystery-item")
+    assert result is not None
+    assert result.group.comparable is False
+    assert result.offers == []
+    assert len(result.similar) == 1
+    assert result.similar[0].confidence < Decimal("0.75")
+    assert result.cheapest is None
+
+
+def test_curated_mapping_is_preserved_as_high_confidence_membership(session):
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="mango-1",
+        name="Kensington Pride Mangoes Medium",
+        item_slug="mangoes",
+        canonical_unit="each",
+        base_quantity=1,
+        base_unit="each",
+        pack_quantity=1,
+        pack_unit="each",
+        price_cents=250,
+    )
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="mango-auto",
+        name="Mangoes Each",
+        price_cents=199,
+        pack_quantity=1,
+        pack_unit="each",
+        category_path="Fruits & Vegetables > Fresh Fruits",
+    )
+    rebuild_groups(session)
+    session.commit()
+
+    result = get_group_prices(session, "mangoes")
+    assert result is not None
+    assert result.group.source == "curated"
+    assert result.group.comparable is True
+    by_retailer = {o.retailer_id: o for o in result.offers}
+    assert by_retailer["coles"].confidence == Decimal("1.0000")
+    assert by_retailer["coles"].unit_price_cents == 250.0
+
+
+def test_unmeasured_product_stays_in_product_inventory_but_not_grouped(session):
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="loose-item",
+        name="Loose Mystery Item",
+        price_cents=199,
+        category_path="Pantry > Miscellaneous",
+    )
+    rebuild_groups(session)
+    session.commit()
+
+    products, total = list_products(session, q="Loose Mystery")
+    assert total == 1
+    assert products[0].group_slug is None
+    assert products[0].current is not None
+    assert products[0].current.price_cents == 199
+    assert list_groups(session, q="Loose Mystery") == []

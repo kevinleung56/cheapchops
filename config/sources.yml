@@ -38,6 +38,11 @@ sources:
         - /products/pantry/k/970000000
         - /products/meat-seafood/k/940000000
         - /products/bakery/k/920000000
+      # Follow subcategory and ?page=N links found on category pages, staying
+      # inside the same top-level aisle and the configured page/request budget.
+      follow_links: true
+      max_category_pages: 6
+      max_requests: 120
       enable_search: false
       search_queries: []
       store_context: catalogue

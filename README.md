@@ -1,8 +1,8 @@
 # cheapchop
 
-A catalogue-first grocery price data layer for Australia, with a responsive installable web app (PWA).
+A product-first grocery price catalogue for Australia, with a responsive installable web app (PWA).
 
-The v1 backend ingests retailer offers and manual entries into PostgreSQL, normalises pack sizes, records provenance and freshness, and serves a small read-only API for comparing canonical ingredients across retailers. The PWA in `web/` consumes that same API, works on desktop and mobile, and can be installed and read offline.
+Retailer products are stored and searchable directly, with deterministic semantic grouping layered over them as a confidence-scored overlay. The backend ingests retailer offers and manual entries into PostgreSQL, normalises pack sizes, records provenance and freshness, and serves a read-only API for comparing comparable products and showing lower-confidence matches as “similar”. The PWA in `web/` consumes that same API, works on desktop and mobile, and can be installed and read offline.
 
 > **Personal project, not affiliated with any retailer.** Data is compiled from public pages and manual entries. Check retailer terms and your local obligations before using it publicly or commercially. See [Data and terms](#data-and-terms) below.
 
@@ -17,7 +17,7 @@ The v1 backend ingests retailer offers and manual entries into PostgreSQL, norma
 - `scripts/` — launchd scheduler template and Phase 0 probe.
 - `prototype/` — the original no-build design-concept prototype (`prototype/index.html`).
 - `docs/specs/2026-12-25-cheapchop-catalogue-design.md` — v1 approved design (currently deployed canonical-first system).
-- `docs/specs/2026-12-26-product-first-semantic-catalogue-design.md` — agreed direction for product-first catalogue + semantic grouping (next design phase; not yet implemented).
+- `docs/specs/2026-12-26-product-first-semantic-catalogue-design.md` — product-first catalogue + semantic grouping direction; first pass implemented 2026-12-26.
 - `docs/plans/2026-12-26-cheapchop-catalogue-v1.md` — implementation plan.
 - `docs/plans/2026-12-26-adaptive-ingestion-scheduler.md` — adaptive scheduler implementation plan.
 - `docs/hosting-options.md` — 2026 desk research on free/low-cost hosting for API, Postgres, scheduler and PWA.
@@ -40,7 +40,7 @@ config/sources.yml ─▸ scheduled CLI (`cheapchop ingest tick --source all`)
 - **Stack:** Python 3.12, FastAPI, SQLAlchemy 2, Alembic, psycopg 3, Pydantic v2, httpx, selectolax, Typer, pytest, PostgreSQL 16. Frontend is plain HTML/CSS/JS with no build step or external runtime dependencies.
 - **One codebase:** API process, static PWA and CLI. No queue, search cluster, object store or frontend bundler in v1.
 - **Source isolation:** one adapter per retailer behind `SourceAdapter`. A blocked or broken source fails its own run and is reported in source health.
-- **Catalogue levels:** canonical items (what cheapchop needs) → confirmed `sku_matches` → retailer SKUs → price observations → `current_prices` snapshot.
+- **Catalogue levels:** retailer products (`retailer_skus`) are primary and searchable without canonical setup. Derived groups (`product_groups` + `product_group_memberships`) overlay them with confidence; only memberships at/above `0.75` are comparable. Legacy curated `canonical_items` / confirmed `sku_matches` remain as high-confidence curated groups for backward compatibility.
 
 ## Quick start (local)
 
@@ -84,9 +84,14 @@ Inspect what was ingested and confirm mappings:
 .venv/bin/cheapchop match add --item mangoes --retailer coles --sku 409499 --base-quantity 1 --base-unit each
 .venv/bin/cheapchop match list --item mangoes
 .venv/bin/cheapchop prices show mangoes
+.venv/bin/cheapchop groups rebuild
+.venv/bin/cheapchop groups list --q yogurt
+.venv/bin/cheapchop groups show greek-yoghurt
 .venv/bin/cheapchop sources status
 .venv/bin/cheapchop runs list
 ```
+
+`groups rebuild` also runs automatically inside every successful ingestion/replay. It derives groups for all active products from title/category/pack size and preserves confirmed canonical mappings (and their mappings) as curated groups at confidence `1.0`. Low-confidence groups stay searchable but are shown only as similar products, never as equivalent cheapest offers.
 
 ### Versioned mappings
 
@@ -137,14 +142,18 @@ The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` i
 | --- | --- |
 | `GET /health` | Liveness |
 | `GET /v1/sources` | Health per `(source_id, retailer_id)` row; manual rows are separate |
-| `GET /v1/items` | Canonical ingredient list (`category`, `q`, `limit`, `offset`) |
-| `GET /v1/items/{slug}/prices` | Confirmed offers for an ingredient, with unit price, freshness, store context, multibuy fields and provenance |
-| `GET /v1/compare?items=slug1,slug2` | Cheapest fresh offer per ingredient (unit-price ranking; stale excluded by default) |
-| `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`) |
+| `GET /v1/groups` | Derived product groups (`category`, `q`, `limit`, `offset`) with inline cheapest fresh comparable offer |
+| `GET /v1/groups/{slug}/prices` | Comparable offers (`confidence >= 0.75`), separate `similar` offers below threshold, and `cheapest` |
+| `GET /v1/products` | Search retailer products by name/brand/size/category (`q`, `retailer`, `limit`, `offset`), with current price and group info |
+| `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`), with category path and group info |
+| `GET /v1/items` | Legacy canonical ingredient list (`category`, `q`, `limit`, `offset`) |
+| `GET /v1/items/{slug}/prices` | Confirmed canonical offers, with unit price, freshness, store context, multibuy fields and provenance |
+| `GET /v1/compare?items=slug1,slug2` | Cheapest fresh comparable offer per group (falls back to group offers for group slugs; excludes low-confidence similar offers) |
 
 ```bash
-curl 'http://127.0.0.1:8000/v1/items/mangoes/prices'
-curl 'http://127.0.0.1:8000/v1/compare?items=mangoes,truss-tomatoes'
+curl 'http://127.0.0.1:8000/v1/groups?q=yogurt'
+curl 'http://127.0.0.1:8000/v1/groups/greek-yoghurt/prices'
+curl 'http://127.0.0.1:8000/v1/products?q=yogurt'
 curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 ```
 
@@ -152,7 +161,8 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 - If `CHEAPCHOP_API_TOKEN` is set, every `/v1/*` request requires `Authorization: Bearer <token>`; `/health` stays open. `cheapchop serve` refuses to bind beyond localhost without a token.
 - `compare` ranks by unit price, then pack price, then fixed retailer order; multibuy offers are returned but ignored.
 - Every offer carries `freshness` (`fresh` / `stale` / `expired` / `unavailable`) and `is_stale`, plus `observed_at`, `last_checked_at`, `raw_document_id`, `run_id`, `source_type` and product URL.
-- Deferred endpoints: product search/list, `/v1/runs`, equivalents, 30-day stats, specials, favourites, price targets. Search and runs are CLI-only for now.
+- Low-confidence group memberships (`confidence < 0.75`) are returned in `similar` and never in `offers`/`cheapest`.
+- Deferred endpoints: `/v1/runs`, equivalents history, 30-day stats, specials, favourites, price targets.
 
 ### Freshness rules
 
@@ -165,8 +175,8 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 
 `web/` is served at `/` by `cheapchop serve` and the Docker image:
 
-- **Catalogue** — searchable, category-filtered canonical items. Cards show confirmed mapping counts and lazily load the cheapest fresh pack price when visible.
-- **Item sheets** — every mapped offer with pack price, normalised unit price, freshness, promotion/multibuy notes, store context, last-checked time and a link to the retailer page. Fresh offers are ranked by unit price; stale/expired offers remain visible for reference.
+- **Catalogue** — searchable, category-filtered product groups. Cards show comparable/similar counts and the cheapest fresh comparable offer directly from `/v1/groups`; search also queries `/v1/products` live for matching retailer products (grouped or standalone).
+- **Group sheets** — comparable offers with pack price, normalised unit price, freshness, promotion/multibuy notes, store context, last-checked time and a link to the retailer page. Lower-confidence matches appear in a separate **Similar products** section and are never ranked as equivalent. Stale/expired offers remain visible for reference.
 - **My list** — saved in `localStorage` on that device. Compares fresh offers and switches between best two-stop, cheapest split and best one-stop plans. Estimates buy one pack of each priced item at the lowest pack price; items without a fresh price are listed separately. Copy list gives a plain-text shop.
 - **Data** — source health and latest-run stats from `/v1/sources`, plus freshness rules and token/install controls.
 - **PWA** — installable manifest and icons, standalone display, service worker app-shell precache, network-first API reads with offline fallback and a clear "saved data" banner. Offline copies live in browser Cache Storage on that device; saving or clearing a token clears the API cache.
@@ -178,7 +188,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 ## Adapters
 
 - **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, optional `/search/products?q=...` and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests even if they drop out of listings. Challenge/bot-check pages raise `SourceBlockedError` (recorded as `blocked`, never bypassed). Store context defaults to `network_default` unless configured. **Enabled with adaptive scheduling:** live responses have parsed correctly (58 offers from `/on-special`; product pages), while access remains intermittent; cooldowns and rate limits are persisted and exposed in source health.
-- **ALDI** (`cheapchop/adapters/aldi.py`): parses category product tiles (category sitemap URLs) and direct product pages; optional `/results?query=...` search via config. Pack sizes handled for `g`, `kg`, `mL`, `L`, `each`, and per-kg items.
+- **ALDI** (`cheapchop/adapters/aldi.py`): parses category product tiles (category sitemap URLs) and direct product pages; optional `/results?query=...` search stays disabled. When `follow_links: true` (default in `config/sources.yml`), a run follows same-aisle subcategory links and `?page=N` pagination found on category pages, bounded by `max_category_pages` (6) and `max_requests` (120). Pack sizes handled for `g`, `kg`, `mL`, `L`, `each`, and per-kg items.
 - **Manual** (`cheapchop/adapters/manual.py`): one YAML run can span retailers; updates only `(manual, retailer_id)` health rows and never overwrites automated health.
 
 Configuration lives in `config/sources.yml`. Search endpoints are disabled by default; enabling them is an explicit accepted-risk choice under the personal-use posture.

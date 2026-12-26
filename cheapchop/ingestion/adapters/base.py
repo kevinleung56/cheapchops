@@ -77,5 +77,11 @@ class SourceAdapter(ABC):
     def parse(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
         """Deterministically parse one raw response. Raise ParseError on unexpected pages."""
 
+    def follow_up_requests(
+        self, response: RawResponse, request: FetchRequest
+    ) -> list[FetchRequest]:
+        """Optional same-run links discovered in a response (e.g. pagination/subcategories)."""
+        return []
+
     def default_valid_until(self, fetched_at: datetime) -> date:
         return default_promotion_end(fetched_at)

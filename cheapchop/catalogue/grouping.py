@@ -1,0 +1,976 @@
+"""Deterministic product-first semantic grouping.
+
+Retailer products stay as independent SKUs. This module derives comparable
+product groups from their titles/categories/pack sizes and keeps curated
+canonical mappings as high-confidence memberships in the same model.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from cheapchop.models import (
+    CanonicalItem,
+    CurrentPrice,
+    ProductGroup,
+    ProductGroupMembership,
+    RetailerSku,
+    SkuMatch,
+)
+
+COMPARABLE_CONFIDENCE = Decimal("0.75")
+AUTO_CONFIDENCE = Decimal("0.8000")
+LOW_CONFIDENCE = Decimal("0.6500")
+CURATED_CONFIDENCE = Decimal("1.0000")
+
+_UNIT_BASE = {
+    "g": (Decimal("0.001"), "kg"),
+    "kg": (Decimal("1"), "kg"),
+    "ml": (Decimal("0.001"), "L"),
+    "l": (Decimal("1"), "L"),
+    "each": (Decimal("1"), "each"),
+}
+
+# Longest phrases win. Keep flavor-like nouns (mango, strawberry, vanilla) out
+# of this list unless they are actual product types with no flavour ambiguity.
+_TYPE_PHRASES: tuple[tuple[str, ...], ...] = tuple(
+    sorted(
+        {
+            ("yoghurt",),
+            ("yogurt",),
+            ("milk",),
+            ("cheese",),
+            ("butter",),
+            ("cream",),
+            ("eggs",),
+            ("egg",),
+            ("bread",),
+            ("loaf",),
+            ("sourdough",),
+            ("rolls",),
+            ("roll",),
+            ("muffins",),
+            ("muffin",),
+            ("cakes",),
+            ("cake",),
+            ("biscuits",),
+            ("biscuit",),
+            ("cookies",),
+            ("pasta",),
+            ("rice",),
+            ("noodles",),
+            ("soup",),
+            ("cereal",),
+            ("muesli",),
+            ("oats",),
+            ("flour",),
+            ("sugar",),
+            ("honey",),
+            ("jam",),
+            ("sauce",),
+            ("dressing",),
+            ("mayonnaise",),
+            ("mustard",),
+            ("vinegar",),
+            ("tomatoes",),
+            ("tomato",),
+            ("potatoes",),
+            ("potato",),
+            ("onions",),
+            ("onion",),
+            ("cucumbers",),
+            ("cucumber",),
+            ("lettuce",),
+            ("spinach",),
+            ("rocket",),
+            ("kale",),
+            ("strawberries",),
+            ("mangoes",),
+            ("bananas",),
+            ("apples",),
+            ("peaches",),
+            ("plums",),
+            ("nectarines",),
+            ("avocados",),
+            ("grapes",),
+            ("pumpkin",),
+            ("eggplant",),
+            ("zucchini",),
+            ("corn",),
+            ("mushrooms",),
+            ("salad",),
+            ("salmon",),
+            ("tuna",),
+            ("chicken",),
+            ("beef",),
+            ("pork",),
+            ("lamb",),
+            ("sausages",),
+            ("bacon",),
+            ("ham",),
+            ("nuts",),
+            ("macadamias",),
+            ("almonds",),
+            ("dates",),
+            ("olives",),
+            ("chocolate",),
+            ("chips",),
+            ("pretzels",),
+            ("popcorn",),
+            ("coffee",),
+            ("tea",),
+            ("water",),
+            ("juice",),
+            # multi-word product types
+            ("extra", "virgin", "olive", "oil"),
+            ("olive", "oil"),
+            ("peanut", "butter"),
+            ("ice", "cream"),
+            ("sour", "cream"),
+            ("deli", "meats"),
+            ("soft", "drink"),
+            ("mineral", "water"),
+            ("spring", "water"),
+            ("coconut", "water"),
+            ("toilet", "paper"),
+            ("paper", "towel"),
+            ("tomato", "sauce"),
+            ("soy", "sauce"),
+            ("pasta", "sauce"),
+            ("pasta", "salad"),
+            ("salad", "kit"),
+            ("salad", "mix"),
+            ("potato", "chips"),
+            ("corn", "chips"),
+            ("tortilla", "chips"),
+            ("dark", "chocolate"),
+            ("milk", "chocolate"),
+            ("hot", "chocolate"),
+            ("black", "tea"),
+            ("green", "tea"),
+            ("herbal", "tea"),
+            ("diced", "tomatoes"),
+            ("baked", "beans"),
+            ("black", "beans"),
+            ("kidney", "beans"),
+            ("almond", "milk"),
+            ("soy", "milk"),
+            ("coconut", "milk"),
+            ("oat", "milk"),
+            ("laundry", "liquid"),
+            ("dishwashing", "liquid"),
+            ("washing", "powder"),
+            ("hand", "soap"),
+            ("body", "wash"),
+            ("toothpaste",),
+            ("shampoo",),
+            ("conditioner",),
+            ("deodorant",),
+        },
+        key=lambda phrase: (-len(phrase), phrase),
+    )
+)
+
+_FLAVOR_PHRASES: tuple[tuple[tuple[str, ...], str], ...] = tuple(
+    sorted(
+        [
+            (("vanilla", "bean"), "vanilla"),
+            (("vanilla",), "vanilla"),
+            (("strawberry",), "strawberry"),
+            (("mango",), "mango"),
+            (("passionfruit",), "passionfruit"),
+            (("passion", "fruit"), "passionfruit"),
+            (("chocolate",), "chocolate"),
+            (("banana",), "banana"),
+            (("blueberry",), "blueberry"),
+            (("raspberry",), "raspberry"),
+            (("mixed", "berry"), "mixed berry"),
+            (("berry",), "berry"),
+            (("peach",), "peach"),
+            (("caramel",), "caramel"),
+            (("honey",), "honey"),
+            (("coffee",), "coffee"),
+            (("mint",), "mint"),
+            (("lemon",), "lemon"),
+            (("lime",), "lime"),
+            (("orange",), "orange"),
+            (("apple",), "apple"),
+            (("cinnamon",), "cinnamon"),
+            (("chilli",), "chilli"),
+            (("barbecue",), "barbecue"),
+            (("bbq",), "barbecue"),
+            (("salted",), "salted"),
+            (("original",), "original"),
+        ],
+        key=lambda item: (-len(item[0]), item[0]),
+    )
+)
+
+_ATTRIBUTE_PHRASES: tuple[tuple[tuple[str, ...], str], ...] = tuple(
+    sorted(
+        [
+            (("no", "added", "sugar"), "no added sugar"),
+            (("sugar", "free"), "sugar free"),
+            (("reduced", "fat"), "reduced fat"),
+            (("low", "fat"), "low fat"),
+            (("full", "cream"), "full cream"),
+            (("gluten", "free"), "gluten free"),
+            (("dairy", "free"), "dairy free"),
+            (("preservative", "free"), "preservative free"),
+            (("free", "range"), "free range"),
+            (("grass", "fed"), "grass fed"),
+            (("thick", "creamy"), "thick & creamy"),
+            (("thick", "and", "creamy"), "thick & creamy"),
+            (("pot", "set"), "pot set"),
+            (("high", "protein"), "high protein"),
+            (("organic",), "organic"),
+            (("light",), "light"),
+            (("lite",), "light"),
+            (("vegan",), "vegan"),
+            (("vegetarian",), "vegetarian"),
+            (("natural",), "natural"),
+            (("plain",), "plain"),
+            (("unsweetened",), "unsweetened"),
+            (("sweetened",), "sweetened"),
+            (("strained",), "strained"),
+            (("creamy",), "creamy"),
+            (("thick",), "thick"),
+        ],
+        key=lambda item: (-len(item[0]), item[0]),
+    )
+)
+
+_FILLER_WORDS = {
+    "style",
+    "fresh",
+    "new",
+    "premium",
+    "classic",
+    "original",
+    "value",
+    "pack",
+    "packs",
+    "approx",
+    "about",
+    "each",
+    "per",
+    "net",
+    "wt",
+    "weight",
+    "of",
+    "with",
+    "and",
+    "the",
+    "a",
+    "an",
+    "in",
+    "for",
+    "flavour",
+    "flavor",
+    "flavoured",
+    "flavored",
+    "pot",
+    "set",
+    "bean",
+    "beans",
+    "g",
+    "kg",
+    "ml",
+    "l",
+    "x",
+}
+
+_LEAF_TO_CATEGORY = {
+    "produce": "produce",
+    "fruits-vegetables": "produce",
+    "fresh-fruits": "produce",
+    "fresh-vegetables": "produce",
+    "salads": "produce",
+    "prepared-vegetables": "produce",
+    "fresh-herbs": "produce",
+    "dairy": "dairy",
+    "dairy-eggs-fridge": "dairy",
+    "milk": "dairy",
+    "long-life-milk": "dairy",
+    "eggs": "dairy",
+    "cheese": "dairy",
+    "yogurt": "dairy",
+    "yoghurt": "dairy",
+    "creams-custards": "dairy",
+    "butter-margarine": "dairy",
+    "desserts": "dairy",
+    "bakery": "bakery",
+    "breads": "bakery",
+    "sliced-breads": "bakery",
+    "speciality-breads-rolls": "bakery",
+    "muffins-cakes-other": "bakery",
+    "protein": "protein",
+    "meat-seafood": "protein",
+    "meat": "protein",
+    "beef": "protein",
+    "pork": "protein",
+    "poultry": "protein",
+    "sausage": "protein",
+    "seafood": "protein",
+    "lamb": "protein",
+    "deli-chilled-meats": "protein",
+    "deli-meats": "protein",
+    "pantry": "pantry",
+    "jams-spreads": "pantry",
+    "canned-food": "pantry",
+    "oils-vinegars": "pantry",
+    "sauces": "pantry",
+    "herbs-spices": "pantry",
+    "tea-coffee-hot-chocolate": "pantry",
+    "stocks-gravy": "pantry",
+    "condiments-dressings": "pantry",
+    "pasta-rice-grains": "pantry",
+    "cereals-muesli": "pantry",
+    "confectionery": "pantry",
+    "crackers-crisp-breads": "pantry",
+    "chips-corn-chips-other": "pantry",
+    "biscuit-cookies": "pantry",
+    "dried-fruits-nuts-jerky": "pantry",
+    "health-foods": "pantry",
+    "soups-noodles": "pantry",
+    "baking": "pantry",
+}
+
+_CATEGORY_HINTS: tuple[tuple[str, set[str]], ...] = (
+    (
+        "dairy",
+        {
+            "yoghurt", "yogurt", "milk", "cheese", "butter", "cream", "egg", "eggs",
+            "custard", "mozzarella", "feta", "parmesan", "cheddar", "yoghurt",
+        },
+    ),
+    (
+        "bakery",
+        {
+            "bread", "breads", "sourdough", "loaf", "roll", "rolls", "bun", "buns",
+            "muffin", "muffins", "cake", "cakes", "bagel", "breads", "croissant",
+            "pastry", "baguette", "wrap",
+        },
+    ),
+    (
+        "protein",
+        {
+            "chicken", "beef", "pork", "lamb", "salmon", "tuna", "prawn", "prawns",
+            "fish", "sausage", "sausages", "bacon", "ham", "turkey", "meat",
+            "seafood", "mince", "steak", "deli",
+        },
+    ),
+    (
+        "pantry",
+        {
+            "rice", "pasta", "noodles", "oil", "sauce", "sauces", "cereal", "muesli",
+            "oats", "flour", "sugar", "honey", "jam", "spread", "beans", "chickpeas",
+            "lentils", "stock", "gravy", "spice", "spices", "tea", "coffee",
+            "chocolate", "chips", "biscuits", "cookies", "crackers", "nuts",
+            "macadamias", "almonds", "dates", "tortillas", "soup", "dressing",
+            "mayonnaise", "mustard", "vinegar", "popcorn", "pretzels", "canned",
+            "tinned", "snack", "snacks", "cereal", "baking",
+        },
+    ),
+    (
+        "produce",
+        {
+            "fruit", "fruits", "vegetable", "vegetables", "salad", "lettuce", "tomato",
+            "tomatoes", "potato", "potatoes", "onion", "onions", "cucumber",
+            "cucumbers", "mango", "mangoes", "strawberry", "strawberries", "banana",
+            "bananas", "apple", "apples", "peach", "peaches", "plum", "plums",
+            "nectarine", "nectarines", "avocado", "avocados", "pumpkin", "eggplant",
+            "zucchini", "corn", "grapes", "herbs", "mushroom", "mushrooms",
+            "spinach", "rocket", "kale", "carrot", "carrots", "broccoli", "citrus",
+            "berries",
+        },
+    ),
+)
+
+_SIZE_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:x\s*)?(?:kg|g|ml|l|each|pack|packs|pk|ea)\b",
+    re.IGNORECASE,
+)
+_COMBO_SIZE_RE = re.compile(
+    r"\b\d+\s*[x×]\s*\d+(?:\.\d+)?\s*(?:kg|g|ml|l|each|pack|packs|pk|ea)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class SemanticSpec:
+    slug: str
+    name: str
+    category: str
+    default_unit: str
+    base_quantity: Decimal
+    base_unit: str
+    confidence: Decimal
+    search_terms: list[str]
+    attributes: dict[str, Any] = field(default_factory=dict)
+
+
+def _slugify(value: str, max_length: int = 160) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    if not slug:
+        slug = "group"
+    if len(slug) > max_length:
+        digest = hashlib.sha1(value.encode()).hexdigest()[:8]
+        slug = slug[: max_length - 9].rstrip("-") + "-" + digest
+    return slug
+
+
+def _tokens(value: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", (value or "").lower())
+
+
+def _remove_phrase_tokens(tokens: list[str], phrase: tuple[str, ...]) -> tuple[list[str], bool]:
+    if not phrase or len(phrase) > len(tokens):
+        return tokens, False
+    out: list[str] = []
+    i = 0
+    removed = False
+    while i < len(tokens):
+        if tuple(tokens[i : i + len(phrase)]) == phrase:
+            i += len(phrase)
+            removed = True
+        else:
+            out.append(tokens[i])
+            i += 1
+    return out, removed
+
+
+def _extract_phrases(
+    tokens: list[str], phrases: tuple[tuple[tuple[str, ...], str], ...]
+) -> tuple[list[str], list[str]]:
+    found: list[str] = []
+    remaining = list(tokens)
+    for phrase, label in phrases:
+        remaining, matched = _remove_phrase_tokens(remaining, phrase)
+        if matched and label not in found:
+            found.append(label)
+    return remaining, found
+
+
+def _strip_sizes(name: str) -> str:
+    text = _COMBO_SIZE_RE.sub(" ", name or "")
+    text = _SIZE_RE.sub(" ", text)
+    text = re.sub(r"\bapprox\.?\b", " ", text, flags=re.IGNORECASE)
+    text = text.replace("&", " and ")
+    return text
+
+
+def base_measure(
+    pack_quantity: Decimal | float | int | str | None, pack_unit: str | None
+) -> tuple[Decimal | None, str | None]:
+    if pack_quantity is None or not pack_unit:
+        return None, None
+    try:
+        quantity = Decimal(str(pack_quantity))
+    except (InvalidOperation, ValueError):
+        return None, None
+    if quantity <= 0:
+        return None, None
+    unit = str(pack_unit).strip().lower()
+    scale = _UNIT_BASE.get(unit)
+    if scale is None:
+        return None, None
+    factor, base_unit = scale
+    converted = (quantity * factor).quantize(Decimal("0.0001"))
+    return converted, base_unit
+
+
+def _category_from_path(category_path: str | None) -> str | None:
+    if not category_path:
+        return None
+    parts = [part.strip() for part in re.split(r">|/", category_path) if part.strip()]
+    if not parts:
+        return None
+    leaf = _slugify(parts[-1])
+    return _LEAF_TO_CATEGORY.get(leaf)
+
+
+def _infer_category(category_path: str | None, tokens: set[str]) -> str:
+    from_path = _category_from_path(category_path)
+    if from_path:
+        return from_path
+    for category, hints in _CATEGORY_HINTS:
+        if tokens & hints:
+            return category
+    return "other"
+
+
+def _find_type(tokens: list[str]) -> tuple[str | None, list[str]]:
+    """Match the product head noun, preferring the right-most (and longest) phrase.
+
+    Product titles put modifiers/ingredients before the head noun
+    ("No Added Sugar Yogurt"), so a bare keyword scan can mistake an ingredient
+    such as "sugar" for the product type.
+    """
+    best: tuple[tuple[int, int], tuple[str, ...], int] | None = None
+    for phrase in _TYPE_PHRASES:
+        width = len(phrase)
+        if width > len(tokens):
+            continue
+        for index in range(len(tokens) - width + 1):
+            if tuple(tokens[index : index + width]) != phrase:
+                continue
+            key = (index + width, width)
+            if best is None or key > best[0]:
+                best = (key, phrase, index)
+    if best is None:
+        return None, tokens
+    _key, phrase, index = best
+    remaining = tokens[:index] + tokens[index + len(phrase) :]
+    if phrase in (("yogurt",), ("yoghurt",)):
+        return "yoghurt", remaining
+    return " ".join(phrase), remaining
+
+
+def _title_tokens(tokens: list[str]) -> str:
+    return " ".join(token.capitalize() for token in tokens if token)
+
+
+def _search_aliases(name: str, extra_terms: list[str] | None = None) -> list[str]:
+    terms: list[str] = []
+    for term in [name, *(extra_terms or [])]:
+        if not term:
+            continue
+        lowered = term.lower().strip()
+        if lowered and lowered not in terms:
+            terms.append(lowered)
+        if "yoghurt" in lowered:
+            alias = lowered.replace("yoghurt", "yogurt")
+            if alias not in terms:
+                terms.append(alias)
+        if "yogurt" in lowered:
+            alias = lowered.replace("yogurt", "yoghurt")
+            if alias not in terms:
+                terms.append(alias)
+    return terms[:30]
+
+
+def semantic_spec(
+    *,
+    name: str,
+    brand: str | None = None,
+    category_path: str | None = None,
+    pack_quantity: Decimal | float | int | str | None = None,
+    pack_unit: str | None = None,
+) -> SemanticSpec | None:
+    """Derive a comparable group spec for a retail product.
+
+    Returns None when no reliable unit conversion is available; the product
+    remains in the product inventory/search but is not placed in a group.
+    """
+    base_quantity, base_unit = base_measure(pack_quantity, pack_unit)
+    if base_quantity is None or base_unit is None:
+        return None
+
+    raw_name = name or ""
+    working = _strip_sizes(raw_name)
+    tokens = _tokens(working)
+
+    brand_tokens = _tokens(brand or "")
+    if brand_tokens:
+        tokens, _ = _remove_phrase_tokens(tokens, tuple(brand_tokens))
+
+    type_tokens, after_type = _find_type(tokens)
+    after_flavor, flavors = _extract_phrases(after_type, _FLAVOR_PHRASES)
+    after_attributes, attributes = _extract_phrases(after_flavor, _ATTRIBUTE_PHRASES)
+    remaining = [token for token in after_attributes if token not in _FILLER_WORDS and not token.isdigit()]
+
+    type_found = type_tokens is not None
+    if type_tokens is None:
+        # Fallback: use the meaningful remaining tokens as the product type.
+        type_tokens = " ".join(remaining) if remaining else ""
+        remaining = []
+
+    qualifiers = [token for token in remaining]
+    type_display = " ".join(type_tokens.split()) or "product"
+    type_label = type_display
+
+    flavors_sorted = sorted(dict.fromkeys(flavors))
+    attributes_sorted = sorted(dict.fromkeys(attributes))
+    parts: list[str] = []
+    if flavors_sorted:
+        parts.append(_title_tokens(" ".join(flavors_sorted).split()))
+    if qualifiers:
+        parts.append(_title_tokens(qualifiers))
+    if not parts and type_label == "yoghurt":
+        parts.append("Plain")
+    parts.append(_title_tokens(type_label.split()))
+    group_name = " ".join(part for part in parts if part)
+    category = _infer_category(category_path, set(tokens + _tokens(raw_name)))
+
+    confidence = AUTO_CONFIDENCE if type_found and category != "other" else LOW_CONFIDENCE
+    if type_display == "product":
+        confidence = LOW_CONFIDENCE
+
+    extra_terms = [
+        type_label,
+        " ".join(qualifiers),
+        " ".join(flavors_sorted),
+        " ".join(attributes_sorted),
+        category,
+    ]
+    search_terms = _search_aliases(group_name, extra_terms)
+    attrs = {
+        "semantic": {
+            "type": type_label,
+            "qualifiers": qualifiers,
+            "flavors": flavors_sorted,
+            "attributes": attributes_sorted,
+            "category": category,
+            "confidence": float(confidence),
+        }
+    }
+    return SemanticSpec(
+        slug=_slugify(group_name),
+        name=group_name,
+        category=category,
+        default_unit=base_unit,
+        base_quantity=base_quantity,
+        base_unit=base_unit,
+        confidence=confidence,
+        search_terms=search_terms,
+        attributes=attrs,
+    )
+
+
+@dataclass
+class GroupRebuildSummary:
+    groups_created: int = 0
+    groups_updated: int = 0
+    memberships_created: int = 0
+    memberships_updated: int = 0
+
+
+def _merge_terms(existing: list[str] | None, additions: list[str]) -> list[str]:
+    merged: list[str] = []
+    for value in [*(existing or []), *additions]:
+        lowered = str(value).lower().strip()
+        if lowered and lowered not in merged:
+            merged.append(lowered)
+    return merged[:60]
+
+
+class _GroupBuilder:
+    def __init__(self, session: Session):
+        self.session = session
+        self.groups = list(session.scalars(select(ProductGroup).order_by(ProductGroup.slug)).all())
+        self.by_slug = {group.slug: group for group in self.groups}
+        self.by_id = {group.id: group for group in self.groups}
+        self.summary = GroupRebuildSummary()
+
+    def resolve(
+        self,
+        spec: SemanticSpec,
+        *,
+        source: str,
+    ) -> ProductGroup:
+        base_slug = spec.slug
+        slug = base_slug
+        name = spec.name
+        candidates = [base_slug, f"{base_slug}-{spec.default_unit.lower()}"]
+        group: ProductGroup | None = None
+        for candidate in candidates:
+            existing = self.by_slug.get(candidate)
+            if existing is None:
+                break
+            if existing.default_unit == spec.default_unit:
+                group = existing
+                slug = existing.slug
+                break
+            slug = candidate
+        if group is None:
+            existing = self.by_slug.get(slug)
+            if existing is not None and existing.default_unit == spec.default_unit:
+                group = existing
+        if group is None:
+            if slug != base_slug and slug not in self.by_slug:
+                name = f"{spec.name} ({spec.default_unit})"
+            # Avoid colliding with a different curated group with the same slug.
+            if slug in self.by_slug and self.by_slug[slug].default_unit != spec.default_unit:
+                suffix = 2
+                while f"{slug}-{suffix}" in self.by_slug:
+                    suffix += 1
+                slug = f"{slug}-{suffix}"
+                name = f"{spec.name} ({spec.default_unit})"
+            group = ProductGroup(
+                slug=slug,
+                name=name,
+                category=spec.category,
+                default_unit=spec.default_unit,
+                search_terms=spec.search_terms,
+                attributes=spec.attributes,
+                source=source,
+                active=True,
+            )
+            self.session.add(group)
+            self.session.flush()
+            self.groups.append(group)
+            self.by_slug[group.slug] = group
+            self.by_id[group.id] = group
+            self.summary.groups_created += 1
+            return group
+
+        changed = False
+        if group.source == "auto" and source == "auto":
+            if group.name != name or group.category != spec.category or group.search_terms != spec.search_terms:
+                group.name = name
+                group.category = spec.category
+                group.search_terms = _merge_terms(spec.search_terms, [name])
+                group.attributes = spec.attributes
+                changed = True
+        else:
+            merged = _merge_terms(group.search_terms, spec.search_terms + [spec.name])
+            if merged != (group.search_terms or []):
+                group.search_terms = merged
+                changed = True
+        if group.default_unit != spec.default_unit:
+            group.default_unit = spec.default_unit
+            changed = True
+        if not group.active:
+            group.active = True
+            changed = True
+        if changed:
+            self.summary.groups_updated += 1
+        return group
+
+    def upsert_membership(
+        self,
+        group: ProductGroup,
+        sku: RetailerSku,
+        *,
+        base_quantity: Decimal,
+        base_unit: str,
+        confidence: Decimal,
+        source: str,
+        notes: str | None = None,
+        existing: ProductGroupMembership | None = None,
+    ) -> ProductGroupMembership:
+        membership = existing
+        if membership is None:
+            membership = self.session.scalars(
+                select(ProductGroupMembership).where(
+                    ProductGroupMembership.group_id == group.id,
+                    ProductGroupMembership.retailer_sku_id == sku.id,
+                )
+            ).first()
+        values = {
+            "base_quantity": base_quantity,
+            "base_unit": base_unit,
+            "confidence": confidence,
+            "source": source,
+            "is_primary": True,
+            "active": True,
+            "notes": notes,
+        }
+        if membership is None:
+            membership = ProductGroupMembership(
+                group_id=group.id,
+                retailer_sku_id=sku.id,
+                **values,
+            )
+            self.session.add(membership)
+            self.session.flush()
+            self.summary.memberships_created += 1
+            return membership
+        changed = False
+        for key, value in values.items():
+            if getattr(membership, key) != value:
+                setattr(membership, key, value)
+                changed = True
+        if changed:
+            self.summary.memberships_updated += 1
+        return membership
+
+
+def rebuild_groups(session: Session) -> GroupRebuildSummary:
+    """Sync curated canonical mappings and auto groups over all active SKUs."""
+    builder = _GroupBuilder(session)
+
+    # 1) Curated groups from canonical items that currently have active mappings.
+    canonical_rows = session.execute(
+        select(CanonicalItem, SkuMatch, RetailerSku)
+        .join(SkuMatch, SkuMatch.canonical_item_id == CanonicalItem.id)
+        .join(RetailerSku, SkuMatch.retailer_sku_id == RetailerSku.id)
+        .where(
+            CanonicalItem.active.is_(True),
+            SkuMatch.active.is_(True),
+            RetailerSku.active.is_(True),
+        )
+        .order_by(CanonicalItem.slug, RetailerSku.retailer_id, RetailerSku.external_sku)
+    ).all()
+
+    by_item: dict[Any, list[tuple[SkuMatch, RetailerSku]]] = {}
+    item_by_id: dict[Any, CanonicalItem] = {}
+    for item, match, sku in canonical_rows:
+        by_item.setdefault(item.id, []).append((match, sku))
+        item_by_id[item.id] = item
+
+    active_canonical_pairs: set[tuple[Any, Any]] = set()
+    for item_id, rows in by_item.items():
+        item = item_by_id[item_id]
+        spec = SemanticSpec(
+            slug=item.slug,
+            name=item.name,
+            category=item.category,
+            default_unit=item.default_unit,
+            base_quantity=Decimal("1"),
+            base_unit=item.default_unit,
+            confidence=CURATED_CONFIDENCE,
+            search_terms=_search_aliases(
+                item.name,
+                [item.slug, *(item.search_terms or []), item.category],
+            ),
+            attributes={"canonical_item_id": str(item.id), "canonical_slug": item.slug},
+        )
+        group = builder.by_slug.get(item.slug)
+        if group is None:
+            group = ProductGroup(
+                slug=item.slug,
+                name=item.name,
+                category=item.category,
+                default_unit=item.default_unit,
+                search_terms=spec.search_terms,
+                attributes=spec.attributes,
+                source="curated",
+                active=True,
+            )
+            session.add(group)
+            session.flush()
+            builder.groups.append(group)
+            builder.by_slug[group.slug] = group
+            builder.by_id[group.id] = group
+            builder.summary.groups_created += 1
+        else:
+            changed = False
+            if group.source != "curated":
+                group.source = "curated"
+                changed = True
+            if group.name != item.name:
+                group.name = item.name
+                changed = True
+            if group.category != item.category:
+                group.category = item.category
+                changed = True
+            if group.default_unit != item.default_unit:
+                group.default_unit = item.default_unit
+                changed = True
+            merged = _merge_terms(group.search_terms, spec.search_terms)
+            if merged != (group.search_terms or []):
+                group.search_terms = merged
+                changed = True
+            attrs = dict(group.attributes or {})
+            if attrs.get("canonical_item_id") != str(item.id):
+                attrs["canonical_item_id"] = str(item.id)
+                attrs["canonical_slug"] = item.slug
+                group.attributes = attrs
+                changed = True
+            if not group.active:
+                group.active = True
+                changed = True
+            if changed:
+                builder.summary.groups_updated += 1
+        for match, sku in rows:
+            builder.upsert_membership(
+                group,
+                sku,
+                base_quantity=match.base_quantity,
+                base_unit=match.base_unit,
+                confidence=CURATED_CONFIDENCE,
+                source="canonical",
+                notes=match.notes,
+            )
+            active_canonical_pairs.add((group.id, sku.id))
+
+    # Deactivate canonical memberships that are no longer backed by active matches.
+    for membership in session.scalars(
+        select(ProductGroupMembership).where(ProductGroupMembership.source == "canonical")
+    ).all():
+        if (membership.group_id, membership.retailer_sku_id) not in active_canonical_pairs:
+            if membership.active:
+                membership.active = False
+                builder.summary.memberships_updated += 1
+
+    # 2) Automatic groups for active products not governed by a canonical mapping.
+    all_memberships = list(session.scalars(select(ProductGroupMembership)).all())
+    memberships_by_sku: dict[Any, list[ProductGroupMembership]] = {}
+    for membership in all_memberships:
+        memberships_by_sku.setdefault(membership.retailer_sku_id, []).append(membership)
+
+    locked_skus = {
+        membership.retailer_sku_id
+        for membership in all_memberships
+        if membership.active and membership.source in ("canonical", "manual")
+    }
+
+    active_skus = session.scalars(
+        select(RetailerSku)
+        .where(RetailerSku.active.is_(True))
+        .order_by(RetailerSku.retailer_id, RetailerSku.external_sku)
+    ).all()
+    for sku in active_skus:
+        existing_for_sku = memberships_by_sku.get(sku.id, [])
+        if sku.id in locked_skus:
+            continue
+        spec = semantic_spec(
+            name=sku.name,
+            brand=sku.brand,
+            category_path=sku.category_path,
+            pack_quantity=sku.pack_quantity,
+            pack_unit=sku.pack_unit,
+        )
+        if spec is None:
+            for membership in existing_for_sku:
+                if membership.source == "auto" and membership.active:
+                    membership.active = False
+                    builder.summary.memberships_updated += 1
+            continue
+        group = builder.resolve(spec, source="auto")
+        for membership in existing_for_sku:
+            if membership.source == "auto" and membership.active and membership.group_id != group.id:
+                membership.active = False
+                builder.summary.memberships_updated += 1
+        builder.upsert_membership(
+            group,
+            sku,
+            base_quantity=spec.base_quantity,
+            base_unit=spec.base_unit,
+            confidence=spec.confidence,
+            source="auto",
+            notes=None,
+            existing=next(
+                (m for m in existing_for_sku if m.group_id == group.id and m.source == "auto"),
+                None,
+            ),
+        )
+
+    session.flush()
+
+    # 3) A group is visible only while it has at least one active, measurable membership.
+    active_counts = dict(
+        session.execute(
+            select(ProductGroupMembership.group_id, func.count(ProductGroupMembership.id))
+            .where(
+                ProductGroupMembership.active.is_(True),
+                ProductGroupMembership.base_quantity.is_not(None),
+            )
+            .group_by(ProductGroupMembership.group_id)
+        ).all()
+    )
+    for group in builder.groups:
+        wanted = active_counts.get(group.id, 0) > 0
+        if group.active != wanted:
+            group.active = wanted
+            builder.summary.groups_updated += 1
+    session.flush()
+    return builder.summary

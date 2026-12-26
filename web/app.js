@@ -310,6 +310,11 @@
     online: typeof navigator.onLine === "boolean" ? navigator.onLine : true,
     query: "",
     category: "all",
+    productResults: [],
+    productSearchStatus: "idle",
+    productSearchError: null,
+    productSearchSeq: 0,
+    productSearchTimer: null,
     priceCache: new Map(),
     pricePromises: new Map(),
     cacheEpoch: 0,
@@ -471,27 +476,38 @@
     return fresh[0] || null;
   }
 
-  function priceSlotMarkup(slug, mappedCount) {
-    const mapped = Number(mappedCount) || 0;
-    if (!mapped) return '<span class="price-none">No confirmed prices yet</span>';
-    const cached = state.priceCache.get(slug);
-    if (!cached || cached.status === "idle") {
-      return `<span class="price-idle">View offers ${icon("arrow")}</span>`;
-    }
-    if (cached.status === "loading") {
-      return '<span class="price-loading"><span class="mini-spinner" aria-hidden="true"></span>Checking price…</span>';
-    }
-    if (cached.status === "error") {
-      return '<span class="price-none">Price unavailable</span><span class="price-store">Open to retry</span>';
-    }
-    const offers = cached.data?.offers || [];
-    const offer = bestFreshOffer(offers);
-    if (!offer) {
-      return `<span class="price-none">${offers.length ? "No fresh price" : "No offers yet"}</span><span class="price-store">${offers.length ? "See older offers" : "Mapped only"}</span>`;
-    }
+  function freshOfferMarkup(offer) {
     const store = retailerName(offer.retailer_id, offer.retailer_name);
     return `<span class="price-from">from <strong>${money(offer.price_cents)}</strong></span>
       <span class="price-store"><i class="store-dot" style="--store-color:${retailerColor(offer.retailer_id)}"></i>${money(offer.unit_price_cents)}/${esc(offer.base_unit)} · ${esc(store)}</span>`;
+  }
+
+  function priceSlotMarkup(slug, mappedCount) {
+    const item = getItem(slug);
+    const comparable = item
+      ? Number(item.offer_count ?? item.mapped_offer_count) || 0
+      : Number(mappedCount) || 0;
+    const similar = item ? Number(item.similar_count) || 0 : 0;
+    if (!comparable && !similar) {
+      return '<span class="price-none">No prices yet</span>';
+    }
+    const cached = state.priceCache.get(slug);
+    if (cached && cached.status === "ready") {
+      const offers = cached.data?.offers || [];
+      const offer = bestFreshOffer(offers);
+      if (offer) return freshOfferMarkup(offer);
+      const similarCached = cached.data?.similar || [];
+      if (comparable) {
+        return `<span class="price-none">${offers.length ? "No fresh price" : "No comparable price"}</span><span class="price-store">${similarCached.length ? `${similarCached.length} similar` : "See older offers"}</span>`;
+      }
+      return `<span class="price-none">Similar only</span><span class="price-store">${plural(similarCached.length, "product")}</span>`;
+    }
+    const inline = item?.cheapest;
+    if (inline && isFreshOffer(inline)) return freshOfferMarkup(inline);
+    if (comparable) {
+      return `<span class="price-none">No fresh price</span><span class="price-store">See offers${similar ? ` · ${similar} similar` : ""}</span>`;
+    }
+    return `<span class="price-none">Similar only</span><span class="price-store">Not confirmed equivalent</span>`;
   }
 
   function refreshPriceSlots(slug) {
@@ -513,7 +529,10 @@
   function ensurePrice(slug, { force = false } = {}) {
     if (!slug) return Promise.resolve();
     const item = getItem(slug);
-    if (!force && item && Number(item.mapped_offer_count) === 0) return Promise.resolve();
+    const totalOffers = item
+      ? (Number(item.offer_count ?? item.mapped_offer_count) || 0) + (Number(item.similar_count) || 0)
+      : 0;
+    if (!force && item && totalOffers === 0) return Promise.resolve();
 
     const cached = state.priceCache.get(slug);
     if (!force && cached) {
@@ -532,7 +551,7 @@
     state.priceCache.set(slug, { status: "loading" });
     afterPriceChange(slug);
 
-    const promise = api(`/v1/items/${encodeURIComponent(slug)}/prices`)
+    const promise = api(`/v1/groups/${encodeURIComponent(slug)}/prices`)
       .then((data) => {
         if (epoch !== state.cacheEpoch) return;
         state.priceCache.set(slug, { status: "ready", data });
@@ -602,25 +621,30 @@
 
   function itemCardMarkup(item) {
     const mapped = Number(item.mapped_offer_count) || 0;
+    const comparable = Number(item.offer_count ?? mapped) || 0;
+    const similar = Number(item.similar_count) || 0;
     const emoji = EMOJI[item.slug] || "🛒";
-    const label = mapped
-      ? `${item.name} — view ${plural(mapped, "mapped offer")}`
-      : `${item.name} — no confirmed prices yet`;
+    const badge = comparable ? `${comparable} comparable` : similar ? `${similar} similar` : "No prices";
+    const label = comparable
+      ? `${item.name} — view ${plural(comparable, "comparable offer")}${similar ? ` and ${plural(similar, "similar product")}` : ""}`
+      : similar
+        ? `${item.name} — view ${plural(similar, "similar product")}`
+        : `${item.name} — no prices yet`;
     return `<button type="button" class="item-card" data-slug="${esc(item.slug)}" data-mapped="${mapped > 0}" aria-label="${esc(label)}">
       <span class="item-card__top">
         <span class="item-card__cat">${esc(categoryLabel(item.category))}</span>
-        <span class="item-card__mapped ${mapped ? "" : "is-empty"}">${mapped ? `${mapped} mapped` : "Unpriced"}</span>
+        <span class="item-card__mapped ${mapped ? "" : "is-empty"}">${esc(badge)}</span>
       </span>
       <span class="item-card__art" aria-hidden="true">${emoji}</span>
       <span class="item-card__name">${esc(item.name)}</span>
-      <span class="item-card__unit">per ${esc(item.default_unit)} · catalogue unit</span>
+      <span class="item-card__unit">per ${esc(item.default_unit)} · ${item.source === "curated" ? "curated group" : "auto group"}</span>
       <span class="item-card__price" data-price-slug="${esc(item.slug)}">${priceSlotMarkup(item.slug, mapped)}</span>
     </button>`;
   }
 
   function heroMarkup(items) {
-    const mappedItems = items.filter((item) => Number(item.mapped_offer_count) > 0).length;
-    const totalMappings = items.reduce((sum, item) => sum + (Number(item.mapped_offer_count) || 0), 0);
+    const mappedItems = items.filter((item) => Number(item.offer_count ?? item.mapped_offer_count) > 0).length;
+    const totalMappings = items.reduce((sum, item) => sum + (Number(item.offer_count ?? item.mapped_offer_count) || 0), 0);
     let sourceValue = "—";
     let sourceNote = "source health unavailable";
     if (Array.isArray(state.sources)) {
@@ -647,14 +671,14 @@
       </div>
       <div class="hero-stats" aria-label="Catalogue at a glance">
         <div class="stat-tile">
-          <span class="stat-label">Tracked items</span>
+          <span class="stat-label">Product groups</span>
           <strong>${items.length}</strong>
-          <span class="stat-note">canonical ingredients</span>
+          <span class="stat-note">derived automatically</span>
         </div>
         <div class="stat-tile">
           <span class="stat-label">With prices</span>
           <strong>${mappedItems}</strong>
-          <span class="stat-note">${plural(totalMappings, "mapped offer")}</span>
+          <span class="stat-note">${plural(totalMappings, "comparable offer")}</span>
         </div>
         <div class="stat-tile">
           <span class="stat-label">Sources healthy</span>
@@ -698,6 +722,13 @@
           <div class="catalogue-main">
             <div class="catalogue-meta" id="catalogue-meta" aria-live="polite"></div>
             <div class="item-grid" id="item-grid"></div>
+            <section class="product-results-section" id="product-results-section" aria-label="Matching retailer products" hidden>
+              <div class="offers-head">
+                <h3>Matching retailer products</h3>
+                <span class="micro" id="product-results-meta"></span>
+              </div>
+              <div class="product-results" id="product-results"></div>
+            </section>
           </div>
         </div>
       </section>`;
@@ -732,7 +763,102 @@
     }
 
     grid.innerHTML = filtered.map(itemCardMarkup).join("");
-    observePriceCards();
+    renderProductResults();
+  }
+
+  function productCardMarkup(product) {
+    const current = product.current;
+    const fresh = current && current.freshness === "fresh" && current.availability !== "unavailable";
+    const store = retailerName(product.retailer_id, product.retailer_name);
+    const group = product.group_slug ? getItem(product.group_slug) : null;
+    const price = fresh
+      ? `<span class="product-result__price">${money(current.price_cents)}</span><span class="product-result__unit">${store}${current.valid_until ? "" : ""}</span>`
+      : `<span class="product-result__price product-result__price--none">${current ? "No fresh price" : "No price"}</span>`;
+    const meta = [
+      store,
+      product.brand,
+      product.size_text,
+      product.group_name ? `Group: ${product.group_name}` : null
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const url = safeExternalUrl(product.product_url);
+    const action = group
+      ? `<button type="button" class="product-result__link" data-action="open-item" data-slug="${esc(group.slug)}">Compare ${icon("arrow")}</button>`
+      : url
+        ? `<a class="product-result__link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">View product ${icon("external")}</a>`
+        : "";
+    return `<article class="product-result">
+      <div class="product-result__main">
+        <strong>${esc(product.name)}</strong>
+        <span class="micro">${esc(meta)}</span>
+      </div>
+      <div class="product-result__side">
+        ${price}
+        ${action}
+      </div>
+    </article>`;
+  }
+
+  function renderProductResults() {
+    const section = $("#product-results-section");
+    const container = $("#product-results");
+    const meta = $("#product-results-meta");
+    if (!section || !container || !meta) return;
+    const query = state.query.trim();
+    if (query.length < 2) {
+      section.hidden = true;
+      container.innerHTML = "";
+      return;
+    }
+    section.hidden = false;
+    if (state.productSearchStatus === "loading") {
+      meta.textContent = "Searching products…";
+      container.innerHTML = "";
+      return;
+    }
+    if (state.productSearchStatus === "error") {
+      meta.textContent = state.productSearchError || "Product search unavailable";
+      container.innerHTML = "";
+      return;
+    }
+    const results = Array.isArray(state.productResults) ? state.productResults : [];
+    meta.textContent = `${results.length} matching retailer product${results.length === 1 ? "" : "s"}`;
+    container.innerHTML = results.length
+      ? results.map(productCardMarkup).join("")
+      : '<p class="micro">No retailer products matched that search.</p>';
+  }
+
+  function scheduleProductSearch(query) {
+    if (state.productSearchTimer) clearTimeout(state.productSearchTimer);
+    const trimmed = String(query || "").trim();
+    const seq = ++state.productSearchSeq;
+    if (trimmed.length < 2) {
+      state.productResults = [];
+      state.productSearchStatus = "idle";
+      state.productSearchError = null;
+      renderProductResults();
+      return;
+    }
+    state.productSearchStatus = "loading";
+    renderProductResults();
+    state.productSearchTimer = setTimeout(() => {
+      api(`/v1/products?q=${encodeURIComponent(trimmed)}&limit=24`)
+        .then((data) => {
+          if (seq !== state.productSearchSeq) return;
+          state.productResults = Array.isArray(data.products) ? data.products : [];
+          state.productSearchStatus = "ready";
+          state.productSearchError = null;
+          renderProductResults();
+        })
+        .catch((error) => {
+          if (seq !== state.productSearchSeq) return;
+          state.productResults = [];
+          state.productSearchStatus = "error";
+          state.productSearchError = errorMessage(error);
+          renderProductResults();
+        });
+    }, 250);
   }
 
   function bindCatalogueControls() {
@@ -745,6 +871,7 @@
       const clear = $(".search-clear");
       if (clear) clear.hidden = !state.query;
       updateCatalogueResults();
+      scheduleProductSearch(state.query);
     });
 
     input.addEventListener("keydown", (event) => {
@@ -755,6 +882,7 @@
         const clear = $(".search-clear");
         if (clear) clear.hidden = true;
         updateCatalogueResults();
+        scheduleProductSearch("");
       }
     });
   }
@@ -780,6 +908,7 @@
     const color = retailerColor(offer.retailer_id);
     const fresh = offer.freshness === "fresh";
     const best = cheapestId && offer.public_id === cheapestId;
+    const isSimilar = !cheapestId && !best && offer.confidence != null && Number(offer.confidence) < 0.75;
     const store = retailerName(offer.retailer_id, offer.retailer_name);
     const freshness = ["fresh", "stale", "expired", "unavailable"].includes(offer.freshness)
       ? offer.freshness
@@ -797,6 +926,9 @@
     }
     if (offer.availability && offer.availability !== "in_stock" && offer.availability !== "unavailable") {
       chips.push(`<span class="badge badge--unavailable">${esc(titleCase(offer.availability))}</span>`);
+    }
+    if (isSimilar) {
+      chips.push(`<span class="badge badge--similar">Similar · ${Math.round(Number(offer.confidence) * 100)}%</span>`);
     }
 
     const url = safeExternalUrl(offer.product_url);
@@ -834,11 +966,12 @@
 
   function offersMarkup(data) {
     const offers = Array.isArray(data?.offers) ? data.offers.slice() : [];
-    if (!offers.length) {
+    const similar = Array.isArray(data?.similar) ? data.similar.slice() : [];
+    if (!offers.length && !similar.length) {
       return `<div class="inline-empty inline-empty--compact">
         <span class="inline-empty__art" aria-hidden="true">🧾</span>
         <h3>No offers recorded yet.</h3>
-        <p>This item has a mapping, but no current price snapshot. The next successful ingestion will fill this in.</p>
+        <p>This group has retailer products, but no current price snapshot. The next successful ingestion will fill this in.</p>
       </div>`;
     }
 
@@ -850,15 +983,34 @@
     const fresh = sorted.filter(isFreshOffer);
     const cheapest = fresh[0] || null;
     const cheapestId = cheapest ? cheapest.public_id : null;
-
-    return `<div class="offers-head">
-        <h3>Current offers</h3>
-        <span class="micro">${fresh.length} fresh of ${offers.length} mapped</span>
-      </div>
-      <ul class="offers-list">
-        ${sorted.map((offer) => offerCardMarkup(offer, cheapestId)).join("")}
-      </ul>
-      <p class="sheet-footnote">${icon("info")} Fresh offers are ranked by unit price, then pack price. Catalogue observations are not guaranteed shelf prices or stock; stale and expired offers are shown for reference but excluded from estimates.</p>`;
+    const comparableMarkup = sorted.length
+      ? `<div class="offers-head">
+          <h3>Comparable offers</h3>
+          <span class="micro">${fresh.length} fresh of ${sorted.length} comparable</span>
+        </div>
+        <ul class="offers-list">
+          ${sorted.map((offer) => offerCardMarkup(offer, cheapestId)).join("")}
+        </ul>`
+      : `<div class="inline-empty inline-empty--compact">
+          <span class="inline-empty__art" aria-hidden="true">🧪</span>
+          <h3>No high-confidence equivalents yet.</h3>
+          <p>Products below are similar, but not confirmed as the same item, so they are left out of price comparisons.</p>
+        </div>`;
+    const similarMarkup = similar.length
+      ? `<div class="offers-head offers-head--similar">
+          <h3>Similar products</h3>
+          <span class="micro">Lower confidence · not compared as equivalent</span>
+        </div>
+        <ul class="offers-list">
+          ${similar
+            .slice()
+            .sort((a, b) => compareOffers(a, b))
+            .map((offer) => offerCardMarkup(offer, null))
+            .join("")}
+        </ul>`
+      : "";
+    return `${comparableMarkup}${similarMarkup}
+      <p class="sheet-footnote">${icon("info")} Comparable offers are ranked by unit price, then pack price. Lower-confidence products are shown as similar only and never used for the cheapest price. Catalogue observations are not guaranteed shelf prices or stock; stale and expired offers are excluded from estimates.</p>`;
   }
 
   function renderItemDialogBody(slug) {
@@ -876,7 +1028,9 @@
     }
 
     document.title = `${item.name} — cheapchop`;
-    const mapped = Number(item.mapped_offer_count) || 0;
+    const comparable = Number(item.offer_count ?? item.mapped_offer_count) || 0;
+    const similar = Number(item.similar_count) || 0;
+    const mapped = comparable + similar;
     const inList = state.list.includes(slug);
     const emoji = EMOJI[item.slug] || "🛒";
     const cached = state.priceCache.get(slug);
@@ -885,8 +1039,8 @@
     if (mapped === 0) {
       body = `<div class="inline-empty inline-empty--compact">
         <span class="inline-empty__art" aria-hidden="true">🧺</span>
-        <h3>No confirmed retailer mapping yet.</h3>
-        <p>Add a confirmed SKU match with the cheapchop matching CLI, then run an ingestion. Unconfirmed matches never appear here as prices.</p>
+        <h3>No retailer offers for this group yet.</h3>
+        <p>Products without a measurable pack size or matching category stay searchable as individual retailer products, but are not grouped for comparison.</p>
       </div>`;
     } else if (!cached || cached.status === "loading") {
       body = `<div class="loading-card loading-card--inline"><span class="spinner" aria-hidden="true"></span><p>Checking fresh offers…</p></div>`;
@@ -909,9 +1063,11 @@
         <div class="item-sheet-intro">
           <p class="eyebrow">${esc(categoryLabel(item.category))} · compared per ${esc(item.default_unit)}</p>
           <h2 id="item-dialog-title">${esc(item.name)}</h2>
-          <p class="sheet-lead">${mapped
-            ? `${plural(mapped, "confirmed retailer mapping")}. Fresh offers are ranked by unit price; older offers stay visible for reference.`
-            : "This canonical ingredient has no confirmed retailer SKUs yet."}</p>
+          <p class="sheet-lead">${comparable
+            ? `${plural(comparable, "comparable offer")}${similar ? ` plus ${plural(similar, "similar product")} shown separately` : ""}. Fresh offers are ranked by unit price; older offers stay visible for reference.`
+            : similar
+              ? `${plural(similar, "similar product")} found, but confidence is too low to treat them as equivalent. They are listed for reference only.`
+              : "This product group has no retailer offers yet."}</p>
           <div class="item-sheet-actions">
             <button type="button" class="btn ${inList ? "btn-ink" : "btn-outline"}" data-action="toggle-list" data-slug="${esc(slug)}" aria-pressed="${inList}">${listToggleLabel(slug)}</button>
           </div>
@@ -928,7 +1084,10 @@
     }
     renderItemDialogBody(slug);
     const item = getItem(slug);
-    if (item && Number(item.mapped_offer_count) > 0) {
+    const totalOffers = item
+      ? (Number(item.offer_count ?? item.mapped_offer_count) || 0) + (Number(item.similar_count) || 0)
+      : 0;
+    if (item && totalOffers > 0) {
       const cached = state.priceCache.get(slug);
       if (!cached || cached.status === "idle") ensurePrice(slug);
     }
@@ -1597,6 +1756,9 @@
     if (name === "catalogue" && !state.unauthorized && !(state.loading && !state.items) && Array.isArray(state.items) && state.items.length) {
       bindCatalogueControls();
       updateCatalogueResults();
+      if (state.query.trim().length >= 2 && state.productSearchStatus === "idle") {
+        scheduleProductSearch(state.query);
+      }
     }
     if (name === "list" && !state.unauthorized && state.list.length) {
       ensureCompare();
@@ -1680,6 +1842,10 @@
     state.cacheEpoch += 1;
     state.priceCache.clear();
     state.pricePromises.clear();
+    state.productResults = [];
+    state.productSearchStatus = "idle";
+    state.productSearchError = null;
+    state.productSearchSeq += 1;
     state.compare = { key: null, status: "idle", data: null, error: null };
     state.lastListModel = null;
     const hadItems = Array.isArray(state.items);
@@ -1691,12 +1857,17 @@
 
     try {
       const [itemsResult, sourcesResult] = await Promise.allSettled([
-        api("/v1/items?limit=500"),
+        api("/v1/groups?limit=500"),
         api("/v1/sources")
       ]);
 
       if (itemsResult.status === "fulfilled") {
-        state.items = Array.isArray(itemsResult.value.items) ? itemsResult.value.items : [];
+        const groups = Array.isArray(itemsResult.value.groups) ? itemsResult.value.groups : [];
+        state.items = groups.map((group) => ({
+          ...group,
+          mapped_offer_count:
+            (Number(group.offer_count) || 0) + (Number(group.similar_count) || 0)
+        }));
         state.itemsError = null;
       } else {
         state.itemsError = errorMessage(itemsResult.reason);
@@ -1839,6 +2010,7 @@
         const clear = $(".search-clear");
         if (clear) clear.hidden = true;
         updateCatalogueResults();
+        scheduleProductSearch("");
         break;
       }
       case "clear-filters": {
@@ -1850,6 +2022,7 @@
         const clear = $(".search-clear");
         if (clear) clear.hidden = true;
         updateCatalogueResults();
+        scheduleProductSearch("");
         break;
       }
       case "refresh-data": {

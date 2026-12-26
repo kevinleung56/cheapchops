@@ -211,3 +211,36 @@ def test_match_add_list_and_prices_show(cli_env, session_factory):
 
     missing = cli_env.invoke(app, ["prices", "show", "not-a-thing"])
     assert missing.exit_code != 0
+
+
+def test_groups_rebuild_list_and_show_cli(cli_env, session):
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="yog-1kg",
+        name="Greek Style Natural Yogurt 1kg",
+        price_cents=500,
+        pack_quantity=1,
+        pack_unit="kg",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+    )
+    rebuilt = cli_env.invoke(app, ["groups", "rebuild"])
+    assert rebuilt.exit_code == 0, rebuilt.output
+    assert "Groups rebuilt" in rebuilt.output
+
+    listed = cli_env.invoke(app, ["groups", "list", "--q", "greek", "--json"])
+    assert listed.exit_code == 0, listed.output
+    rows = json.loads(listed.output)
+    assert rows[0]["slug"] == "greek-yoghurt"
+    assert rows[0]["comparable"] is True
+    assert rows[0]["cheapest"]["price_cents"] == 500
+
+    shown = cli_env.invoke(app, ["groups", "show", "greek-yoghurt", "--json"])
+    assert shown.exit_code == 0, shown.output
+    payload = json.loads(shown.output)
+    assert payload["group"]["slug"] == "greek-yoghurt"
+    assert len(payload["offers"]) == 1
+    assert payload["similar"] == []
+
+    missing = cli_env.invoke(app, ["groups", "show", "not-a-group"])
+    assert missing.exit_code != 0
