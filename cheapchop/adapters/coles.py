@@ -13,6 +13,7 @@ from cheapchop.ingestion.adapters.base import (
     PlanContext,
     RawResponse,
     SourceAdapter,
+    SourceBlockedError,
 )
 from cheapchop.ingestion.packsize import parse_pack_size
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
@@ -46,7 +47,7 @@ def _extract_next_data(text: str) -> dict[str, Any]:
             "unusual traffic",
         )
         if any(marker in lowered for marker in challenge_markers):
-            raise ParseError("Coles bot-check/challenge page (no product data)")
+            raise SourceBlockedError("Coles bot-check/challenge page (no product data)")
         raise ParseError("Coles page missing __NEXT_DATA__ (unexpected page shape)")
     try:
         payload = json.loads(node.text())

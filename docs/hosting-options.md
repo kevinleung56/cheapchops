@@ -6,6 +6,8 @@
 
 **Repo state note:** this research was carried out while the PWA was being added, then reconciled with the finished working tree: `web/` (HTML/CSS/JS PWA, manifest, service worker, icons), `CHEAPCHOP_CORS_ORIGINS`, `CHEAPCHOP_WEB_DIR`, the StaticFiles mount in `cheapchop/api/app.py`, and `COPY web ./web` in the `Dockerfile` are now present (not yet deployed or pushed when this note was written). The hosting recommendations below have not been re-verified against the deployed image, and nothing was signed up, deployed or billed.
 
+**Scheduler update (2026-12-26):** the repo now schedules ingestion with `cheapchop ingest tick --source all` every 15–30 minutes, not a twice-daily `ingest run --source all`. The tick is cheap and makes no retailer request unless a source is due; it stores due times/cooldowns in `source_schedules`. ALDI runs its full plan every 12 h when due; Coles is adaptive (at most one robots-allowed request per due event, with persisted 4h → 12h → 24h → 48h challenge cooldowns). Alerts/health are visible through `/v1/sources` (`schedule` field) and `cheapchop sources status`. The Northflank recipe and practical scheduling rules below are updated for this; a few cost/alternative notes still mention the earlier twice-daily model.
+
 ## Bottom line
 
 | Need | Best free-if-possible pick | Low-cost fallback |
@@ -14,7 +16,7 @@
 | PWA hosting | **Same FastAPI container** via `StaticFiles` (one origin, no CORS) — or Cloudflare Pages free if the PWA is split out | Caddy on the same VPS serving PWA + API |
 | PostgreSQL 16 | Northflank Postgres 16 addon (inside the US$20/mo Sandbox allowance); **Neon Free** in Sydney if using another compute host | Postgres 16 container on the VPS |
 | Persistent raw snapshots | Northflank persistent volume mounted at `/data` on API service and ingest job | VPS disk |
-| Scheduled ingestion, 06:00/18:00 Australia/Sydney | Northflank cron job with `timeZone: Australia/Sydney` (`0 6,18 * * *`) | `cron`/systemd timer on the VPS |
+| Scheduled ingestion (adaptive tick) | Northflank cron job running `cheapchop ingest tick --source all` every 15–30 minutes (usually a no-op; only due sources fetch) | `cron`/systemd timer on the VPS |
 | Approximate cost | **US$0** if resource usage stays under US$20/mo; card required for identity checks | ~US$5/mo + optional domain |
 
 **Recommendation:** start with **Northflank Sandbox**, with one Docker image serving both the API and the PWA at `/`, one Postgres 16 addon, one persistent volume at `/data`, and one cron job using the same image and volume. It is the only candidate checked that combines an always-on Docker service, managed PostgreSQL, a precise timezone-aware scheduler and persistent storage in a standing free allowance, on one platform, for a small personal project. Its two important compromises are that the managed Australian region is **Melbourne** (GCP `australia-southeast2`, per Northflank's public regions API), not Sydney, and that the US$20/mo allowance requires a card and its overage enforcement is not fully documented.
@@ -31,7 +33,7 @@ Do not rely on Render Free, Koyeb Free or Railway Free for this workload (reason
 - **PWA:** static HTML/CSS/JS, manifest, service worker and icons in `web/`, copied into the Docker image at `/app/web` and served at `/`. The hosting steps below describe what the host must provide.
 - **PostgreSQL 16:** schema managed by Alembic; `cheapchop db upgrade` finds `alembic.ini` and `migrations/` in `/app` in the Docker image. `cheapchop seed load` upserts seed data.
 - **Database URL format:** SQLAlchemy + psycopg 3, so the URL must start with `postgresql+psycopg://`. Managed providers commonly hand out `postgresql://` or `postgres://`; rewrite the scheme. URL-encode special characters in the password.
-- **Scheduled ingestion:** `cheapchop ingest run --source all` at 06:00 and 18:00 Australia/Sydney. ALDI is enabled by default; Coles is disabled in `config/sources.yml`. The 18:00 run acts as an idempotent retry; a failed source exits non-zero.
+- **Scheduled ingestion:** `cheapchop ingest tick --source all` every 15–30 minutes. Tick state is persisted, so most ticks make no request: ALDI runs when its ~12 h interval is due; Coles makes at most one request per due event and backs off on challenges. `cheapchop ingest run --source all` remains an explicit full run for ad-hoc use. A tick exits non-zero only when an attempted source fails.
 - **Raw snapshots:** `CHEAPCHOP_RAW_DATA_DIR` (set to `/data/raw` in the image). Snapshots are content-addressed local files written by ingestion; `cheapchop ingest replay <run-id>` needs those files on the machine running the replay. The database stores references to them. Nothing in the app writes raw snapshots to object storage.
 - **Authentication:** binding off-loopback requires `CHEAPCHOP_API_TOKEN`; the middleware returns 401 for `/v1/*` without `Authorization: Bearer <token>`. `/health` is open. There is still **no unauthenticated public read mode** (`cheapchop serve` refuses to start off-loopback without a token). CORS is off by default and is enabled only when `CHEAPCHOP_CORS_ORIGINS` is set (see the PWA section).
 
@@ -69,7 +71,7 @@ Do not rely on Render Free, Koyeb Free or Railway Free for this workload (reason
 **Oracle Cloud Always Free**
 - Official [Free Tier docs](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier.htm): the trial gives US$300 for up to 30 days; most users need a mobile number and a credit card to sign up, and the card is not charged unless you upgrade. Always Free resources remain after the trial. Choose the **home region** carefully: Always Free compute can only be created in the home region, and it cannot be changed later.
 - Current [Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm) (the allowance was **reduced in 2026**; older guides saying 4 OCPU / 24 GB are stale): Ampere A1 `VM.Standard.A1.Flex` gets 1,500 OCPU-hours and 9,000 GB-hours per month, equivalent to **2 OCPUs and 12 GB** for Always Free tenancies; up to two AMD `VM.Standard.E2.1.Micro` instances (1/8 OCPU, 1 GB, 50 Mbps internet); 200 GB block volume storage **including boot volumes**; five volume backups; 10 TB/month outbound; 20 GB object storage. A1 capacity is not guaranteed: "out of host capacity" is a documented normal condition and the docs suggest trying another availability domain, waiting, or upgrading to Pay As You Go.
-- **Idle reclamation:** Oracle "may reclaim" Always Free compute instances that are idle over a 7-day period: CPU 95th percentile under 20%, network under 20%, and (A1 only) memory under 20%. cheapchop's twice-daily fetching and low-traffic API will be far under those thresholds. Reclamation is a real risk for this workload; do not assume a small cron keeps the VM "active enough".
+- **Idle reclamation:** Oracle "may reclaim" Always Free compute instances that are idle over a 7-day period: CPU 95th percentile under 20%, network under 20%, and (A1 only) memory under 20%. cheapchop's small scheduled ticks and low-traffic API may fall under those thresholds. Reclamation is a real risk for this workload; do not assume a small cron keeps the VM "active enough".
 - There is no free managed PostgreSQL on Oracle; the free databases are Oracle Autonomous AI Database, NoSQL and MySQL HeatWave. PostgreSQL 16 would be a container on the VM, which keeps costs at zero but makes you responsible for backups, upgrades and TLS.
 
 **Google Cloud Run**
@@ -145,10 +147,10 @@ Sources:
 
 **Practical scheduling rules for cheapchop:**
 
-1. Use a scheduler that keeps time in `Australia/Sydney` rather than a UTC-only cron, because 06:00/18:00 Sydney shifts by an hour at daylight-saving changes. Northflank, Cloud Scheduler, GitHub Actions (with `timezone: Australia/Sydney`) and systemd timers on a VM can all express this; Railway free/Hobby and Render cron default to UTC.
+1. Use a scheduler with a reliable timezone for whatever fixed local windows you want (for example alert timestamps), and run `cheapchop ingest tick --source all` every 15–30 minutes. Tick due times are persisted instants, so a daylight-saving change does not shift an interval cadence; if you run the command from UTC-only cron, it still works for tick. Northflank and Cloud Scheduler offer IANA timezone fields; systemd timers support timezone suffixes; GitHub Actions schedules support an optional `timezone`.
 2. Run ingestion where the raw volume lives. GitHub Actions can trigger a job or run it as a backup, but an ephemeral runner cannot be the only place raw snapshots are written. If you ever run ingestion in GitHub Actions, you must copy `data/raw` to durable storage and restore it before replay; the repo's `.gitignore` correctly excludes `data/raw` from Git.
-3. Keep the schedule fail-safe: `--source all` already exits non-zero if a source fails; run twice daily (the 18:00 run is the retry), set a concurrency policy that prevents overlapping runs, and check `/v1/sources` or `cheapchop sources status` for health. A sleeping app cannot run an in-process cron; none of the recommended platforms sleep, but Render Free and Railway Free do.
-4. `CHEAPCHOP_SCHEDULE_TIMEZONE` exists in settings but nothing in the CLI reads it for scheduling today. The scheduler itself must carry the timezone.
+3. Keep the schedule fail-safe: `cheapchop ingest tick --source all` makes no request when nothing is due, exits non-zero only when an attempted source fails, and stores backoff/cooldown in Postgres. Set a concurrency policy that prevents overlapping runs (the scheduler also claims a due source with a short in-flight hold), and check `/v1/sources` (`schedule` field) or `cheapchop sources status` for next due time, cooldown and run counters. A sleeping app cannot run an in-process cron; none of the recommended platforms sleep, but Render Free and Railway Free do.
+4. Use `cheapchop ingest run --source <id>` only for explicit ad-hoc/full runs. It ignores scheduler cadence and can issue a whole request plan; don't point the frequent cron at it. `CHEAPCHOP_SCHEDULE_TIMEZONE` is not used for tick due times; anything requiring a Sydney wall-clock schedule needs the platform scheduler's timezone setting.
 
 ## PWA / web UI hosting
 
@@ -273,16 +275,16 @@ Create a manual job `cheapchop-migrate` from the same image:
 
 Create a cron job `cheapchop-ingest` from the same image:
 
-- **Command override:** `cheapchop ingest run --source all`
-- **Plan:** `nf-compute-20` (0.2 vCPU / 512 MB, US$5.40/mo if it ran continuously; two short runs a day cost only cents).
-- **Schedule:** `0 6,18 * * *`
+- **Command override:** `cheapchop ingest tick --source all`
+- **Plan:** `nf-compute-20` (0.2 vCPU / 512 MB, US$5.40/mo if it ran continuously; frequent very short ticks cost only cents).
+- **Schedule:** `*/15 * * * *` (15-minute cadence; the tick itself does nothing and exits quickly when no source is due). A `*/30 * * * *` cadence is also fine if you want fewer cold starts; Coles's default spacing is 60 minutes.
 - **Time zone:** `Australia/Sydney` (IANA timezone field in the job's cron settings; follows daylight saving)
-- **Concurrency policy:** `forbid` — if a run is still active at the next slot, skip the new slot instead of double-fetching.
-- **Deadline / retries:** set an active deadline of e.g. 1800 seconds; keep retries low (0 or 1). The 18:00 run is the built-in retry; preventing overlap and duplicate runs is more important than aggressive retries.
+- **Concurrency policy:** `forbid` — if a tick is still active at the next slot, skip the new slot instead of overlapping. Coles also claims a due source with a short in-flight hold in Postgres.
+- **Deadline / retries:** set an active deadline of e.g. 900–1800 seconds; keep retries low (0 or 1). Cooldowns and due times are persisted, so a missed tick is retried on the next tick without duplicate requests.
 - **Volume:** attach `cheapchop-data` at `/data` (RWX) so raw snapshots and DB references stay together.
 - **Env:** `CHEAPCHOP_DATABASE_URL`, `CHEAPCHOP_CONFIG_DIR`, `CHEAPCHOP_RAW_DATA_DIR=/data/raw`, fetch delay/retry settings. No API token.
-- **Expected behaviour:** ALDI is the only enabled automated source; Coles stays disabled. Each adapter failure is isolated and recorded in source health; the process exits non-zero if a source fails, so the job run shows failed and can be investigated. `config/sources.yml` is baked into the image by the Dockerfile; changing it requires a new image/build.
-- **Monitoring:** check the job's run history after the first few scheduled executions; query `/v1/sources` with the bearer token or run `cheapchop sources status` as a manual job. Remember that offers age out to stale after 36 h, so two consecutive missed runs make existing automated offers stale.
+- **Expected behaviour:** ALDI runs its full plan when due (~12 hourly); Coles is adaptive and enabled, making at most one robots-allowed request per due event and entering persisted 4h/12h/24h/48h cooldowns on a challenge. Manual entries are an interval source (12 h default). Each adapter failure is isolated and recorded in source health plus the `schedule` fields; the job exits non-zero when an attempted source fails. `config/sources.yml` is baked into the image by the Dockerfile; changing it requires a new image/build.
+- **Monitoring:** check the job's run history after the first few scheduled executions; query `/v1/sources` (including `schedule.next_attempt_at`/`cooldown_until`/counters) with the bearer token or run `cheapchop sources status`. Offers age out to stale after 36 h; Coles cooldowns deliberately leave Coles offers stale rather than bypassing a challenge.
 
 ### 7. Raw snapshots, replay and backups
 
@@ -316,7 +318,7 @@ Using Northflank's published rates and the smallest sensible plans (all estimate
 | Item | Estimate / month |
 | --- | --- |
 | API service `nf-compute-20` (0.2 vCPU / 512 MB, always on) | US$5.40 |
-| Ingestion cron `nf-compute-20`, two short runs/day | < US$0.10 |
+| Ingestion cron `nf-compute-20`, ticks every 15–30 min (mostly no-op) | < US$0.50 |
 | PostgreSQL 16 addon (0.1 vCPU / 256 MB, 10 GiB disk) | ~US$3.87 |
 | Persistent volume 1–2 GB | ~US$0.12–0.23 |
 | Egress (assume a few GB at US$0.06/GB) | ~US$0.10–0.30 |
@@ -333,7 +335,7 @@ Both fit under the US$20 Sandbox allowance, but the `nf-compute-20` start leaves
 2. Create an Always Free A1 instance (2 OCPU / 12 GB total allowance) if capacity is available, or an AMD micro (1/8 OCPU, 1 GB) as fallback. Boot volume 50 GB leaves 150 GB of the 200 GB block allowance. Ubuntu image, SSH key only.
 3. Install Docker Engine + Compose plugin. Copy the repo, create `.env` with `CHEAPCHOP_DATABASE_URL=postgresql+psycopg://cheapchop:<strong-password>@db:5432/cheapchop`, `CHEAPCHOP_API_TOKEN`, `CHEAPCHOP_RAW_DATA_DIR=/data/raw`, fetch settings. Add an `api` service built from `Dockerfile`, a Caddy reverse proxy (automatic Let's Encrypt TLS) serving the PWA + API on one domain, and Postgres 16; bind-mount a host directory at `/data` for raw snapshots and a named volume for Postgres.
 4. Run `docker compose run --rm api cheapchop db upgrade && docker compose run --rm api cheapchop seed load` (or `docker compose exec api ...`).
-5. Add a systemd timer or cron with `CRON_TZ=Australia/Sydney` running `docker compose exec -T api cheapchop ingest run --source all` at 06:00/18:00. Example systemd timer: `OnCalendar=*-*-* 06,18:00:00 Australia/Sydney` (systemd supports the timezone suffix).
+5. Add a systemd timer or cron running `docker compose exec -T api cheapchop ingest tick --source all` every 15–30 minutes. Example systemd timer: `OnCalendar=*:0/15` (the tick itself decides what is due; no Sydney wall-clock windows are needed).
 6. Schedule nightly `pg_dump` and raw-directory backup to another location. Accept that Oracle may reclaim the VM if it stays below the idle thresholds; keep the recipe in version control and backups restorable so you can recreate it.
 7. PWA is served by Caddy from a static directory on the same origin as the API; no CORS. Auth works the same way as the Northflank recipe.
 
@@ -342,8 +344,8 @@ Both fit under the US$20 Sandbox allowance, but the `nf-compute-20` start leaves
 1. Create a GCP project with a billing account; enable Cloud Run, Cloud Scheduler, Artifact Registry and Cloud Storage APIs. Create an Artifact Registry Docker repo and a GCS bucket in `australia-southeast1`.
 2. Create a Neon Free project in **AWS Sydney (`aws-ap-southeast-2`)**, PostgreSQL **16**; copy the pooled/direct connection string and rewrite it to `postgresql+psycopg://`.
 3. Build/push the image to Artifact Registry (within the 0.5 GB free allowance). Deploy a Cloud Run service `cheapchop-api` in `australia-southeast1`: port 8000, 512 MiB, request-based billing, min instances 0, max instances 2, env/secrets for DB URL and API token. If the PWA is in the image, it is served from the same `*.run.app` origin (no CORS); otherwise deploy the PWA to Cloudflare Pages and add CORS.
-4. Create a Cloud Run **job** `cheapchop-ingest` from the same image, command override `cheapchop ingest run --source all`, region `australia-southeast1`, env DB URL and raw dir `/data/raw`, and a Cloud Storage volume mount at `/data` (`gcloud run jobs update ... --add-volume mount-path=/data,type=cloud-storage,bucket=<bucket>`); set a task timeout such as 900 seconds.
-5. Create a Cloud Scheduler job for `0 6,18 * * *` with timezone `Australia/Sydney`, target the Cloud Run job's `:run` endpoint with OAuth as a service account holding `roles/run.invoker`. Disable retries or set a short retry policy to avoid duplicate runs.
+4. Create a Cloud Run **job** `cheapchop-ingest` from the same image, command override `cheapchop ingest tick --source all`, region `australia-southeast1`, env DB URL and raw dir `/data/raw`, and a Cloud Storage volume mount at `/data` (`gcloud run jobs update ... --add-volume mount-path=/data,type=cloud-storage,bucket=<bucket>`); set a task timeout such as 300 seconds.
+5. Create a Cloud Scheduler job for `*/15 * * * *` with timezone `Australia/Sydney`, target the Cloud Run job's `:run` endpoint with OAuth as a service account holding `roles/run.invoker`. Disable retries or set a short retry policy to avoid duplicate ticks; the tick persists due times/cooldowns.
 6. Run migrations/seeding as a one-off Cloud Run job (same image, command `cheapchop db upgrade && cheapchop seed load`, no GCS mount) before first traffic. Replay is a manual Cloud Run job execution with `cheapchop ingest replay <run-id>` and the same GCS mount.
 7. Costs: Cloud Run API/job compute, Scheduler and small GCS usage will likely fit or nearly fit the always-free allowances, but **Sydney is Tier 2 and GCS Sydney is not in the US-only free tier**; expect a small nonzero bill (cents to low dollars per month) and configure a budget alert. Neon Free stays free for this workload.
 
@@ -352,7 +354,7 @@ Both fit under the US$20 Sandbox allowance, but the `nf-compute-20` start leaves
 1. Create an Ubuntu 24.04 VPS in Sydney with a 1 GB plan (Vultr `vc2-1c-1gb`, US$5/mo; or equivalent Linode Nanode). Add your SSH key; firewall allow only SSH, 80 and 443 (and restrict SSH by key/source).
 2. Point a domain's A/AAAA records at the VPS. Install Docker + Compose and Caddy (or run Caddy in Compose) for automatic TLS.
 3. Deploy the same pattern as Oracle: Postgres 16 + API (PWA at `/`) + Caddy + host-mounted `/data`. Run migrations and seed once.
-4. Add `cron` with `CRON_TZ=Australia/Sydney` (or a systemd timer with the `Australia/Sydney` timezone suffix) calling `docker compose exec -T api cheapchop ingest run --source all` at 06:00 and 18:00.
+4. Add `cron` calling `docker compose exec -T api cheapchop ingest tick --source all` every 15–30 minutes.
 5. Back up nightly: `pg_dump` and a tar of `/data/raw`, copied off the VPS (provider snapshot or object storage). Monitor disk and memory; tune Postgres `shared_buffers` to ~128 MB to fit in 1 GB.
 6. Total: ~US$5/mo + optional domain registration. If you need more RAM, a 2 GB VPS is usually ~US$10–12/mo.
 

@@ -60,13 +60,15 @@ Optional manual entries live in `config/manual_prices.yml` (see the commented ex
 # Safe check first (fetch + parse + validate, no database writes)
 .venv/bin/cheapchop ingest run --source aldi --dry-run
 
-# Real ingestion (ALDI is enabled by default; manual is the empty template)
+# Real ingestion (explicit full runs; ALDI and manual)
 .venv/bin/cheapchop ingest run --source manual
 .venv/bin/cheapchop ingest run --source aldi
-.venv/bin/cheapchop ingest run --source all
+
+# Scheduler tick (safe to run often; only due sources make requests)
+.venv/bin/cheapchop ingest tick --source all
 ```
 
-> **Coles is disabled by default.** Phase 0 observed a JS challenge on Coles pages; the Coles adapter is implemented and fixture-tested, but `config/sources.yml` leaves it `enabled: false` until a later probe passes. Set it to `true` there if you accept the behaviour in your environment, then `ingest run --source coles [--dry-run]`.
+> **Coles uses adaptive scheduling.** It is enabled in `config/sources.yml` with `schedule.mode: adaptive`. A tick makes at most one robots-allowed request (discovery `/on-special` or one mapped product page) when due, and stops with a persisted cooldown (4h → 12h → 24h → 48h, with jitter) when Coles serves its JS challenge. The parser has been verified against live Coles responses, but Coles availability is intermittent and no challenge is bypassed. Use `ingest tick --source coles` for scheduled-style checks; `ingest run --source coles` is a forced full run for ad hoc testing. Manual entries remain the fallback for gaps. See `docs/superpowers/specs/2026-12-26-adaptive-ingestion-scheduler-design.md`.
 
 Inspect what was ingested and confirm mappings:
 
@@ -149,7 +151,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 
 ## Adapters
 
-- **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, optional `/search/products?q=...` and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests even if they drop out of listings. Challenge/bot-check pages are parse failures. Store context defaults to `network_default` unless configured. **Disabled in default config:** Phase 0 pass 1 was challenge-blocked; pass 2 (~9.4 h later) recovered intermittently. Fixtures/tests pass and it can be enabled in `config/sources.yml` if you accept the behaviour.
+- **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, optional `/search/products?q=...` and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests even if they drop out of listings. Challenge/bot-check pages raise `SourceBlockedError` (recorded as `blocked`, never bypassed). Store context defaults to `network_default` unless configured. **Enabled with adaptive scheduling:** live responses have parsed correctly (58 offers from `/on-special`; product pages), while access remains intermittent; cooldowns and rate limits are persisted and exposed in source health.
 - **ALDI** (`cheapchop/adapters/aldi.py`): parses category product tiles (category sitemap URLs) and direct product pages; optional `/results?query=...` search via config. Pack sizes handled for `g`, `kg`, `mL`, `L`, `each`, and per-kg items.
 - **Manual** (`cheapchop/adapters/manual.py`): one YAML run can span retailers; updates only `(manual, retailer_id)` health rows and never overwrites automated health.
 
@@ -174,9 +176,17 @@ macOS: edit `scripts/com.cheapchop.ingest.plist` (replace `/Users/YOU/cheapchops
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cheapchop.ingest.plist
 ```
 
-It schedules 06:00 and 18:00 local time with `StartCalendarInterval`; launchd fires a missed run on wake. On Linux use a systemd timer or cron with the same command `cheapchop ingest run --source all`. The 18:00 run acts as an idempotent retry.
+It runs `cheapchop ingest tick --source all` every 15 minutes via `StartInterval`; the tick reads persisted due times and makes no retailer request when nothing is due. On Linux run the same command from cron or a systemd timer every 15–30 minutes. `cheapchop ingest run --source all` remains an explicit full run for ad hoc testing and is not the scheduled command.
 
-**Gate note before unattended scheduling:** Phase 0 pass 1 plus a time-separated pass 2 ~9.4 hours later and repeat live ALDI ingestion succeeded (see `docs/phase0-report.md`), so ALDI is enabled for development use. ALDI stayed stable across both probes; Coles was blocked in pass 1 then recovered intermittently in pass 2, so it remains disabled in `config/sources.yml`. The full 24-hour stability gate still needs a third probe at/after `2026-12-26T13:33Z` (`2026-12-27 00:33 AEDT`): run `.venv/bin/python scripts/phase0_probe.py --delay 1.5` before enabling unattended scheduling.
+**How the scheduler behaves**
+
+- **Interval sources** (ALDI; manual defaults to the same): run the adapter's full request plan when due, normally every 720 minutes, then back off (15m → 30m → 60m → 120m → 360m + jitter) on failure.
+- **Adaptive Coles:** makes at most one request per due tick. Discovery (`/on-special`) is due every 12 hours; mapped product pages are due once their default-location `last_checked_at` is over 24 hours old (before the 36-hour freshness cutoff), least-recently-checked first. Discovery offers refresh matched mapped SKUs without an extra product request. A successful attempt cannot be followed by another request for at least 60 minutes.
+- **Challenges:** the first challenge stops the attempt (`blocked`) and starts a persisted cooldown. The cooldown level increases 4h → 12h → 24h → 48h on repeated challenges (capped at 48h, ±10% jitter); each success steps the level down one tier.
+- **State** lives in `source_schedules` (due time, cooldown level/until, last request, consecutive successes/failures and run counters), survives restarts, and is shown by `cheapchop sources status` and the `/v1/sources` API/PWA Data view. An overlapping tick claims a due source with a short in-flight hold, so it cannot double-fetch.
+- **No bypass:** Coles `/search/` stays disabled; only robots-allowed discovery and product pages are used.
+
+**Coles access caveat:** Phase 0 pass 1 was challenge-blocked; pass 2 (~9.4 hours later) recovered intermittently, and later live checks showed the same pattern (valid HTML parsed into 58 offers, then challenges after a burst). The adaptive mode is designed for that reality and is the default Coles path, but it has not yet been proven over days on a cloud IP. If it stays blocked, entries age stale and manual Coles prices cover gaps. A full 24-hour probe is still useful before relying on unattended Coles coverage: `.venv/bin/python scripts/phase0_probe.py --delay 1.5`.
 
 ## Tests
 
@@ -191,7 +201,7 @@ CI (`.github/workflows/ci.yml`) runs the same tests against PostgreSQL 16 on fre
 
 See **`docs/hosting-options.md`** for the checked 2026 comparison, caveats and step-by-step recipes. The short version:
 
-- **Recommended free-if-possible:** Northflank Developer Sandbox in Melbourne (`australia-southeast`), one Docker service serving API + PWA at `/`, Postgres 16 addon, persistent volume at `/data` for raw snapshots, and a Sydney-timezone cron job at 06:00/18:00. It has a US$20/mo resource allowance but needs a card and its overage behaviour is not fully documented. Plan only — nothing has been signed up or deployed.
+- **Recommended free-if-possible:** Northflank Developer Sandbox in Melbourne (`australia-southeast`), one Docker service serving API + PWA at `/`, Postgres 16 addon, persistent volume at `/data` for raw snapshots, and a Sydney-timezone cron job running `cheapchop ingest tick --source all` every 15–30 minutes. It has a US$20/mo resource allowance but needs a card and its overage behaviour is not fully documented. Plan only — nothing has been signed up or deployed.
 - **Truly zero-cap runner-up:** Oracle Cloud Always Free VM in Sydney (self-managed; idle-reclaim and capacity caveats), or GCP Cloud Run + Neon Free + Scheduler + GCS as a billing-account-based near-free split.
 - **Low-cost fallback:** Vultr Sydney 1 GB VPS at about US$5/mo running Docker Compose + Caddy.
 - **Static PWA split:** Cloudflare Pages Free is the best static host if decoupled; set `apiBase` in `web/config.js` and `CHEAPCHOP_CORS_ORIGINS` on the API.

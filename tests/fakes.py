@@ -9,6 +9,7 @@ from cheapchop.ingestion.adapters.base import (
     PlanContext,
     RawResponse,
     SourceAdapter,
+    SourceBlockedError,
 )
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
 
@@ -27,6 +28,7 @@ class FakeAdapter(SourceAdapter):
         requests: list[FetchRequest] | None = None,
         payloads: dict[str, list[Any]] | None = None,
         errors: dict[str, str] | None = None,
+        blocked: set[str] | None = None,
         include_product_refresh: bool = True,
     ):
         self.requests = requests or [
@@ -34,6 +36,7 @@ class FakeAdapter(SourceAdapter):
         ]
         self.payloads = payloads or {}
         self.errors = errors or {}
+        self.blocked = blocked or set()
         self.include_product_refresh = include_product_refresh
         self.planned_contexts: list[PlanContext] = []
 
@@ -54,6 +57,8 @@ class FakeAdapter(SourceAdapter):
         return planned
 
     def parse(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
+        if request.key in self.blocked:
+            raise SourceBlockedError(f"challenge page for {request.key}")
         if request.key in self.errors:
             raise ParseError(self.errors[request.key])
         return [

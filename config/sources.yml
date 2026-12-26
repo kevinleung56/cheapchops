@@ -1,12 +1,15 @@
-# Adapter configuration. Search endpoints are optional under the personal-use risk posture:
-# enable per source only when you accept breakage from bot checks and terms/robots risk.
+# Adapter configuration. Search endpoints stay disabled: for Coles /search is
+# robots-disallowed, and the personal-use risk posture does not require it.
+# Scheduled ingestion uses `cheapchop ingest tick --source all`; the tick makes
+# no retailer request unless a source is due according to its schedule state.
 sources:
   coles:
     adapter: coles
-    # Phase 0: pass 1 served a JS challenge; pass 2 (~9.4 h later) recovered
-    # intermittently. Keep disabled until the stability gate is reviewed or the
-    # user explicitly accepts the risk of intermittent challenge pages.
-    enabled: false
+    # Enabled for the adaptive scheduler: at most one request per due tick on
+    # robots-allowed paths. A challenge page stops the attempt and triggers a
+    # persisted cooldown (4h -> 12h -> 24h -> 48h); no challenge is bypassed.
+    # Live checks have both passed and been challenged intermittently.
+    enabled: true
     stale_after_minutes: 2160
     config:
       base_url: https://www.coles.com.au
@@ -15,6 +18,14 @@ sources:
       enable_search: false
       search_queries: []
       store_context: network_default
+    schedule:
+      mode: adaptive
+      discovery_interval_minutes: 720
+      product_refresh_after_minutes: 1440
+      min_spacing_minutes: 60
+      cooldown_minutes: [240, 720, 1440, 2880]
+      failure_backoff_minutes: [15, 30, 60, 120, 360]
+      jitter_ratio: 0.1
   aldi:
     adapter: aldi
     enabled: true
@@ -30,3 +41,8 @@ sources:
       enable_search: false
       search_queries: []
       store_context: catalogue
+    schedule:
+      mode: interval
+      interval_minutes: 720
+      failure_backoff_minutes: [15, 30, 60, 120, 360]
+      jitter_ratio: 0.1

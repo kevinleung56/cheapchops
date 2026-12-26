@@ -1395,6 +1395,17 @@
       ? `${plural(run.offer_count || 0, "offer")} · ${plural(run.request_count || 0, "request")} · ${plural(run.error_count || 0, "error")}`
       : "No run recorded";
     const windowText = source.stale_after_minutes == null ? "Manual date-based" : `${formatMinutes(source.stale_after_minutes)} window`;
+    const schedule = source.schedule || null;
+    const cooling = Boolean(
+      schedule && schedule.cooldown_until && Date.parse(schedule.cooldown_until) > Date.now()
+    );
+    const scheduleMarkup = schedule
+      ? `<div class="source-schedule">
+          <p class="schedule-line"><span>Next scheduled check</span><strong>${schedule.next_attempt_at ? timeAgoEl(schedule.next_attempt_at) : "not scheduled"}</strong></p>
+          ${cooling ? `<p class="schedule-hold">${icon("alert")} Backing off until ${timeAgoEl(schedule.cooldown_until)} · tier ${esc(schedule.cooldown_level)}</p>` : ""}
+          <p class="micro">Last scheduler outcome: ${esc(schedule.last_outcome || "none")}${schedule.last_request_key ? ` · ${esc(schedule.last_request_key)}` : ""} · ${esc(schedule.runs_succeeded)}/${esc(schedule.runs_attempted)} runs succeeded${schedule.runs_blocked ? ` · ${esc(schedule.runs_blocked)} blocked` : ""}</p>
+        </div>`
+      : "";
     return `<article class="source-card">
       <header class="source-card__head">
         <div>
@@ -1410,6 +1421,7 @@
         <div><dt>Latest run</dt><dd>${esc(runSummary)}</dd></div>
       </dl>
       ${run ? `<p class="source-run">${run.replay_of_run_id ? "Replay" : "Run"} <code>${esc(String(run.id).slice(0, 8))}</code>${run.finished_at ? ` finished ${timeAgoEl(run.finished_at)}` : ""} · parser v${esc(run.parser_version)}</p>` : ""}
+      ${scheduleMarkup}
       ${source.message ? `<p class="source-message">${esc(source.message)}</p>` : ""}
     </article>`;
   }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,8 @@ from cheapchop.catalogue.queries import (
 from cheapchop.catalogue.seed import load_seed
 from cheapchop.db import create_db_engine, create_session_factory
 from cheapchop.ingestion.runner import IngestionService, RunReport
-from cheapchop.models import IngestionRun, RetailerSku, SkuMatch, SourceHealth
+from cheapchop.ingestion.scheduler import IngestionScheduler, SchedulePolicy, TickResult
+from cheapchop.models import IngestionRun, RetailerSku, SkuMatch, SourceHealth, SourceSchedule
 from cheapchop.settings import Settings
 
 app = typer.Typer(no_args_is_help=True, help="cheapchop catalogue and price data layer")
@@ -82,11 +84,50 @@ def _build_service(settings: Settings, session_factory) -> IngestionService:
     return service
 
 
+def _build_scheduler(settings: Settings, factory, service: IngestionService) -> IngestionScheduler:
+    entries = _load_sources(settings)
+    policies: dict[str, SchedulePolicy] = {}
+    for source_id in service.adapters:
+        entry = entries.get(source_id)
+        schedule = entry.get("schedule") if isinstance(entry, dict) else None
+        policies[source_id] = SchedulePolicy.from_dict(schedule)
+    return IngestionScheduler(factory, service, policies)
+
+
+def _iso(value) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _tick_line(result: TickResult) -> str:
+    next_text = _iso(result.next_attempt_at) or "not scheduled"
+    if result.action == "skipped":
+        return (
+            f"{result.source_id}: skipped ({result.message or 'not due'}) · "
+            f"next_attempt={next_text}"
+        )
+    report = result.report
+    request = f"request {result.request_key}" if result.request_key else "full plan"
+    if report is None:
+        line = f"{result.source_id}: failed · {request} · {result.message or 'no report'}"
+    else:
+        blocked = " (blocked)" if report.blocked else ""
+        run_text = str(report.run_id) if report.run_id else "no-run"
+        line = (
+            f"{result.source_id}: {report.status}{blocked} · run {run_text} · {request} · "
+            f"{report.request_count} requests, {report.raw_document_count} raw, "
+            f"{report.offer_count} offers, {report.error_count} errors"
+        )
+    line += f" · next_attempt={next_text}"
+    if result.cooldown_until is not None:
+        line += f" · cooldown_until={_iso(result.cooldown_until)}"
+    return line
+
+
 def _json_default(value: Any) -> Any:
     if isinstance(value, Decimal):
         return str(value)
-    if isinstance(value, (UUID,)):
-        return str(value)
+    if isinstance(value, (UUID, datetime)):
+        return str(value) if isinstance(value, UUID) else value.isoformat()
     return str(value)
 
 
@@ -189,6 +230,51 @@ def ingest_run(
             typer.echo(f"  - {error}", err=True)
         if report.status == "failed":
             failed = True
+    if failed:
+        raise typer.Exit(1)
+
+
+@ingest_app.command("tick")
+def ingest_tick(
+    source: str = typer.Option("all", "--source", "-s", help="coles, aldi, manual or all"),
+    json_output: bool = typer.Option(False, "--json", help="Print tick results as JSON"),
+) -> None:
+    """Run due scheduled sources. Cheap to call often; makes no request when not due."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    service = _build_service(settings, factory)
+    sources = sorted(service.adapters) if source == "all" else [source]
+    unknown = [s for s in sources if s not in service.adapters]
+    if unknown:
+        typer.echo(f"Unknown or disabled source(s): {', '.join(unknown)}", err=True)
+        raise typer.Exit(2)
+    try:
+        scheduler = _build_scheduler(settings, factory, service)
+    except ValueError as exc:
+        typer.echo(f"Invalid schedule config for {', '.join(sources)}: {exc}", err=True)
+        raise typer.Exit(2) from exc
+
+    results: list[TickResult] = []
+    failed = False
+    for source_id in sources:
+        try:
+            result = scheduler.tick_source(source_id)
+        except Exception as exc:
+            typer.echo(
+                f"{source_id}: tick failed: {type(exc).__name__}: {exc}", err=True
+            )
+            failed = True
+            continue
+        results.append(result)
+        if not json_output:
+            typer.echo(_tick_line(result))
+            if result.report is not None and result.action == "ran":
+                for error in result.report.errors[:5]:
+                    typer.echo(f"  - {error}", err=True)
+        if result.action == "ran" and result.status != "succeeded":
+            failed = True
+    if json_output:
+        _echo_json([asdict(result) for result in results])
     if failed:
         raise typer.Exit(1)
 
@@ -485,19 +571,46 @@ def sources_status(json_output: bool = typer.Option(False, "--json")) -> None:
         rows = session.scalars(
             select(SourceHealth).order_by(SourceHealth.source_id, SourceHealth.retailer_id)
         ).all()
-    payload = [
-        {
-            "source_id": row.source_id,
-            "retailer_id": row.retailer_id,
-            "last_run_id": row.last_run_id,
-            "last_status": row.last_status,
-            "last_attempt_at": row.last_attempt_at,
-            "last_success_at": row.last_success_at,
-            "stale_after_minutes": row.stale_after_minutes,
-            "message": row.message,
+        schedules = {
+            schedule.source_id: schedule
+            for schedule in session.scalars(select(SourceSchedule)).all()
         }
-        for row in rows
-    ]
+    payload = []
+    for row in rows:
+        schedule = schedules.get(row.source_id)
+        payload.append(
+            {
+                "source_id": row.source_id,
+                "retailer_id": row.retailer_id,
+                "last_run_id": row.last_run_id,
+                "last_status": row.last_status,
+                "last_attempt_at": row.last_attempt_at,
+                "last_success_at": row.last_success_at,
+                "stale_after_minutes": row.stale_after_minutes,
+                "message": row.message,
+                "schedule": (
+                    {
+                        "next_attempt_at": _iso(schedule.next_attempt_at),
+                        "cooldown_until": _iso(schedule.cooldown_until),
+                        "cooldown_level": schedule.cooldown_level,
+                        "last_outcome": schedule.last_outcome,
+                        "last_error": schedule.last_error,
+                        "last_request_key": schedule.last_request_key,
+                        "last_request_kind": schedule.last_request_kind,
+                        "last_attempt_at": _iso(schedule.last_attempt_at),
+                        "last_success_at": _iso(schedule.last_success_at),
+                        "last_discovery_success_at": _iso(schedule.last_discovery_success_at),
+                        "consecutive_successes": schedule.consecutive_successes,
+                        "consecutive_failures": schedule.consecutive_failures,
+                        "runs_attempted": schedule.runs_attempted,
+                        "runs_succeeded": schedule.runs_succeeded,
+                        "runs_blocked": schedule.runs_blocked,
+                    }
+                    if schedule is not None
+                    else None
+                ),
+            }
+        )
     if json_output:
         _echo_json(payload)
         return
@@ -508,6 +621,14 @@ def sources_status(json_output: bool = typer.Option(False, "--json")) -> None:
             f"{row['source_id']:<8} {row['retailer_id']:<10} {row['last_status']:<9} "
             f"last_attempt={row['last_attempt_at']} last_success={row['last_success_at']}"
         )
+        schedule = row["schedule"]
+        if schedule:
+            typer.echo(
+                f"  schedule next_attempt={schedule['next_attempt_at']} "
+                f"cooldown_until={schedule['cooldown_until']} "
+                f"cooldown_level={schedule['cooldown_level']} "
+                f"last_outcome={schedule['last_outcome']}"
+            )
 
 
 @app.command("serve")

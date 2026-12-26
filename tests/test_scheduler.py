@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import random
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from cheapchop.ingestion.runner import IngestionService
+from cheapchop.ingestion.scheduler import IngestionScheduler, SchedulePolicy
+from cheapchop.ingestion.schemas import FetchRequest
+from cheapchop.models import CurrentPrice, RetailerSku, SourceSchedule, SourceHealth
+from cheapchop.settings import Settings
+
+from .fakes import FakeAdapter, coles_offer
+from .helpers import add_offer, ensure_default_location
+
+START = datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc)
+BASE = "https://www.coles.com.au"
+
+
+class FakeClock:
+    def __init__(self, now: datetime = START):
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **kwargs) -> datetime:
+        self.now = self.now + timedelta(**kwargs)
+        return self.now
+
+
+class RecordingTransport:
+    def __init__(self):
+        self.urls: list[str] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.urls.append(str(request.url))
+        return httpx.Response(200, text="<html>ok</html>", headers={"content-type": "text/html"})
+
+
+def make_settings(tmp_path):
+    return Settings(
+        raw_data_dir=tmp_path / "raw",
+        fetch_min_delay_seconds=0,
+        fetch_max_retries=0,
+        config_dir=tmp_path / "config",
+    )
+
+
+def make_service(session_factory, tmp_path, adapter, clock):
+    transport = RecordingTransport()
+    service = IngestionService(
+        session_factory,
+        settings=make_settings(tmp_path),
+        http_client=httpx.Client(transport=httpx.MockTransport(transport)),
+        clock=clock,
+    )
+    service.register(adapter, config={})
+    return service, transport
+
+
+def make_scheduler(session_factory, service, policies, clock, seed=1):
+    return IngestionScheduler(
+        session_factory,
+        service,
+        policies,
+        clock=clock,
+        rng=random.Random(seed),
+    )
+
+
+def seed_retailer(session_factory):
+    with session_factory() as session:
+        ensure_default_location(session, "coles")
+        session.commit()
+
+
+def seed_mapped_offers(session_factory, now, *, a_age_hours=26, b_age_hours=25):
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="A",
+            name="Mango A",
+            item_slug="mangoes",
+            canonical_unit="each",
+            pack_quantity=1,
+            pack_unit="each",
+            base_quantity=1,
+            base_unit="each",
+            price_cents=100,
+            product_url=f"{BASE}/product/a-A",
+            observed_at=now - timedelta(hours=a_age_hours),
+            last_checked_at=now - timedelta(hours=a_age_hours),
+        )
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="B",
+            name="Mango B",
+            item_slug="mangoes",
+            canonical_unit="each",
+            pack_quantity=1,
+            pack_unit="each",
+            base_quantity=1,
+            base_unit="each",
+            price_cents=200,
+            product_url=f"{BASE}/product/b-B",
+            observed_at=now - timedelta(hours=b_age_hours),
+            last_checked_at=now - timedelta(hours=b_age_hours),
+        )
+
+
+def product_payload(sku: str, price: int) -> dict:
+    return coles_offer(
+        price,
+        external_sku=sku,
+        name=f"Mango {sku}",
+        product_url=f"{BASE}/product/{sku.lower()}-{sku}",
+        store_context="network_default",
+    )
+
+
+def adaptive_policy(**overrides):
+    payload = {
+        "mode": "adaptive",
+        "discovery_interval_minutes": 720,
+        "product_refresh_after_minutes": 1440,
+        "min_spacing_minutes": 60,
+        "cooldown_minutes": [240, 720, 1440, 2880],
+        "failure_backoff_minutes": [15, 30, 60, 120, 360],
+        "jitter_ratio": 0,
+    }
+    payload.update(overrides)
+    return SchedulePolicy.from_dict(payload)
+
+
+def test_adaptive_discovery_refreshes_mapped_sku_and_then_rotates_legacy_products(
+    session_factory, tmp_path
+):
+    clock = FakeClock()
+    seed_mapped_offers(session_factory, clock.now, a_age_hours=26, b_age_hours=25)
+    adapter = FakeAdapter(
+        requests=[FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials")],
+        payloads={
+            "specials": [product_payload("A", 120)],
+            "product:A": [product_payload("A", 121)],
+            "product:B": [product_payload("B", 220)],
+        },
+    )
+    service, transport = make_service(session_factory, tmp_path, adapter, clock)
+    scheduler = make_scheduler(session_factory, service, {"fake": adaptive_policy()}, clock)
+
+    # Due at T0: discovery wins; its offer refreshes mapped SKU A.
+    first = scheduler.tick_source("fake")
+    assert first.action == "ran" and first.report is not None
+    assert first.request_key == "specials"
+    assert first.report.status == "succeeded"
+    assert first.report.offer_count == 1
+    assert first.next_attempt_at == START + timedelta(minutes=60)
+    assert len(transport.urls) == 1
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "fake")
+        assert schedule.last_discovery_success_at == START
+        assert schedule.last_outcome == "succeeded"
+        assert schedule.consecutive_successes == 1
+        assert schedule.runs_attempted == 1 and schedule.runs_succeeded == 1
+        by_sku = {s.external_sku: s for s in session.scalars(select(RetailerSku)).all()}
+        current = {c.retailer_sku_id: c for c in session.scalars(select(CurrentPrice)).all()}
+        assert current[by_sku["A"].id].current_price_cents == 120
+        assert current[by_sku["A"].id].last_checked_at == START
+        assert current[by_sku["B"].id].current_price_cents == 200
+
+    # 30 minutes later: B is due, but minimum spacing blocks a second request.
+    clock.advance(minutes=30)
+    early = scheduler.tick_source("fake")
+    assert early.action == "skipped"
+    assert early.message == "minimum spacing active"
+    assert early.next_attempt_at == START + timedelta(minutes=60)
+    assert len(transport.urls) == 1
+
+    # At +60m B is the least-recently-checked product and is refreshed.
+    clock.advance(minutes=30)
+    second = scheduler.tick_source("fake")
+    assert second.action == "ran"
+    assert second.request_key == "product:B"
+    assert second.report is not None and second.report.offer_count == 1
+    assert second.next_attempt_at == START + timedelta(hours=12)
+    assert len(transport.urls) == 2
+
+    # At +2h nothing is due; tick is cheap and makes zero requests.
+    clock.advance(hours=1)
+    idle = scheduler.tick_source("fake")
+    assert idle.action == "skipped"
+    assert idle.message == "no request due"
+    assert idle.next_attempt_at == START + timedelta(hours=12)
+    assert len(transport.urls) == 2
+
+    # Discovery is due again at +12h.
+    clock.now = START + timedelta(hours=12)
+    third = scheduler.tick_source("fake")
+    assert third.action == "ran"
+    assert third.request_key == "specials"
+    assert len(transport.urls) == 3
+
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "fake")
+        assert schedule.runs_attempted == 3 and schedule.runs_succeeded == 3
+        assert schedule.last_discovery_success_at == START + timedelta(hours=12)
+
+
+def test_adaptive_product_rotation_prefers_oldest_last_checked(session_factory, tmp_path):
+    clock = FakeClock()
+    seed_mapped_offers(session_factory, clock.now, a_age_hours=30, b_age_hours=25)
+    # Prevent discovery from winning by marking it recently successful.
+    with session_factory() as session:
+        session.add(
+            SourceSchedule(
+                source_id="fake",
+                last_discovery_success_at=clock.now - timedelta(minutes=5),
+                consecutive_successes=0,
+                consecutive_failures=0,
+                cooldown_level=0,
+                runs_attempted=0,
+                runs_succeeded=0,
+                runs_blocked=0,
+            )
+        )
+        session.commit()
+    adapter = FakeAdapter(
+        requests=[FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials")],
+        payloads={
+            "product:A": [product_payload("A", 121)],
+            "product:B": [product_payload("B", 220)],
+        },
+    )
+    service, _transport = make_service(session_factory, tmp_path, adapter, clock)
+    scheduler = make_scheduler(session_factory, service, {"fake": adaptive_policy()}, clock)
+
+    result = scheduler.tick_source("fake")
+    assert result.action == "ran"
+    assert result.request_key == "product:A"  # 30h old vs B's 25h
+
+
+def test_adaptive_cooldown_escalates_caps_and_steps_down_on_success(session_factory, tmp_path):
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    adapter = FakeAdapter(
+        requests=[FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials")],
+        blocked={"specials"},
+    )
+    service, transport = make_service(session_factory, tmp_path, adapter, clock)
+    scheduler = make_scheduler(session_factory, service, {"fake": adaptive_policy()}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.action == "ran" and first.report is not None
+    assert first.report.status == "failed" and first.report.blocked is True
+    assert first.cooldown_level == 1
+    assert first.cooldown_until == START + timedelta(hours=4)
+    assert first.next_attempt_at == START + timedelta(hours=4)
+    assert len(transport.urls) == 1
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "fake")
+        assert schedule.runs_attempted == 1
+        assert schedule.runs_blocked == 1
+        assert schedule.runs_succeeded == 0
+        assert schedule.consecutive_failures == 1
+        assert schedule.last_outcome == "blocked"
+        assert "challenge" in (schedule.last_error or "")
+        health = session.get(SourceHealth, ("fake", "coles"))
+        assert health is not None and health.last_status == "failed"
+
+    clock.advance(hours=1)
+    blocked_tick = scheduler.tick_source("fake")
+    assert blocked_tick.action == "skipped"
+    assert blocked_tick.message == "cooldown active"
+    assert len(transport.urls) == 1
+
+    expected_offsets = [
+        (timedelta(hours=4), 2, timedelta(hours=12)),
+        (timedelta(hours=16), 3, timedelta(hours=24)),
+        (timedelta(hours=40), 4, timedelta(hours=48)),
+        (timedelta(hours=88), 4, timedelta(hours=48)),
+    ]
+    for when, level, delay in expected_offsets:
+        clock.now = START + when
+        result = scheduler.tick_source("fake")
+        assert result.action == "ran"
+        assert result.cooldown_level == level
+        assert result.cooldown_until == clock.now + delay
+        assert result.next_attempt_at == clock.now + delay
+    assert len(transport.urls) == 5
+
+    # Recovery succeeds and steps the level down only one tier.
+    clock.now = START + timedelta(hours=136)
+    adapter.blocked.clear()
+    recovered = scheduler.tick_source("fake")
+    assert recovered.action == "ran"
+    assert recovered.status == "succeeded"
+    assert recovered.cooldown_level == 3
+    assert recovered.cooldown_until is None
+    assert recovered.consecutive_failures == 0
+    assert recovered.consecutive_successes == 1
+    assert recovered.next_attempt_at == clock.now + timedelta(hours=12)
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "fake")
+        assert schedule.runs_blocked == 5
+        assert schedule.runs_succeeded == 1
+        assert schedule.cooldown_until is None
+        assert schedule.last_success_at == clock.now
+
+    clock.now = recovered.next_attempt_at
+    recovered_again = scheduler.tick_source("fake")
+    assert recovered_again.status == "succeeded"
+    assert recovered_again.cooldown_level == 2
+    assert recovered_again.next_attempt_at == clock.now + timedelta(hours=12)
+
+
+def test_adaptive_transient_failures_backoff_and_recover(session_factory, tmp_path):
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    adapter = FakeAdapter(
+        requests=[FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials")],
+        errors={"specials": "unexpected page shape"},
+    )
+    service, transport = make_service(session_factory, tmp_path, adapter, clock)
+    scheduler = make_scheduler(session_factory, service, {"fake": adaptive_policy()}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.action == "ran" and first.report is not None
+    assert first.report.status == "failed" and first.report.blocked is False
+    assert first.cooldown_level == 0
+    assert first.next_attempt_at == START + timedelta(minutes=15)
+    assert "unexpected page shape" in (first.message or "")
+
+    clock.advance(minutes=15)
+    second = scheduler.tick_source("fake")
+    assert second.next_attempt_at == clock.now + timedelta(minutes=30)
+    assert second.consecutive_failures == 2
+
+    clock.advance(minutes=30)
+    adapter.errors.clear()
+    recovered = scheduler.tick_source("fake")
+    assert recovered.status == "succeeded"
+    assert recovered.consecutive_failures == 0
+    assert recovered.consecutive_successes == 1
+    assert recovered.cooldown_until is None
+    assert recovered.next_attempt_at == clock.now + timedelta(hours=12)
+    assert len(transport.urls) == 3
+
+
+def test_interval_mode_runs_full_plan_when_due_and_backs_off_on_failure(session_factory, tmp_path):
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    adapter = FakeAdapter(payloads={"specials": [product_payload("A", 120)]})
+    service, transport = make_service(session_factory, tmp_path, adapter, clock)
+    policy = SchedulePolicy.from_dict(
+        {
+            "mode": "interval",
+            "interval_minutes": 720,
+            "failure_backoff_minutes": [15, 30],
+            "jitter_ratio": 0,
+        }
+    )
+    scheduler = make_scheduler(session_factory, service, {"fake": policy}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.action == "ran"
+    assert first.report is not None and first.report.offer_count == 1
+    assert first.next_attempt_at == START + timedelta(hours=12)
+    assert first.cooldown_until is None
+    assert len(transport.urls) == 1
+
+    clock.advance(hours=1)
+    skipped = scheduler.tick_source("fake")
+    assert skipped.action == "skipped" and skipped.message == "next attempt not due"
+    assert len(transport.urls) == 1
+
+    clock.now = START + timedelta(hours=12)
+    second = scheduler.tick_source("fake")
+    assert second.action == "ran" and second.report is not None
+    assert second.next_attempt_at == clock.now + timedelta(hours=12)
+    assert len(transport.urls) == 2
+
+    adapter.errors["specials"] = "boom"
+    clock.now = START + timedelta(hours=24)
+    failed = scheduler.tick_source("fake")
+    assert failed.action == "ran" and failed.report is not None
+    assert failed.report.status == "failed" and failed.report.blocked is False
+    assert failed.next_attempt_at == clock.now + timedelta(minutes=15)
+    assert failed.cooldown_until == clock.now + timedelta(minutes=15)
+
+    clock.now = failed.next_attempt_at
+    failed_again = scheduler.tick_source("fake")
+    assert failed_again.next_attempt_at == clock.now + timedelta(minutes=30)
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "fake")
+        assert schedule.runs_attempted == 4
+        assert schedule.runs_succeeded == 2
+        assert schedule.runs_blocked == 0
+        assert schedule.consecutive_failures == 2
+        assert schedule.last_error == "specials: boom"
+
+
+def test_policy_validation_and_jitter_bounds():
+    with pytest.raises(ValueError):
+        SchedulePolicy.from_dict({"mode": "weird"})
+    with pytest.raises(ValueError):
+        SchedulePolicy.from_dict({"mode": "adaptive", "min_spacing_minutes": 0})
+    with pytest.raises(ValueError):
+        SchedulePolicy.from_dict({"cooldown_minutes": []})
+    with pytest.raises(ValueError):
+        SchedulePolicy.from_dict({"jitter_ratio": 1.5})
+
+    policy = SchedulePolicy.from_dict({"mode": "adaptive", "cooldown_minutes": [60], "jitter_ratio": 0.2})
+    assert policy.cooldown_minutes == (60,)
+    assert policy.mode == "adaptive"
+
+
+def test_jitter_is_applied_to_cooldowns(session_factory, tmp_path):
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    adapter = FakeAdapter(
+        requests=[FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials")],
+        blocked={"specials"},
+    )
+    service, _transport = make_service(session_factory, tmp_path, adapter, clock)
+    scheduler = make_scheduler(
+        session_factory,
+        service,
+        {"fake": adaptive_policy(jitter_ratio=0.1)},
+        clock,
+        seed=2,
+    )
+    result = scheduler.tick_source("fake")
+    assert result.cooldown_until is not None
+    base = timedelta(hours=4)
+    assert clock.now + base * 0.9 <= result.cooldown_until <= clock.now + base * 1.1

@@ -13,6 +13,10 @@ class ParseError(Exception):
     """The response was not the page/data shape the adapter expected."""
 
 
+class SourceBlockedError(ParseError):
+    """The source served a bot-check/challenge page; stop and back off."""
+
+
 class PartialParseError(ParseError):
     """Some entries parsed, some were invalid; valid offers should still be kept."""
 

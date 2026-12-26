@@ -12,6 +12,7 @@ from cheapchop.ingestion.adapters.base import (
     PlanContext,
     RawResponse,
     SourceAdapter,
+    SourceBlockedError,
 )
 from cheapchop.ingestion.packsize import parse_pack_size
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
@@ -202,7 +203,7 @@ class AldiAdapter(SourceAdapter):
     def _parse_tiles(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
         tree = LexborHTMLParser(response.text)
         if _has_visible_challenge(tree):
-            raise ParseError("ALDI bot-check/challenge page")
+            raise SourceBlockedError("ALDI bot-check/challenge page")
         if request.kind == "category":
             _validate_category_page(tree, response, request)
         tiles = tree.css("div.product-tile")
@@ -279,7 +280,7 @@ class AldiAdapter(SourceAdapter):
     def _parse_product(self, response: RawResponse, request: FetchRequest) -> SourceOffer:
         tree = LexborHTMLParser(response.text)
         if _has_visible_challenge(tree):
-            raise ParseError("ALDI bot-check/challenge page")
+            raise SourceBlockedError("ALDI bot-check/challenge page")
         h1 = tree.css_first("h1")
         name = h1.text(strip=True) if h1 is not None else ""
         price_node = tree.css_first(".base-price__regular")

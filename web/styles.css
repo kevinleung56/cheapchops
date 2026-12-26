@@ -2070,6 +2070,53 @@ label {
   overflow-wrap: anywhere;
 }
 
+.source-schedule {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+
+.schedule-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.schedule-line strong {
+  color: var(--ink);
+  font-size: 12px;
+  text-align: right;
+}
+
+.schedule-hold {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 7px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: var(--mustard-soft);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.schedule-hold .icon {
+  width: 14px;
+  height: 14px;
+  margin-top: 1px;
+  color: var(--accent);
+}
+
+.source-schedule .micro {
+  margin-top: 7px;
+  overflow-wrap: anywhere;
+}
+
 .source-warning {
   display: flex;
   align-items: center;

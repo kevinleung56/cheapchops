@@ -294,6 +294,46 @@ class CurrentPrice(Base):
     parser_version: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class SourceSchedule(Base):
+    __tablename__ = "source_schedules"
+    __table_args__ = (
+        CheckConstraint("consecutive_successes >= 0", name="ck_schedule_successes_nonnegative"),
+        CheckConstraint("consecutive_failures >= 0", name="ck_schedule_failures_nonnegative"),
+        CheckConstraint("cooldown_level >= 0", name="ck_schedule_level_nonnegative"),
+        CheckConstraint("runs_attempted >= 0", name="ck_schedule_attempts_nonnegative"),
+        CheckConstraint("runs_succeeded >= 0", name="ck_schedule_succeeded_nonnegative"),
+        CheckConstraint("runs_blocked >= 0", name="ck_schedule_blocked_nonnegative"),
+    )
+
+    source_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), index=True
+    )
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_discovery_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_outcome: Mapped[str | None] = mapped_column(String(24))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    last_request_key: Mapped[str | None] = mapped_column(String(200))
+    last_request_kind: Mapped[str | None] = mapped_column(String(32))
+    last_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("ingestion_runs.id"), nullable=True
+    )
+    consecutive_successes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cooldown_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    runs_attempted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    runs_succeeded: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    runs_blocked: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
 class SourceHealth(Base):
     __tablename__ = "source_health"
 

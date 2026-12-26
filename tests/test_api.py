@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cheapchop.api.app import create_app
-from cheapchop.models import IngestionRun, SourceHealth
+from cheapchop.models import IngestionRun, SourceHealth, SourceSchedule
 from cheapchop.settings import Settings
 
 from .helpers import add_offer
@@ -128,6 +128,23 @@ def seeded_client(client, session_factory, tmp_path):
                     last_success_at=now,
                     stale_after_minutes=None,
                 ),
+                SourceSchedule(
+                    source_id="coles",
+                    next_attempt_at=now + timedelta(hours=3),
+                    last_attempt_at=now,
+                    last_success_at=now,
+                    last_discovery_success_at=now,
+                    last_outcome="succeeded",
+                    last_request_key="discovery:/on-special",
+                    last_request_kind="specials",
+                    last_run_id=run.id,
+                    consecutive_successes=2,
+                    consecutive_failures=0,
+                    cooldown_level=0,
+                    runs_attempted=3,
+                    runs_succeeded=2,
+                    runs_blocked=1,
+                ),
             ]
         )
         session.commit()
@@ -216,11 +233,24 @@ def test_sources_includes_manual_and_automated_rows(seeded_client):
     assert ("manual", "iga") in rows
     assert rows[("manual", "iga")]["stale_after_minutes"] is None
     assert rows[("manual", "iga")]["latest_run"] is None
+    assert rows[("manual", "iga")]["schedule"] is None
     coles = rows[("coles", "coles")]
     assert coles["stale_after_minutes"] == 2160
     assert coles["latest_run"]["status"] == "succeeded"
     assert coles["latest_run"]["offer_count"] == 1
     assert coles["latest_run"]["request_count"] == 1
+    schedule = coles["schedule"]
+    assert schedule["last_outcome"] == "succeeded"
+    assert schedule["last_request_key"] == "discovery:/on-special"
+    assert schedule["last_request_kind"] == "specials"
+    assert schedule["cooldown_until"] is None
+    assert schedule["cooldown_level"] == 0
+    assert schedule["consecutive_successes"] == 2
+    assert schedule["runs_attempted"] == 3
+    assert schedule["runs_succeeded"] == 2
+    assert schedule["runs_blocked"] == 1
+    assert schedule["next_attempt_at"] is not None
+    assert schedule["last_discovery_success_at"] is not None
 
 
 def test_api_requires_bearer_token_when_configured(session_factory, tmp_path):

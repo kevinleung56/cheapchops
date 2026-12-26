@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID
 
 import httpx
@@ -21,6 +21,7 @@ from cheapchop.ingestion.adapters.base import (
     PlanContext,
     RawResponse,
     SourceAdapter,
+    SourceBlockedError,
 )
 from cheapchop.ingestion.blob import LocalBlobStore, StoredBlob
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
@@ -57,6 +58,7 @@ class RunReport:
     observations_added: int = 0
     observations_superseded: int = 0
     dry_run: bool = False
+    blocked: bool = False
 
 
 @dataclass
@@ -90,6 +92,10 @@ class Outcome:
 
 def _truncate(text: str, limit: int = 500) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _is_failed_outcome(outcome: "Outcome") -> bool:
+    return outcome.fetched.error is not None or outcome.parse_status in ("failed", "blocked")
 
 
 def _extension_for(content_type: str | None, url: str = "") -> str:
@@ -132,12 +138,14 @@ class IngestionService:
         blob_store: LocalBlobStore | None = None,
         http_client: httpx.Client | None = None,
         sleep=time.sleep,
+        clock: Callable[[], datetime] = utcnow,
     ):
         self.session_factory = session_factory
         self.settings = settings or Settings()
         self.blob_store = blob_store or LocalBlobStore(self.settings.raw_data_dir)
         self.http_client = http_client
         self.sleep = sleep
+        self.clock = clock
         self.adapters: dict[str, SourceAdapter] = {}
         self.source_configs: dict[str, dict[str, Any]] = {}
 
@@ -162,7 +170,7 @@ class IngestionService:
                     status_code=200,
                     content_type="application/yaml",
                     body=body,
-                    fetched_at=utcnow(),
+                    fetched_at=self.clock(),
                 ),
                 error=None,
             )
@@ -186,7 +194,7 @@ class IngestionService:
                         headers=headers,
                     ) as client:
                         response = client.get(request.url)
-                fetched_at = utcnow()
+                fetched_at = self.clock()
                 last_response = RawResponse(
                     request=request,
                     url=str(response.url),
@@ -249,6 +257,10 @@ class IngestionService:
             outcome.attempted_retailers = set(exc.retailers)
             outcome.error_text = _truncate("; ".join(exc.errors) or str(exc))
             outcome.parse_status = "partial" if raw_offers else "failed"
+        except SourceBlockedError as exc:
+            outcome.error_text = _truncate(str(exc))
+            outcome.parse_status = "blocked"
+            return outcome
         except ParseError as exc:
             outcome.error_text = _truncate(str(exc))
             return outcome
@@ -291,7 +303,7 @@ class IngestionService:
                 prepared.append(
                     PreparedOffer(
                         offer=offer,
-                        raw_fetched_at=outcome.fetched.response.fetched_at if outcome.fetched.response else utcnow(),
+                        raw_fetched_at=outcome.fetched.response.fetched_at if outcome.fetched.response else self.clock(),
                         request_key=outcome.fetched.request.key,
                         request_kind=outcome.fetched.request.kind,
                         raw_document_id=outcome.raw_document_id,
@@ -622,15 +634,34 @@ class IngestionService:
 
     # ── live ingestion ─────────────────────────────────────────────────────
 
-    def run_source(self, source_id: str, *, dry_run: bool = False) -> RunReport:
+    def plan_source_requests(self, source_id: str, session: Session) -> list[FetchRequest]:
         adapter = self.adapters.get(source_id)
         if adapter is None:
             raise KeyError(f"adapter not registered: {source_id}")
-        started_at = utcnow()
+        mapped = self._mapped_skus(session, adapter)
+        context = PlanContext(
+            mapped_skus=mapped, config=self.source_configs.get(source_id, {})
+        )
+        return adapter.plan_requests(context)
+
+    def run_source(self, source_id: str, *, dry_run: bool = False) -> RunReport:
+        if source_id not in self.adapters:
+            raise KeyError(f"adapter not registered: {source_id}")
         with self.session_factory() as session:
-            mapped = self._mapped_skus(session, adapter)
-        context = PlanContext(mapped_skus=mapped, config=self.source_configs.get(source_id, {}))
-        requests = adapter.plan_requests(context)
+            requests = self.plan_source_requests(source_id, session)
+        return self.run_requests(source_id, requests, dry_run=dry_run)
+
+    def run_requests(
+        self,
+        source_id: str,
+        requests: list[FetchRequest],
+        *,
+        dry_run: bool = False,
+    ) -> RunReport:
+        adapter = self.adapters.get(source_id)
+        if adapter is None:
+            raise KeyError(f"adapter not registered: {source_id}")
+        started_at = self.clock()
 
         fetched: list[Fetched] = []
         for index, request in enumerate(requests):
@@ -649,9 +680,8 @@ class IngestionService:
             outcomes.append(outcome)
 
         prepared, errors = self._prepared_offers(outcomes)
-        failed_requests = sum(
-            1 for o in outcomes if o.fetched.error is not None or o.parse_status == "failed"
-        )
+        failed_requests = sum(1 for o in outcomes if _is_failed_outcome(o))
+        blocked = any(o.parse_status == "blocked" for o in outcomes)
         status_if_no_persist_errors = self._run_status(
             request_count=len(requests), failed_requests=failed_requests, errors=errors
         )
@@ -667,6 +697,7 @@ class IngestionService:
                 error_count=len(errors),
                 errors=errors,
                 dry_run=True,
+                blocked=blocked,
             )
 
         finished_at: datetime | None = None
@@ -724,7 +755,7 @@ class IngestionService:
                 touched_retailers.update(outcome.attempted_retailers)
             for item in prepared:
                 touched_retailers.add(item.offer.retailer_id)
-            now = utcnow()
+            now = self.clock()
             for item in prepared:
                 try:
                     _sku, added, warning = self._persist_live_offer(
@@ -740,13 +771,11 @@ class IngestionService:
                 if added:
                     obs_added += 1
 
-            failed_requests = sum(
-                1 for o in outcomes if o.fetched.error is not None or o.parse_status == "failed"
-            )
+            failed_requests = sum(1 for o in outcomes if _is_failed_outcome(o))
             status = self._run_status(
                 request_count=len(requests), failed_requests=failed_requests, errors=errors
             )
-            finished_at = utcnow()
+            finished_at = self.clock()
             run.finished_at = finished_at
             run.status = status
             run.request_count = len(requests)
@@ -801,6 +830,7 @@ class IngestionService:
             error_count=len(errors),
             errors=errors,
             observations_added=obs_added,
+            blocked=blocked,
         )
 
     # ── replay ─────────────────────────────────────────────────────────────
@@ -872,7 +902,7 @@ class IngestionService:
 
     def replay_run(self, run_id: UUID | str, *, dry_run: bool = False) -> RunReport:
         run_uuid = run_id if isinstance(run_id, UUID) else UUID(str(run_id))
-        started_at = utcnow()
+        started_at = self.clock()
         with self.session_factory() as session:
             original = session.get(IngestionRun, run_uuid)
             if original is None:
@@ -952,7 +982,7 @@ class IngestionService:
             superseded = 0
             persisted = 0
             warnings: list[str] = []
-            now = utcnow()
+            now = self.clock()
             for item in prepared:
                 offer = item.offer
                 try:
@@ -1030,7 +1060,7 @@ class IngestionService:
             status = self._run_status(
                 request_count=len(outcomes), failed_requests=failed_requests, errors=errors
             )
-            finished_at = utcnow()
+            finished_at = self.clock()
             replay.finished_at = finished_at
             replay.status = status
             replay.request_count = len(outcomes)

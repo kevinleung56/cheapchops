@@ -76,7 +76,7 @@ def test_pwa_assets_manifest_icons_and_service_worker(session_factory, tmp_path)
             assert icon_response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         sw = test_client.get("/sw.js").text
-        assert "cheapchop-shell-v1" in sw
+        assert "cheapchop-shell-v2" in sw
         assert "cheapchop-api-v1" in sw
         assert "X-Cheapchop-Cache" in sw
         # The offline shell must pre-cache every file it advertises.

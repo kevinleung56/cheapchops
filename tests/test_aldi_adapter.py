@@ -10,7 +10,13 @@ from sqlalchemy import func, select
 
 from cheapchop.adapters.aldi import AldiAdapter
 from cheapchop.catalogue.seed import load_seed
-from cheapchop.ingestion.adapters.base import MappedSku, ParseError, PlanContext, RawResponse
+from cheapchop.ingestion.adapters.base import (
+    MappedSku,
+    ParseError,
+    PlanContext,
+    RawResponse,
+    SourceBlockedError,
+)
 from cheapchop.ingestion.runner import IngestionService
 from cheapchop.ingestion.schemas import FetchRequest
 from cheapchop.models import CurrentPrice, RawDocument, RetailerSku, SourceHealth
@@ -121,7 +127,7 @@ def test_aldi_challenge_marker_alongside_tiles_is_rejected():
         body=text.encode(),
         fetched_at=FETCHED,
     )
-    with pytest.raises(ParseError, match="bot-check|challenge"):
+    with pytest.raises(SourceBlockedError, match="bot-check|challenge"):
         adapter.parse(response, request)
 
 
@@ -144,14 +150,14 @@ def test_challenge_or_unrelated_page_is_parse_error():
         url=f"{BASE}/products/fruits-vegetables/k/950000000",
         kind="category",
     )
-    with pytest.raises(ParseError):
+    with pytest.raises(SourceBlockedError):
         adapter.parse(_response("challenge.html", request, request.url), request)
     product_request = FetchRequest(
         key="product:000000000000380071",
         url=f"{BASE}/product/no-brand-garlic-3-pack-000000000000380071",
         kind="product",
     )
-    with pytest.raises(ParseError):
+    with pytest.raises(SourceBlockedError):
         adapter.parse(_response("challenge.html", product_request, product_request.url), product_request)
 
 

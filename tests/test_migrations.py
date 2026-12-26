@@ -42,6 +42,7 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 "price_observations",
                 "current_prices",
                 "source_health",
+                "source_schedules",
                 "raw_documents",
             } <= tables
             indexes = {
@@ -55,6 +56,7 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 "ix_price_observations_supersedes",
                 "ix_price_observations_raw_document",
                 "ix_retailer_skus_name_trgm",
+                "ix_source_schedules_next_attempt_at",
             } <= indexes
 
         cfg = Config(str(ROOT / "alembic.ini"))

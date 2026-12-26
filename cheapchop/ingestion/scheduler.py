@@ -1,0 +1,509 @@
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Callable, Iterable, Mapping
+from uuid import UUID
+
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from cheapchop.ingestion.runner import IngestionService, RunReport
+from cheapchop.ingestion.schemas import FetchRequest
+from cheapchop.models import (
+    CanonicalItem,
+    CurrentPrice,
+    Location,
+    RetailerSku,
+    SkuMatch,
+    SourceSchedule,
+)
+from cheapchop.timeutil import ensure_aware, utcnow
+
+DEFAULT_FAILURE_BACKOFF = (15, 30, 60, 120, 360)
+DEFAULT_COOLDOWN_MINUTES = (240, 720, 1440, 2880)
+
+
+@dataclass(frozen=True)
+class SchedulePolicy:
+    """Per-source cadence. Timings are in minutes so sources.yml stays readable."""
+
+    mode: str = "interval"  # "interval" (full run) or "adaptive" (one due request)
+    interval_minutes: int = 720
+    discovery_interval_minutes: int = 720
+    product_refresh_after_minutes: int = 1440
+    min_spacing_minutes: int = 60
+    cooldown_minutes: tuple[int, ...] = DEFAULT_COOLDOWN_MINUTES
+    failure_backoff_minutes: tuple[int, ...] = DEFAULT_FAILURE_BACKOFF
+    jitter_ratio: float = 0.1
+    claim_lease_minutes: int = 10
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> "SchedulePolicy":
+        raw = dict(data or {})
+        mode = str(raw.get("mode", "interval")).lower()
+        if mode not in ("interval", "adaptive"):
+            raise ValueError(f"schedule.mode must be 'interval' or 'adaptive', got {mode!r}")
+
+        def positive_int(key: str, default: int) -> int:
+            value = raw.get(key)
+            if value is None:
+                value = default
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"schedule.{key} must be an integer") from exc
+            if parsed <= 0:
+                raise ValueError(f"schedule.{key} must be greater than zero")
+            return parsed
+
+        def minutes_list(key: str, default: tuple[int, ...]) -> tuple[int, ...]:
+            value = raw.get(key)
+            if value is None:
+                value = default
+            if not isinstance(value, (list, tuple)) or not value:
+                raise ValueError(f"schedule.{key} must be a non-empty list of minutes")
+            parsed = []
+            for item in value:
+                try:
+                    minutes = int(item)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"schedule.{key} entries must be integers") from exc
+                if minutes <= 0:
+                    raise ValueError(f"schedule.{key} entries must be greater than zero")
+                parsed.append(minutes)
+            return tuple(parsed)
+
+        jitter_value = raw.get("jitter_ratio")
+        if jitter_value is None:
+            jitter_value = 0.1
+        try:
+            jitter = float(jitter_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("schedule.jitter_ratio must be a number between 0 and 1") from exc
+        if not 0.0 <= jitter < 1.0:
+            raise ValueError("schedule.jitter_ratio must be between 0 and 1")
+
+        return cls(
+            mode=mode,
+            interval_minutes=positive_int("interval_minutes", 720),
+            discovery_interval_minutes=positive_int("discovery_interval_minutes", 720),
+            product_refresh_after_minutes=positive_int("product_refresh_after_minutes", 1440),
+            min_spacing_minutes=positive_int("min_spacing_minutes", 60),
+            cooldown_minutes=minutes_list("cooldown_minutes", DEFAULT_COOLDOWN_MINUTES),
+            failure_backoff_minutes=minutes_list(
+                "failure_backoff_minutes", DEFAULT_FAILURE_BACKOFF
+            ),
+            jitter_ratio=jitter,
+            claim_lease_minutes=positive_int("claim_lease_minutes", 10),
+        )
+
+
+@dataclass
+class TickResult:
+    source_id: str
+    action: str  # "ran" | "skipped"
+    status: str  # run status, "skipped"
+    mode: str
+    request_key: str | None = None
+    request_kind: str | None = None
+    report: RunReport | None = None
+    message: str | None = None
+    next_attempt_at: datetime | None = None
+    cooldown_until: datetime | None = None
+    cooldown_level: int = 0
+    consecutive_successes: int = 0
+    consecutive_failures: int = 0
+
+
+@dataclass
+class _AdaptivePlan:
+    chosen: FetchRequest | None
+    chosen_due: datetime | None
+    demand_next: datetime | None
+
+
+def _truncate(text: str | None, limit: int = 500) -> str | None:
+    if text is None:
+        return None
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _mapped_last_checked(session: Session, retailer_id: str | None) -> dict[str, datetime]:
+    if not retailer_id:
+        return {}
+    rows = session.execute(
+        select(RetailerSku.external_sku, func.max(CurrentPrice.last_checked_at))
+        .join(SkuMatch, SkuMatch.retailer_sku_id == RetailerSku.id)
+        .join(CanonicalItem, CanonicalItem.id == SkuMatch.canonical_item_id)
+        .join(
+            Location,
+            and_(
+                Location.retailer_id == RetailerSku.retailer_id,
+                Location.is_default.is_(True),
+            ),
+        )
+        .join(
+            CurrentPrice,
+            and_(
+                CurrentPrice.retailer_sku_id == RetailerSku.id,
+                CurrentPrice.location_id == Location.id,
+            ),
+        )
+        .where(
+            RetailerSku.retailer_id == retailer_id,
+            RetailerSku.active.is_(True),
+            SkuMatch.active.is_(True),
+            CanonicalItem.active.is_(True),
+        )
+        .group_by(RetailerSku.external_sku)
+    ).all()
+    return {row[0]: ensure_aware(row[1]) for row in rows if row[1] is not None}
+
+
+class IngestionScheduler:
+    """Tick-driven ingestion scheduler.
+
+    Interval sources run their full plan when due. Adaptive sources make at most
+    one due request per tick, preferring discovery, then the least-recently
+    checked mapped product page. All state is persisted in `source_schedules`.
+    """
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        service: IngestionService,
+        policies: Mapping[str, SchedulePolicy | Mapping[str, Any]] | None = None,
+        *,
+        clock: Callable[[], datetime] = utcnow,
+        rng: random.Random | None = None,
+    ):
+        self.session_factory = session_factory
+        self.service = service
+        self.policies: dict[str, SchedulePolicy] = {}
+        for source_id, policy in (policies or {}).items():
+            self.policies[source_id] = (
+                policy if isinstance(policy, SchedulePolicy) else SchedulePolicy.from_dict(policy)
+            )
+        self.clock = clock
+        self._rng = rng or random.Random()
+
+    def policy_for(self, source_id: str) -> SchedulePolicy:
+        return self.policies.get(source_id, SchedulePolicy())
+
+    def tick(self, source_ids: Iterable[str]) -> list[TickResult]:
+        return [self.tick_source(source_id) for source_id in source_ids]
+
+    def tick_source(self, source_id: str) -> TickResult:
+        if source_id not in self.service.adapters:
+            raise KeyError(f"adapter not registered: {source_id}")
+        policy = self.policy_for(source_id)
+        now = ensure_aware(self.clock())
+        if policy.mode == "adaptive":
+            return self._tick_adaptive(source_id, policy, now)
+        return self._tick_interval(source_id, policy, now)
+
+    # ── helpers ─────────────────────────────────────────────────────────────
+
+    def _delay(self, minutes: int, policy: SchedulePolicy) -> timedelta:
+        if minutes <= 0:
+            return timedelta(0)
+        factor = 1.0 + self._rng.uniform(-policy.jitter_ratio, policy.jitter_ratio)
+        return timedelta(minutes=max(0.0, minutes * factor))
+
+    @staticmethod
+    def _get_schedule(session: Session, source_id: str, now: datetime) -> SourceSchedule:
+        schedule = session.get(SourceSchedule, source_id, with_for_update=True)
+        if schedule is None:
+            schedule = SourceSchedule(
+                source_id=source_id,
+                consecutive_successes=0,
+                consecutive_failures=0,
+                cooldown_level=0,
+                runs_attempted=0,
+                runs_succeeded=0,
+                runs_blocked=0,
+            )
+            session.add(schedule)
+            session.flush()
+        return schedule
+
+    @staticmethod
+    def _skipped(
+        source_id: str,
+        policy: SchedulePolicy,
+        schedule: SourceSchedule,
+        message: str,
+    ) -> TickResult:
+        return TickResult(
+            source_id=source_id,
+            action="skipped",
+            status="skipped",
+            mode=policy.mode,
+            message=message,
+            next_attempt_at=schedule.next_attempt_at,
+            cooldown_until=schedule.cooldown_until,
+            cooldown_level=schedule.cooldown_level,
+            consecutive_successes=schedule.consecutive_successes,
+            consecutive_failures=schedule.consecutive_failures,
+        )
+
+    @staticmethod
+    def _report_error(report: RunReport | None, failure_message: str | None) -> str | None:
+        if failure_message:
+            return _truncate(failure_message)
+        if report is None:
+            return "scheduled attempt did not return a report"
+        if report.errors:
+            return _truncate(report.errors[0])
+        if report.status == "blocked":
+            return "source blocked"
+        return _truncate(f"run finished with status {report.status}")
+
+    def _record_counters(
+        self,
+        schedule: SourceSchedule,
+        report: RunReport | None,
+        *,
+        success: bool,
+        blocked: bool,
+    ) -> None:
+        schedule.runs_attempted += 1
+        if success:
+            schedule.runs_succeeded += 1
+            schedule.consecutive_successes += 1
+            schedule.consecutive_failures = 0
+            schedule.cooldown_level = max(0, schedule.cooldown_level - 1)
+        else:
+            schedule.consecutive_successes = 0
+            schedule.consecutive_failures += 1
+            if blocked:
+                schedule.runs_blocked += 1
+
+    def _failure_delay(
+        self,
+        schedule: SourceSchedule,
+        policy: SchedulePolicy,
+        *,
+        blocked: bool,
+    ) -> tuple[timedelta, int]:
+        if blocked:
+            level = min(schedule.cooldown_level + 1, len(policy.cooldown_minutes))
+            schedule.cooldown_level = level
+            return self._delay(policy.cooldown_minutes[level - 1], policy), level
+        index = min(schedule.consecutive_failures - 1, len(policy.failure_backoff_minutes) - 1)
+        return self._delay(policy.failure_backoff_minutes[max(0, index)], policy), schedule.cooldown_level
+
+    # ── interval mode ───────────────────────────────────────────────────────
+
+    def _tick_interval(self, source_id: str, policy: SchedulePolicy, now: datetime) -> TickResult:
+        with self.session_factory() as session:
+            schedule = self._get_schedule(session, source_id, now)
+            if schedule.next_attempt_at is not None and now < ensure_aware(schedule.next_attempt_at):
+                return self._skipped(source_id, policy, schedule, "next attempt not due")
+            schedule.last_attempt_at = now
+            schedule.last_request_kind = "full"
+            schedule.last_request_key = None
+            schedule.next_attempt_at = now + timedelta(minutes=policy.claim_lease_minutes)
+            session.commit()
+
+        report: RunReport | None = None
+        failure_message: str | None = None
+        try:
+            report = self.service.run_source(source_id)
+        except Exception as exc:  # source isolation: record the failure and back off
+            failure_message = f"{type(exc).__name__}: {exc}"
+        finished = ensure_aware(self.clock())
+
+        with self.session_factory() as session:
+            schedule = self._get_schedule(session, source_id, finished)
+            success = report is not None and report.status == "succeeded"
+            blocked = bool(report and report.blocked)
+            self._record_counters(schedule, report, success=success, blocked=blocked)
+            schedule.last_attempt_at = finished
+            if report is not None and report.run_id is not None:
+                schedule.last_run_id = report.run_id
+            if success:
+                schedule.last_success_at = finished
+                schedule.last_outcome = "succeeded"
+                schedule.last_error = None
+                schedule.cooldown_until = None
+                schedule.next_attempt_at = finished + self._delay(policy.interval_minutes, policy)
+            else:
+                delay, _level = self._failure_delay(schedule, policy, blocked=blocked)
+                schedule.cooldown_until = finished + delay
+                schedule.next_attempt_at = schedule.cooldown_until
+                schedule.last_outcome = "blocked" if blocked else ("failed" if report else "error")
+                schedule.last_error = self._report_error(report, failure_message)
+            session.commit()
+            return TickResult(
+                source_id=source_id,
+                action="ran",
+                status=report.status if report else "failed",
+                mode=policy.mode,
+                request_kind="full",
+                report=report,
+                message=schedule.last_error,
+                next_attempt_at=schedule.next_attempt_at,
+                cooldown_until=schedule.cooldown_until,
+                cooldown_level=schedule.cooldown_level,
+                consecutive_successes=schedule.consecutive_successes,
+                consecutive_failures=schedule.consecutive_failures,
+            )
+
+    # ── adaptive mode ───────────────────────────────────────────────────────
+
+    def _adaptive_plan(
+        self,
+        session: Session,
+        source_id: str,
+        policy: SchedulePolicy,
+        schedule: SourceSchedule,
+        now: datetime,
+    ) -> _AdaptivePlan:
+        adapter = self.service.adapters[source_id]
+        requests = self.service.plan_source_requests(source_id, session)
+        discovery = [request for request in requests if request.kind != "product"]
+        products = [request for request in requests if request.kind == "product"]
+
+        due_candidates: list[datetime] = []
+        discovery_due: datetime | None = None
+        if discovery:
+            if schedule.last_discovery_success_at is None:
+                discovery_due = now
+            else:
+                discovery_due = ensure_aware(schedule.last_discovery_success_at) + timedelta(
+                    minutes=policy.discovery_interval_minutes
+                )
+            due_candidates.append(discovery_due)
+
+        last_checked = _mapped_last_checked(session, adapter.retailer_id)
+        product_due: list[tuple[datetime, str, FetchRequest]] = []
+        for request in products:
+            sku = request.key.split(":", 1)[1] if ":" in request.key else request.key
+            checked = last_checked.get(sku)
+            if checked is None:
+                due = now
+            else:
+                due = checked + timedelta(minutes=policy.product_refresh_after_minutes)
+            product_due.append((due, request.key, request))
+            due_candidates.append(due)
+        product_due.sort(key=lambda entry: (entry[0], entry[1]))
+
+        demand_next = min(due_candidates) if due_candidates else None
+        chosen: FetchRequest | None = None
+        chosen_due: datetime | None = None
+        if discovery_due is not None and discovery and discovery_due <= now:
+            chosen = discovery[0]
+            chosen_due = discovery_due
+        elif product_due and product_due[0][0] <= now:
+            due, _key, request = product_due[0]
+            chosen = request
+            chosen_due = due
+        return _AdaptivePlan(chosen=chosen, chosen_due=chosen_due, demand_next=demand_next)
+
+    @staticmethod
+    def _next_from_demand(
+        demand_next: datetime | None, spacing_until: datetime | None
+    ) -> datetime | None:
+        if demand_next is None:
+            return None
+        if spacing_until is not None and spacing_until > demand_next:
+            return spacing_until
+        return demand_next
+
+    def _tick_adaptive(self, source_id: str, policy: SchedulePolicy, now: datetime) -> TickResult:
+        chosen_request: FetchRequest | None = None
+        with self.session_factory() as session:
+            schedule = self._get_schedule(session, source_id, now)
+            if schedule.cooldown_until is not None:
+                if now < ensure_aware(schedule.cooldown_until):
+                    return self._skipped(source_id, policy, schedule, "cooldown active")
+                # The cooldown was the wait after a failure; the retry may run as
+                # soon as the cooldown has elapsed without waiting for spacing again.
+                spacing_until = None
+            else:
+                spacing_until = None
+                if schedule.last_attempt_at is not None and policy.min_spacing_minutes > 0:
+                    spacing_until = ensure_aware(schedule.last_attempt_at) + timedelta(
+                        minutes=policy.min_spacing_minutes
+                    )
+            plan = self._adaptive_plan(session, source_id, policy, schedule, now)
+            next_attempt = self._next_from_demand(plan.demand_next, spacing_until)
+
+            if plan.chosen is None:
+                schedule.next_attempt_at = next_attempt
+                session.commit()
+                return self._skipped(source_id, policy, schedule, "no request due")
+
+            if spacing_until is not None and now < spacing_until:
+                schedule.next_attempt_at = spacing_until
+                session.commit()
+                return self._skipped(source_id, policy, schedule, "minimum spacing active")
+
+            chosen_request = plan.chosen
+            claim_until = now + timedelta(minutes=policy.claim_lease_minutes)
+            schedule.last_attempt_at = now
+            schedule.last_request_key = chosen_request.key
+            schedule.last_request_kind = chosen_request.kind
+            schedule.next_attempt_at = claim_until
+            # cooldown_until doubles as the in-flight claim hold for adaptive
+            # sources, so an overlapping tick cannot send a duplicate request.
+            schedule.cooldown_until = claim_until
+            session.commit()
+
+        assert chosen_request is not None
+        report: RunReport | None = None
+        failure_message: str | None = None
+        try:
+            report = self.service.run_requests(source_id, [chosen_request])
+        except Exception as exc:  # source isolation: record the failure and back off
+            failure_message = f"{type(exc).__name__}: {exc}"
+        finished = ensure_aware(self.clock())
+
+        with self.session_factory() as session:
+            schedule = self._get_schedule(session, source_id, finished)
+            success = report is not None and report.status == "succeeded"
+            blocked = bool(report and report.blocked)
+            self._record_counters(schedule, report, success=success, blocked=blocked)
+            schedule.last_attempt_at = finished
+            schedule.last_request_key = chosen_request.key
+            schedule.last_request_kind = chosen_request.kind
+            if report is not None and report.run_id is not None:
+                schedule.last_run_id = report.run_id
+
+            if success:
+                schedule.last_success_at = finished
+                schedule.last_outcome = "succeeded"
+                schedule.last_error = None
+                schedule.cooldown_until = None
+                if chosen_request.kind != "product":
+                    schedule.last_discovery_success_at = finished
+                after = self._adaptive_plan(session, source_id, policy, schedule, finished)
+                spacing_until = finished + timedelta(minutes=policy.min_spacing_minutes)
+                schedule.next_attempt_at = self._next_from_demand(
+                    after.demand_next, spacing_until
+                )
+            else:
+                delay, _level = self._failure_delay(schedule, policy, blocked=blocked)
+                schedule.cooldown_until = finished + delay
+                schedule.next_attempt_at = schedule.cooldown_until
+                schedule.last_outcome = "blocked" if blocked else ("failed" if report else "error")
+                schedule.last_error = self._report_error(report, failure_message)
+            session.commit()
+            return TickResult(
+                source_id=source_id,
+                action="ran",
+                status=report.status if report else "failed",
+                mode=policy.mode,
+                request_key=chosen_request.key,
+                request_kind=chosen_request.kind,
+                report=report,
+                message=schedule.last_error,
+                next_attempt_at=schedule.next_attempt_at,
+                cooldown_until=schedule.cooldown_until,
+                cooldown_level=schedule.cooldown_level,
+                consecutive_successes=schedule.consecutive_successes,
+                consecutive_failures=schedule.consecutive_failures,
+            )

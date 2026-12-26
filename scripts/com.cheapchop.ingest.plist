@@ -10,21 +10,12 @@
   <array>
     <string>/bin/zsh</string>
     <string>-lc</string>
-    <string>cd /Users/YOU/cheapchops &amp;&amp; .venv/bin/cheapchop ingest run --source all</string>
+    <string>cd /Users/YOU/cheapchops &amp;&amp; .venv/bin/cheapchop ingest tick --source all</string>
   </array>
 
-  <!-- 06:00 and 18:00 local time. launchd fires missed runs on wake. -->
-  <key>StartCalendarInterval</key>
-  <array>
-    <dict>
-      <key>Hour</key><integer>6</integer>
-      <key>Minute</key><integer>0</integer>
-    </dict>
-    <dict>
-      <key>Hour</key><integer>18</integer>
-      <key>Minute</key><integer>0</integer>
-    </dict>
-  </array>
+  <!-- Every 15 minutes; the tick only calls retailers that are due. -->
+  <key>StartInterval</key>
+  <integer>900</integer>
 
   <key>RunAtLoad</key>
   <false/>

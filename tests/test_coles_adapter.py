@@ -10,7 +10,13 @@ from sqlalchemy import func, select
 
 from cheapchop.adapters.coles import ColesAdapter
 from cheapchop.catalogue.seed import load_seed
-from cheapchop.ingestion.adapters.base import MappedSku, ParseError, PlanContext, RawResponse
+from cheapchop.ingestion.adapters.base import (
+    MappedSku,
+    ParseError,
+    PlanContext,
+    RawResponse,
+    SourceBlockedError,
+)
 from cheapchop.ingestion.runner import IngestionService
 from cheapchop.ingestion.schemas import FetchRequest
 from cheapchop.models import CurrentPrice, RawDocument, RetailerSku, SourceHealth
@@ -85,11 +91,44 @@ def test_product_page_parses_price_was_size_and_gtin():
     assert offer.unit_price_measure == "1L"
 
 
-def test_challenge_page_is_a_parse_error():
+def test_challenge_page_raises_source_blocked():
     adapter = ColesAdapter()
     request = FetchRequest(key="discovery:/on-special", url=f"{BASE}/on-special", kind="specials")
-    with pytest.raises(ParseError, match="bot-check|unexpected|challenge"):
+    with pytest.raises(SourceBlockedError, match="bot-check|challenge"):
         adapter.parse(_response("challenge.html", request, request.url), request)
+
+
+def test_blocked_coles_run_is_reported_failed(session_factory, tmp_path):
+    seed_path = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+    with session_factory() as session:
+        load_seed(session, seed_path)
+    challenge = (FIXTURES / "challenge.html").read_text()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=challenge, headers={"content-type": "text/html"})
+
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        fetch_min_delay_seconds=0,
+        fetch_max_retries=0,
+        config_dir=tmp_path / "config",
+    )
+    service = IngestionService(
+        session_factory,
+        settings=settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    service.register(ColesAdapter(config={"base_url": BASE, "discovery_paths": ["/on-special"]}))
+    report = service.run_source("coles")
+    assert report.status == "failed"
+    assert report.blocked is True
+    assert report.offer_count == 0
+    assert any("bot-check" in error or "challenge" in error for error in report.errors)
+    with session_factory() as session:
+        health = session.get(SourceHealth, ("coles", "coles"))
+        assert health is not None and health.last_status == "failed"
+        raw = session.scalars(select(RawDocument)).one()
+        assert raw.parse_status == "blocked"
 
 
 def test_plan_requests_adds_specials_search_and_mapped_product_pages():

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from typer.testing import CliRunner
 
 from cheapchop.cli import app
+from cheapchop.models import SourceSchedule
 
 from .conftest import TEST_DATABASE_URL
 from .helpers import add_offer
@@ -25,6 +27,57 @@ def test_help_lists_core_commands(cli_env):
     assert result.exit_code == 0
     for word in ("db", "seed", "ingest", "match", "prices", "sources", "serve"):
         assert word in result.output
+    ingest_help = cli_env.invoke(app, ["ingest", "--help"])
+    assert ingest_help.exit_code == 0
+    assert "tick" in ingest_help.output and "run" in ingest_help.output
+
+
+def test_ingest_tick_skips_when_schedule_not_due(cli_env, session):
+    future = datetime.now(timezone.utc) + timedelta(hours=6)
+    session.add_all(
+        [
+            SourceSchedule(
+                source_id="aldi",
+                next_attempt_at=future,
+                consecutive_successes=0,
+                consecutive_failures=0,
+                cooldown_level=0,
+                runs_attempted=0,
+                runs_succeeded=0,
+                runs_blocked=0,
+            ),
+            SourceSchedule(
+                source_id="coles",
+                cooldown_until=future,
+                next_attempt_at=future,
+                consecutive_successes=0,
+                consecutive_failures=1,
+                cooldown_level=1,
+                runs_attempted=1,
+                runs_succeeded=0,
+                runs_blocked=1,
+            ),
+        ]
+    )
+    session.commit()
+
+    # Interval source: future next_attempt_at skips without any HTTP/client setup.
+    aldi = cli_env.invoke(app, ["ingest", "tick", "--source", "aldi", "--json"])
+    assert aldi.exit_code == 0, aldi.output
+    payload = json.loads(aldi.output)
+    assert payload[0]["action"] == "skipped"
+    assert payload[0]["message"] == "next attempt not due"
+
+    # Adaptive source: active cooldown skips even though its schedule is due.
+    coles = cli_env.invoke(app, ["ingest", "tick", "--source", "coles", "--json"])
+    assert coles.exit_code == 0, coles.output
+    payload = json.loads(coles.output)
+    assert payload[0]["action"] == "skipped"
+    assert payload[0]["message"] == "cooldown active"
+    assert payload[0]["cooldown_level"] == 1
+
+    bad = cli_env.invoke(app, ["ingest", "tick", "--source", "unknown"])
+    assert bad.exit_code == 2
 
 
 def test_seed_load_and_sources_status(cli_env, session):

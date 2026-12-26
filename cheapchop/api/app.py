@@ -27,7 +27,7 @@ from cheapchop.catalogue.queries import (
     list_items,
 )
 from cheapchop.db import create_db_engine, create_session_factory
-from cheapchop.models import IngestionRun, SourceHealth
+from cheapchop.models import IngestionRun, SourceHealth, SourceSchedule
 from cheapchop.settings import Settings, get_settings
 
 
@@ -167,7 +167,33 @@ def _run_stats_json(run: IngestionRun | None) -> dict[str, Any] | None:
     }
 
 
-def _source_json(row: SourceHealth, latest_run: IngestionRun | None = None) -> dict[str, Any]:
+def _schedule_json(schedule: SourceSchedule | None) -> dict[str, Any] | None:
+    if schedule is None:
+        return None
+    return {
+        "next_attempt_at": _dt(schedule.next_attempt_at),
+        "cooldown_until": _dt(schedule.cooldown_until),
+        "cooldown_level": schedule.cooldown_level,
+        "last_outcome": schedule.last_outcome,
+        "last_error": schedule.last_error,
+        "last_request_key": schedule.last_request_key,
+        "last_request_kind": schedule.last_request_kind,
+        "last_attempt_at": _dt(schedule.last_attempt_at),
+        "last_success_at": _dt(schedule.last_success_at),
+        "last_discovery_success_at": _dt(schedule.last_discovery_success_at),
+        "consecutive_successes": schedule.consecutive_successes,
+        "consecutive_failures": schedule.consecutive_failures,
+        "runs_attempted": schedule.runs_attempted,
+        "runs_succeeded": schedule.runs_succeeded,
+        "runs_blocked": schedule.runs_blocked,
+    }
+
+
+def _source_json(
+    row: SourceHealth,
+    latest_run: IngestionRun | None = None,
+    schedule: SourceSchedule | None = None,
+) -> dict[str, Any]:
     return {
         "source_id": row.source_id,
         "retailer_id": row.retailer_id,
@@ -179,6 +205,7 @@ def _source_json(row: SourceHealth, latest_run: IngestionRun | None = None) -> d
         "message": row.message,
         "updated_at": _dt(row.updated_at),
         "latest_run": _run_stats_json(latest_run),
+        "schedule": _schedule_json(schedule),
     }
 
 
@@ -294,9 +321,17 @@ def create_app(
                 )
             ).all()
         }
+        schedules = {
+            schedule.source_id: schedule
+            for schedule in session.scalars(select(SourceSchedule)).all()
+        }
         return {
             "sources": [
-                _source_json(row, runs.get(row.last_run_id) if row.last_run_id else None)
+                _source_json(
+                    row,
+                    runs.get(row.last_run_id) if row.last_run_id else None,
+                    schedules.get(row.source_id),
+                )
                 for row in rows
             ]
         }
