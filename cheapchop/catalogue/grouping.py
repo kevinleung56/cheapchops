@@ -1636,32 +1636,24 @@ class _GroupBuilder:
         base_slug = spec.slug
         slug = base_slug
         name = spec.name
-        candidates = [base_slug, f"{base_slug}-{spec.default_unit.lower()}"]
-        group: ProductGroup | None = None
-        for candidate in candidates:
-            existing = self._lookup_slug(candidate)
-            if existing is None:
-                break
-            if existing.default_unit == spec.default_unit:
-                group = existing
-                slug = existing.slug
-                break
-            slug = candidate
+        group = self._lookup_slug(base_slug)
+        if group is not None and group.default_unit != spec.default_unit:
+            unit_slug = f"{base_slug}-{spec.default_unit.lower()}"
+            unit_group = self._lookup_slug(unit_slug)
+            name = f"{spec.name} ({spec.default_unit})"
+            if unit_group is not None and unit_group.default_unit == spec.default_unit:
+                group = unit_group
+                slug = unit_slug
+                name = unit_group.name
+            else:
+                group = None
+                slug = unit_slug
+                if unit_group is not None:
+                    suffix = 2
+                    while self._lookup_slug(f"{slug}-{suffix}") is not None:
+                        suffix += 1
+                    slug = f"{slug}-{suffix}"
         if group is None:
-            existing = self._lookup_slug(slug)
-            if existing is not None and existing.default_unit == spec.default_unit:
-                group = existing
-        if group is None:
-            if slug != base_slug and self._lookup_slug(slug) is None:
-                name = f"{spec.name} ({spec.default_unit})"
-            # Avoid colliding with a different curated group with the same slug.
-            existing = self._lookup_slug(slug)
-            if existing is not None and existing.default_unit != spec.default_unit:
-                suffix = 2
-                while self._lookup_slug(f"{slug}-{suffix}") is not None:
-                    suffix += 1
-                slug = f"{slug}-{suffix}"
-                name = f"{spec.name} ({spec.default_unit})"
             group = ProductGroup(
                 slug=slug,
                 name=name,

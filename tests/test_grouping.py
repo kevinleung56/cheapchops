@@ -233,6 +233,38 @@ def test_rebuild_groups_combines_pack_sizes_using_unit_prices(session):
     assert session.query(ProductGroup).filter_by(slug="greek-yoghurt").count() == 1
 
 
+def test_family_unit_variants_do_not_create_per_product_suffixes(session):
+    from sqlalchemy import select
+
+    for retailer, sku, name, qty, unit in [
+        ("coles", "mango-each-1", "R2e2 Mango Each", 1, "each"),
+        ("aldi", "mango-each-2", "Kensington Pride Mango Each", 1, "each"),
+        ("coles", "mango-kg-1", "Mangoes Prepacked 1kg", 1, "kg"),
+        ("aldi", "mango-kg-2", "Mangoes Prepacked 2kg", 2, "kg"),
+    ]:
+        add_offer(
+            session,
+            retailer_id=retailer,
+            external_sku=sku,
+            name=name,
+            price_cents=500,
+            pack_quantity=qty,
+            pack_unit=unit,
+            category_path="Fruits Vegetables > Fresh Fruits",
+        )
+    rebuild_groups(session)
+    session.commit()
+    groups = session.scalars(
+        select(ProductGroup).where(
+            ProductGroup.active.is_(True),
+            ProductGroup.slug.like("mangoes%"),
+        )
+    ).all()
+    assert len(groups) == 2
+    assert {group.default_unit for group in groups} == {"each", "kg"}
+    assert all(not group.slug.rsplit("-", 1)[-1].isdigit() for group in groups)
+
+
 def test_low_confidence_products_are_similar_only(session):
     add_offer(
         session,
