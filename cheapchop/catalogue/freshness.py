@@ -1,10 +1,20 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 Freshness = Literal["fresh", "stale", "expired", "unavailable"]
+
+
+@lru_cache(maxsize=8)
+def _zone(name: str) -> ZoneInfo:
+    return ZoneInfo(name)
+
+
+def local_today(now: datetime, timezone_name: str = "Australia/Sydney") -> date:
+    return _aware(now).astimezone(_zone(timezone_name)).date()
 
 
 def _aware(dt: datetime) -> datetime:
@@ -22,6 +32,7 @@ def compute_freshness(
     source_stale_minutes: int | None,
     manual_freshness_days: int = 14,
     timezone_name: str = "Australia/Sydney",
+    today: date | None = None,
 ) -> Freshness:
     """Single source of truth for offer freshness.
 
@@ -30,11 +41,12 @@ def compute_freshness(
     - manual offers age from observed_at (or explicit valid_until), never import time
     - automated offers age from last_checked_at using the source window (36 h default)
     """
-    tz = ZoneInfo(timezone_name)
+    tz = _zone(timezone_name)
     now = _aware(now)
     observed_at = _aware(observed_at)
     last_checked_at = _aware(last_checked_at) if last_checked_at is not None else None
-    today = now.astimezone(tz).date()
+    if today is None:
+        today = now.astimezone(tz).date()
 
     if availability == "unavailable":
         return "unavailable"

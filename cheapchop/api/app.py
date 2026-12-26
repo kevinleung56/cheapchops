@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from typing import Any, Iterator
 from uuid import UUID
 
@@ -426,6 +428,31 @@ def create_app(
     )
     app.state.settings = settings
     app.state.session_factory = session_factory
+    read_cache: dict[Any, tuple[float, Any]] = {}
+    read_cache_lock = Lock()
+    cache_ttl_seconds = 30.0
+
+    def cache_get(key: Any) -> Any:
+        with read_cache_lock:
+            entry = read_cache.get(key)
+            if entry is None:
+                return None
+            expires_at, value = entry
+            if expires_at > monotonic():
+                return value
+            read_cache.pop(key, None)
+            return None
+
+    def cache_set(key: Any, value: Any) -> Any:
+        now_mono = monotonic()
+        with read_cache_lock:
+            if len(read_cache) >= 64:
+                for stale_key in [
+                    k for k, (expires_at, _) in read_cache.items() if expires_at <= now_mono
+                ]:
+                    read_cache.pop(stale_key, None)
+            read_cache[key] = (now_mono + cache_ttl_seconds, value)
+        return value
 
     if settings.api_token:
         @app.middleware("http")
@@ -600,19 +627,46 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
-        all_specials = list_specials(
-            session,
-            settings=request.app.state.settings,
-        )
-        retailer_counts: dict[str, tuple[str, int]] = {}
-        category_counts: dict[str, int] = {}
-        for item in all_specials:
-            rid = item.offer.retailer_id
-            name, count = retailer_counts.get(rid, (item.offer.retailer_name, 0))
-            retailer_counts[rid] = (name, count + 1)
-            category_counts[item.group_category] = (
-                category_counts.get(item.group_category, 0) + 1
+        base = cache_get("specials:base")
+        if base is None:
+            all_specials = list_specials(
+                session,
+                settings=request.app.state.settings,
             )
+            retailer_counts: dict[str, tuple[str, int]] = {}
+            category_counts: dict[str, int] = {}
+            for item in all_specials:
+                rid = item.offer.retailer_id
+                name, count = retailer_counts.get(rid, (item.offer.retailer_name, 0))
+                retailer_counts[rid] = (name, count + 1)
+                category_counts[item.group_category] = (
+                    category_counts.get(item.group_category, 0) + 1
+                )
+            base = cache_set(
+                "specials:base",
+                (
+                    all_specials,
+                    [
+                        {
+                            "retailer_id": rid,
+                            "retailer_name": retailer_counts[rid][0],
+                            "count": retailer_counts[rid][1],
+                        }
+                        for rid in sorted(
+                            retailer_counts,
+                            key=lambda value: (
+                                _retailer_order(value),
+                                retailer_counts[value][0],
+                            ),
+                        )
+                    ],
+                    [
+                        {"category": name, "count": count}
+                        for name, count in sorted(category_counts.items())
+                    ],
+                ),
+            )
+        all_specials, retailers, categories = base
         filtered = [
             item
             for item in all_specials
@@ -624,21 +678,8 @@ def create_app(
             "specials": [_special_json(item) for item in page],
             "count": len(page),
             "total": len(filtered),
-            "retailers": [
-                {
-                    "retailer_id": rid,
-                    "retailer_name": retailer_counts[rid][0],
-                    "count": retailer_counts[rid][1],
-                }
-                for rid in sorted(
-                    retailer_counts,
-                    key=lambda value: (_retailer_order(value), retailer_counts[value][0]),
-                )
-            ],
-            "categories": [
-                {"category": name, "count": count}
-                for name, count in sorted(category_counts.items())
-            ],
+            "retailers": retailers,
+            "categories": categories,
         }
 
     @app.get("/v1/groups")
@@ -650,6 +691,10 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
+        cache_key = ("groups", category, q, limit, offset)
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return cached
         page, total = list_groups_page(
             session,
             q=q,
@@ -658,12 +703,13 @@ def create_app(
             offset=offset,
             settings=request.app.state.settings,
         )
-        return {
+        payload = {
             "groups": [_group_json(g) for g in page],
             "count": len(page),
             "total": total,
             "categories": group_category_counts(session, q=q),
         }
+        return cache_set(cache_key, payload)
 
     @app.get("/v1/groups/{slug}/prices")
     def group_prices(

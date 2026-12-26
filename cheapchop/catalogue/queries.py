@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Sequence
 from uuid import UUID
 
-from sqlalchemy import Text, and_, case, cast, func, or_, select
+from sqlalchemy import Text, and_, case, cast, func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from .grouping import COMPARABLE_CONFIDENCE, base_measure
@@ -24,7 +24,7 @@ from cheapchop.models import (
 )
 from cheapchop.settings import Settings
 
-from .freshness import compute_freshness
+from .freshness import compute_freshness, local_today
 
 RETAILER_ORDER = {"coles": 0, "aldi": 1, "woolworths": 2, "iga": 3}
 
@@ -283,6 +283,7 @@ def _freshness_for(
     health: dict[tuple[str, str], int | None],
     settings: Settings,
     tracked: bool = False,
+    today: date | None = None,
 ) -> str:
     if source_type == "manual":
         window = None
@@ -302,6 +303,7 @@ def _freshness_for(
         source_stale_minutes=window,
         manual_freshness_days=settings.manual_freshness_days,
         timezone_name=settings.schedule_timezone,
+        today=today,
     )
 
 
@@ -1006,6 +1008,7 @@ def _offer_from_group_row(
     now: datetime,
     health: dict[tuple[str, str], int | None],
     tracked: bool = False,
+    today: date | None = None,
 ) -> OfferView:
     freshness = _freshness_for(
         source_type=cp.source_type,
@@ -1018,6 +1021,7 @@ def _offer_from_group_row(
         health=health,
         settings=settings,
         tracked=tracked,
+        today=today,
     )
     unit_price = float(
         (Decimal(cp.current_price_cents) / membership.base_quantity).quantize(
@@ -1116,6 +1120,7 @@ def _group_prices_map(
     health = _health_windows(session)
     rows = session.execute(stmt).all()
     mapped_ids = _mapped_sku_ids(session, [row[5] for row in rows])
+    today = local_today(now, settings.schedule_timezone)
     offers_by_group: dict[UUID, list[OfferView]] = {gid: [] for gid in by_id}
     similar_by_group: dict[UUID, list[OfferView]] = {gid: [] for gid in by_id}
     for row in rows:
@@ -1136,6 +1141,7 @@ def _group_prices_map(
             now=now,
             health=health,
             tracked=sku.id in mapped_ids,
+            today=today,
         )
         if membership.confidence >= COMPARABLE_CONFIDENCE:
             offers_by_group[group.id].append(offer)
@@ -1261,6 +1267,186 @@ def group_category_counts(
     return [{"category": row[0], "count": int(row[1])} for row in rows]
 
 
+def _group_summaries_map(
+    session: Session,
+    groups: list[ProductGroup],
+    *,
+    settings: Settings,
+    now: datetime,
+) -> dict[UUID, GroupView]:
+    """Build list-page group summaries without constructing every offer."""
+    if not groups:
+        return {}
+    by_id = {group.id: group for group in groups}
+    stmt = (
+        select(
+            ProductGroupMembership.group_id,
+            ProductGroupMembership.base_quantity,
+            ProductGroupMembership.base_unit,
+            ProductGroupMembership.confidence,
+            ProductGroupMembership.retailer_sku_id,
+            RetailerSku.external_sku,
+            RetailerSku.retailer_id,
+            CurrentPrice.current_price_cents,
+            CurrentPrice.source_type,
+            CurrentPrice.availability,
+            CurrentPrice.valid_until,
+            CurrentPrice.observed_at,
+            CurrentPrice.last_checked_at,
+            CurrentPrice.location_id,
+        )
+        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+        .join(Location, Location.id == CurrentPrice.location_id)
+        .join(PriceObservation, PriceObservation.id == CurrentPrice.last_observation_id)
+        .where(
+            ProductGroupMembership.group_id.in_(list(by_id)),
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+            RetailerSku.active.is_(True),
+            Retailer.active.is_(True),
+            Location.is_default.is_(True),
+        )
+    )
+    health = _health_windows(session)
+    rows = session.execute(stmt).all()
+    mapped_ids = _mapped_sku_ids(session, list({row[4] for row in rows}))
+    today = local_today(now, settings.schedule_timezone)
+
+    counts: dict[UUID, list[int]] = {gid: [0, 0, 0] for gid in by_id}
+    best: dict[UUID, tuple[tuple, tuple[UUID, UUID, UUID]]] = {}
+    for row in rows:
+        (
+            group_id,
+            base_quantity,
+            base_unit,
+            confidence,
+            sku_id,
+            external_sku,
+            retailer_id,
+            price_cents,
+            source_type,
+            availability,
+            valid_until,
+            observed_at,
+            last_checked_at,
+            location_id,
+        ) = row
+        group = by_id.get(group_id)
+        if group is None or base_unit != group.default_unit:
+            continue
+        if confidence < COMPARABLE_CONFIDENCE:
+            counts[group_id][2] += 1
+            continue
+        counts[group_id][0] += 1
+        tracked = sku_id in mapped_ids
+        freshness = _freshness_for(
+            source_type=source_type,
+            availability=availability,
+            observed_at=observed_at,
+            last_checked_at=last_checked_at,
+            valid_until=valid_until,
+            now=now,
+            retailer_id=retailer_id,
+            health=health,
+            settings=settings,
+            tracked=tracked,
+            today=today,
+        )
+        if freshness != "fresh":
+            continue
+        counts[group_id][1] += 1
+        if not _is_comparable(
+            source_type=source_type,
+            freshness=freshness,
+            tracked=tracked,
+            last_checked_at=last_checked_at,
+            observed_at=observed_at,
+            now=now,
+            settings=settings,
+        ):
+            continue
+        unit_price = float(
+            (Decimal(price_cents) / base_quantity).quantize(Decimal("0.0001"))
+        )
+        sort_key = (
+            unit_price,
+            price_cents,
+            _retailer_rank(retailer_id),
+            f"{retailer_id}_{external_sku}",
+        )
+        if group_id not in best or sort_key < best[group_id][0]:
+            best[group_id] = (sort_key, (group_id, sku_id, location_id))
+
+    cheapest_by_id: dict[tuple[UUID, UUID, UUID], OfferView] = {}
+    if best:
+        winners = [identity for _, identity in best.values()]
+        full_stmt = (
+            select(*_OFFER_COLUMNS)
+            .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+            .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+            .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+            .join(Location, Location.id == CurrentPrice.location_id)
+            .join(
+                PriceObservation,
+                PriceObservation.id == CurrentPrice.last_observation_id,
+            )
+            .where(
+                ProductGroupMembership.active.is_(True),
+                ProductGroupMembership.base_quantity.is_not(None),
+                RetailerSku.active.is_(True),
+                Retailer.active.is_(True),
+                Location.is_default.is_(True),
+                tuple_(
+                    ProductGroupMembership.group_id,
+                    ProductGroupMembership.retailer_sku_id,
+                    CurrentPrice.location_id,
+                ).in_(winners),
+            )
+        )
+        for row in session.execute(full_stmt).all():
+            membership, sku, retailer, cp, location, raw_document_id, _rest = (
+                _unpack_offer_row(row)
+            )
+            offer = _offer_from_group_row(
+                membership,
+                sku,
+                retailer,
+                cp,
+                location,
+                raw_document_id,
+                settings=settings,
+                now=now,
+                health=health,
+                tracked=sku.id in mapped_ids,
+                today=today,
+            )
+            cheapest_by_id[(row[0], row[5], row[33])] = offer
+
+    result: dict[UUID, GroupView] = {}
+    for group in groups:
+        offer_count, fresh_offer_count, similar_count = counts[group.id]
+        identity = best[group.id][1] if group.id in best else None
+        result[group.id] = GroupView(
+            id=group.id,
+            slug=group.slug,
+            name=group.name,
+            category=group.category,
+            default_unit=group.default_unit,
+            search_terms=list(group.search_terms or []),
+            source=group.source,
+            active=group.active,
+            attributes=dict(group.attributes or {}),
+            offer_count=offer_count,
+            fresh_offer_count=fresh_offer_count,
+            similar_count=similar_count,
+            comparable=offer_count > 0,
+            cheapest=cheapest_by_id.get(identity) if identity else None,
+        )
+    return result
+
+
 def list_groups_page(
     session: Session,
     *,
@@ -1291,8 +1477,8 @@ def list_groups_page(
     if limit is not None:
         stmt = stmt.offset(offset).limit(limit)
     groups = list(session.scalars(stmt).all())
-    prices = _group_prices_map(session, groups, settings=settings, now=now)
-    return [prices[group.id].group for group in groups], int(total)
+    summaries = _group_summaries_map(session, groups, settings=settings, now=now)
+    return [summaries[group.id] for group in groups], int(total)
 
 
 def list_specials(
@@ -1351,6 +1537,7 @@ def list_specials(
     mapped_ids = _mapped_sku_ids(
         session, list({row[5] for row in rows})
     )
+    today = local_today(now, settings.schedule_timezone)
     seen: set[tuple[UUID, UUID]] = set()
     specials: list[SpecialView] = []
     for row in rows:
@@ -1381,6 +1568,7 @@ def list_specials(
             now=now,
             health=health,
             tracked=sku.id in mapped_ids,
+            today=today,
         )
         if (
             offer.freshness != "fresh"
