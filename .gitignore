@@ -9,3 +9,9 @@ __pycache__/
 *.egg-info/
 .coverage
 htmlcov/
+# Only SOPS-encrypted secret files belong in git.
+secrets/*
+!secrets/*.enc.yaml
+!secrets/*.enc.yml
+!secrets/*.enc.json
+!secrets/*.enc.env
