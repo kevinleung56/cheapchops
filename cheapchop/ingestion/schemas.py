@@ -6,7 +6,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-FetchKind = Literal["specials", "search", "category", "browse", "product", "sitemap", "manual"]
+FetchKind = Literal[
+    "specials", "search", "category", "browse", "product", "verify", "sitemap", "manual"
+]
 PackUnit = Literal["g", "kg", "mL", "L", "each"]
 
 
@@ -16,6 +18,7 @@ class FetchRequest(BaseModel):
     kind: FetchKind
     headers: dict[str, str] = Field(default_factory=dict)
     canonical_hint: str | None = None
+    catalog_scope: str | None = None
 
 
 class SourceOffer(BaseModel):

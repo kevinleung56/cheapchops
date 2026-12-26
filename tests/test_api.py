@@ -350,3 +350,44 @@ def test_group_endpoint_separates_low_confidence_similar_products(seeded_client,
     assert products["total"] == 1
     assert products["products"][0]["group_slug"] == "mystery-item"
     assert products["products"][0]["group_confidence"] < 0.75
+
+
+def test_product_exposes_lifecycle_fields_and_sources_sweep(seeded_client, session_factory):
+    from sqlalchemy import select
+
+    from cheapchop.models import CatalogSweep, RetailerSku
+
+    with session_factory() as session:
+        sku = session.scalars(
+            select(RetailerSku).where(RetailerSku.external_sku == "tom-500")
+        ).one()
+        sku.active = False
+        sku.lifecycle_status = "withdrawn"
+        sku.missing_sweeps = 2
+        sku.removal_reason = "product_page_not_found"
+        session.add(
+            CatalogSweep(
+                source_id="coles",
+                scope_key="coles:browse:all",
+                status="running",
+                expected_pages=709,
+                succeeded_pages=3,
+                total_results=144,
+            )
+        )
+        session.commit()
+
+    response = seeded_client.get("/v1/products/coles_tom-500")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["active"] is False
+    assert body["lifecycle_status"] == "withdrawn"
+    assert body["missing_sweeps"] == 2
+    assert body["removal_reason"] == "product_page_not_found"
+
+    sources = seeded_client.get("/v1/sources").json()["sources"]
+    coles = next(s for s in sources if s["source_id"] == "coles")
+    assert coles["latest_sweep"] is not None
+    assert coles["latest_sweep"]["status"] == "running"
+    assert coles["latest_sweep"]["expected_pages"] == 709
+    assert coles["latest_sweep"]["succeeded_pages"] == 3

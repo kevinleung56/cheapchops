@@ -110,6 +110,7 @@ class ColesAdapter(SourceAdapter):
                 path = str(entry)
                 pages = 1
             base_path = path if path.startswith("/") else f"/{path}"
+            scope = self.config.get("browse_scope") or "coles:browse:all"
             for page in range(1, pages + 1):
                 suffix = f"?page={page}" if page > 1 else ""
                 requests.append(
@@ -117,6 +118,7 @@ class ColesAdapter(SourceAdapter):
                         key=f"browse:{base_path}{suffix}",
                         url=f"{self.base_url}{base_path}{suffix}",
                         kind="browse",
+                        catalog_scope=str(scope),
                     )
                 )
         if self.config.get("enable_search"):
@@ -152,7 +154,7 @@ class ColesAdapter(SourceAdapter):
     # ── parsing ────────────────────────────────────────────────────────────
 
     def parse(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
-        if request.kind == "product":
+        if request.kind in ("product", "verify"):
             return self._parse_product_page(response, request)
         if request.kind in ("specials", "search", "category", "browse"):
             return self._parse_listing(response, request)

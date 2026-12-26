@@ -13,6 +13,8 @@ from cheapchop.ingestion.runner import IngestionService, RunReport
 from cheapchop.ingestion.schemas import FetchRequest
 from cheapchop.models import (
     CanonicalItem,
+    CatalogSweep,
+    CatalogSweepPage,
     CurrentPrice,
     Location,
     RawDocument,
@@ -36,6 +38,9 @@ class SchedulePolicy:
     product_refresh_after_minutes: int = 1440
     # Full-catalogue browse pages are re-crawled slowly; default 14 days.
     browse_refresh_minutes: int = 20160
+    # While the first full catalogue sweep is incomplete, use a faster spacing.
+    browse_backfill_spacing_minutes: int | None = None
+    withdraw_after_missing_sweeps: int = 2
     min_spacing_minutes: int = 60
     cooldown_minutes: tuple[int, ...] = DEFAULT_COOLDOWN_MINUTES
     failure_backoff_minutes: tuple[int, ...] = DEFAULT_FAILURE_BACKOFF
@@ -88,12 +93,28 @@ class SchedulePolicy:
         if not 0.0 <= jitter < 1.0:
             raise ValueError("schedule.jitter_ratio must be between 0 and 1")
 
+        backfill_value = raw.get("browse_backfill_spacing_minutes")
+        browse_backfill_spacing_minutes: int | None = None
+        if backfill_value is not None:
+            try:
+                browse_backfill_spacing_minutes = int(backfill_value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "schedule.browse_backfill_spacing_minutes must be an integer"
+                ) from exc
+            if browse_backfill_spacing_minutes <= 0:
+                raise ValueError(
+                    "schedule.browse_backfill_spacing_minutes must be greater than zero"
+                )
+
         return cls(
             mode=mode,
             interval_minutes=positive_int("interval_minutes", 720),
             discovery_interval_minutes=positive_int("discovery_interval_minutes", 720),
             product_refresh_after_minutes=positive_int("product_refresh_after_minutes", 1440),
             browse_refresh_minutes=positive_int("browse_refresh_minutes", 20160),
+            browse_backfill_spacing_minutes=browse_backfill_spacing_minutes,
+            withdraw_after_missing_sweeps=positive_int("withdraw_after_missing_sweeps", 2),
             min_spacing_minutes=positive_int("min_spacing_minutes", 60),
             cooldown_minutes=minutes_list("cooldown_minutes", DEFAULT_COOLDOWN_MINUTES),
             failure_backoff_minutes=minutes_list(
@@ -102,6 +123,11 @@ class SchedulePolicy:
             jitter_ratio=jitter,
             claim_lease_minutes=positive_int("claim_lease_minutes", 10),
         )
+
+    def spacing_minutes_for(self, *, browse_backlog: bool) -> int:
+        if browse_backlog and self.browse_backfill_spacing_minutes is not None:
+            return self.browse_backfill_spacing_minutes
+        return self.min_spacing_minutes
 
 
 @dataclass
@@ -126,6 +152,7 @@ class _AdaptivePlan:
     chosen: FetchRequest | None
     chosen_due: datetime | None
     demand_next: datetime | None
+    browse_backlog: bool = False
 
 
 def _truncate(text: str | None, limit: int = 500) -> str | None:
@@ -196,6 +223,24 @@ def _browse_last_success(
             ensure_aware(fetched_at) if parse_status in ("parsed", "partial") else None
         )
     return latest
+
+
+def _browse_successful_keys(
+    session: Session, retailer_id: str | None, request_keys: list[str]
+) -> set[str]:
+    if not retailer_id or not request_keys:
+        return set()
+    return set(
+        session.scalars(
+            select(RawDocument.request_key)
+            .where(
+                RawDocument.retailer_id == retailer_id,
+                RawDocument.request_key.in_(request_keys),
+                RawDocument.parse_status.in_(("parsed", "partial")),
+            )
+            .distinct()
+        ).all()
+    )
 
 
 class IngestionScheduler:
@@ -431,21 +476,92 @@ class IngestionScheduler:
         product_due.sort(key=lambda entry: (entry[0], entry[1]))
 
         browse_due: list[tuple[datetime, int, FetchRequest]] = []
+        browse_backlog = False
         if browse:
+            browse_keys = [request.key for request in browse]
+            seen_browse = _browse_successful_keys(
+                session, adapter.retailer_id, browse_keys
+            )
+            browse_backlog = any(key not in seen_browse for key in browse_keys)
             last_browse = _browse_last_success(
                 session,
                 adapter.retailer_id,
-                [request.key for request in browse],
+                browse_keys,
             )
+            running_sweeps = {
+                sweep.scope_key: sweep
+                for sweep in session.scalars(
+                    select(CatalogSweep).where(
+                        CatalogSweep.source_id == source_id,
+                        CatalogSweep.status == "running",
+                    )
+                ).all()
+            }
+            succeeded_by_sweep: dict[UUID, set[str]] = {}
+            for sweep in running_sweeps.values():
+                succeeded_by_sweep[sweep.id] = set(
+                    session.scalars(
+                        select(CatalogSweepPage.request_key).where(
+                            CatalogSweepPage.sweep_id == sweep.id,
+                            CatalogSweepPage.status == "succeeded",
+                        )
+                    ).all()
+                )
             for index, request in enumerate(browse):
-                checked = last_browse.get(request.key)
-                if checked is None:
+                running = (
+                    running_sweeps.get(request.catalog_scope)
+                    if request.catalog_scope
+                    else None
+                )
+                if running is not None and request.key not in succeeded_by_sweep.get(
+                    running.id, set()
+                ):
+                    # A sweep in progress treats unvisited pages as due now so
+                    # page-order drift cannot leave a sweep stuck until refresh.
                     due = now
                 else:
-                    due = checked + timedelta(minutes=policy.browse_refresh_minutes)
+                    checked = last_browse.get(request.key)
+                    if checked is None:
+                        due = now
+                    else:
+                        due = checked + timedelta(
+                            minutes=policy.browse_refresh_minutes
+                        )
                 browse_due.append((due, index, request))
                 due_candidates.append(due)
             browse_due.sort(key=lambda entry: (entry[0], entry[1]))
+
+        verification_due: list[tuple[datetime, int, FetchRequest]] = []
+        if adapter.retailer_id:
+            candidates = session.scalars(
+                select(RetailerSku)
+                .where(
+                    RetailerSku.retailer_id == adapter.retailer_id,
+                    RetailerSku.active.is_(True),
+                    RetailerSku.lifecycle_status == "missing",
+                    RetailerSku.missing_sweeps >= policy.withdraw_after_missing_sweeps,
+                    RetailerSku.product_url.is_not(None),
+                )
+                .order_by(
+                    RetailerSku.last_verified_at.asc().nullsfirst(),
+                    RetailerSku.external_sku,
+                )
+            ).all()
+            for index, sku in enumerate(candidates):
+                if not sku.product_url:
+                    continue
+                verification_due.append(
+                    (
+                        now,
+                        index,
+                        FetchRequest(
+                            key=f"verify:{sku.external_sku}",
+                            url=sku.product_url,
+                            kind="verify",
+                        ),
+                    )
+                )
+                due_candidates.append(now)
 
         demand_next = min(due_candidates) if due_candidates else None
         chosen: FetchRequest | None = None
@@ -457,11 +573,20 @@ class IngestionScheduler:
             due, _key, request = product_due[0]
             chosen = request
             chosen_due = due
+        elif verification_due:
+            due, _index, request = verification_due[0]
+            chosen = request
+            chosen_due = due
         elif browse_due and browse_due[0][0] <= now:
             due, _index, request = browse_due[0]
             chosen = request
             chosen_due = due
-        return _AdaptivePlan(chosen=chosen, chosen_due=chosen_due, demand_next=demand_next)
+        return _AdaptivePlan(
+            chosen=chosen,
+            chosen_due=chosen_due,
+            demand_next=demand_next,
+            browse_backlog=browse_backlog,
+        )
 
     @staticmethod
     def _next_from_demand(
@@ -477,19 +602,24 @@ class IngestionScheduler:
         chosen_request: FetchRequest | None = None
         with self.session_factory() as session:
             schedule = self._get_schedule(session, source_id, now)
+            waiting_for_cooldown = False
             if schedule.cooldown_until is not None:
                 if now < ensure_aware(schedule.cooldown_until):
                     return self._skipped(source_id, policy, schedule, "cooldown active")
                 # The cooldown was the wait after a failure; the retry may run as
                 # soon as the cooldown has elapsed without waiting for spacing again.
-                spacing_until = None
-            else:
-                spacing_until = None
-                if schedule.last_attempt_at is not None and policy.min_spacing_minutes > 0:
-                    spacing_until = ensure_aware(schedule.last_attempt_at) + timedelta(
-                        minutes=policy.min_spacing_minutes
-                    )
+                waiting_for_cooldown = True
             plan = self._adaptive_plan(session, source_id, policy, schedule, now)
+            spacing_until = None
+            if not waiting_for_cooldown:
+                if schedule.last_attempt_at is not None:
+                    spacing_minutes = policy.spacing_minutes_for(
+                        browse_backlog=plan.browse_backlog
+                    )
+                    if spacing_minutes > 0:
+                        spacing_until = ensure_aware(
+                            schedule.last_attempt_at
+                        ) + timedelta(minutes=spacing_minutes)
             next_attempt = self._next_from_demand(plan.demand_next, spacing_until)
 
             if plan.chosen is None:
@@ -538,10 +668,14 @@ class IngestionScheduler:
                 schedule.last_outcome = "succeeded"
                 schedule.last_error = None
                 schedule.cooldown_until = None
-                if chosen_request.kind not in ("product", "browse"):
+                if chosen_request.kind not in ("product", "browse", "verify"):
                     schedule.last_discovery_success_at = finished
                 after = self._adaptive_plan(session, source_id, policy, schedule, finished)
-                spacing_until = finished + timedelta(minutes=policy.min_spacing_minutes)
+                spacing_until = finished + timedelta(
+                    minutes=policy.spacing_minutes_for(
+                        browse_backlog=after.browse_backlog
+                    )
+                )
                 schedule.next_attempt_at = self._next_from_demand(
                     after.demand_next, spacing_until
                 )

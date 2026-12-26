@@ -28,10 +28,14 @@ from cheapchop.ingestion.blob import LocalBlobStore, StoredBlob
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
 from cheapchop.models import (
     CanonicalItem,
+    CatalogSkuPresence,
+    CatalogSweep,
+    CatalogSweepPage,
     CurrentPrice,
     IngestionRun,
     Location,
     PriceObservation,
+    ProductGroupMembership,
     RawDocument,
     Retailer,
     RetailerSku,
@@ -58,6 +62,7 @@ class RunReport:
     errors: list[str] = field(default_factory=list)
     observations_added: int = 0
     observations_superseded: int = 0
+    verified_missing: int = 0
     dry_run: bool = False
     blocked: bool = False
 
@@ -96,6 +101,8 @@ def _truncate(text: str, limit: int = 500) -> str:
 
 
 def _is_failed_outcome(outcome: "Outcome") -> bool:
+    if outcome.parse_status == "not_found":
+        return False
     return outcome.fetched.error is not None or outcome.parse_status in ("failed", "blocked")
 
 
@@ -246,6 +253,13 @@ class IngestionService:
         outcome = Outcome(fetched=fetched)
         if fetched.response is None:
             outcome.error_text = _truncate(fetched.error or "request failed")
+            return outcome
+        if (
+            fetched.request.kind in ("product", "verify")
+            and fetched.response.status_code in (404, 410)
+        ):
+            outcome.parse_status = "not_found"
+            outcome.error_text = None
             return outcome
         if fetched.error is not None:
             outcome.error_text = _truncate(fetched.error)
@@ -439,6 +453,11 @@ class IngestionService:
             attrs["canonical_hint"] = offer.canonical_hint
         sku.attributes = attrs
         sku.active = True
+        sku.lifecycle_status = "active"
+        sku.missing_since = None
+        sku.missing_sweeps = 0
+        sku.withdrawn_at = None
+        sku.removal_reason = None
         if existing is not None:
             sku.last_seen_at = max(ensure_aware(existing.last_seen_at), incoming_ts)
         session.flush()
@@ -645,6 +664,166 @@ class IngestionService:
         )
         return adapter.plan_requests(context)
 
+    def _mark_sku_withdrawn(
+        self,
+        session: Session,
+        retailer_id: str | None,
+        external_sku: str,
+        *,
+        reason: str,
+        now: datetime,
+    ) -> None:
+        if not retailer_id:
+            return
+        sku = session.scalars(
+            select(RetailerSku).where(
+                RetailerSku.retailer_id == retailer_id,
+                RetailerSku.external_sku == external_sku,
+            )
+        ).first()
+        if sku is None or sku.lifecycle_status == "withdrawn":
+            return
+        sku.active = False
+        sku.lifecycle_status = "withdrawn"
+        sku.withdrawn_at = sku.withdrawn_at or now
+        sku.removal_reason = reason[:80]
+        if sku.missing_since is None:
+            sku.missing_since = now
+        for membership in session.scalars(
+            select(ProductGroupMembership).where(
+                ProductGroupMembership.retailer_sku_id == sku.id,
+                ProductGroupMembership.active.is_(True),
+            )
+        ).all():
+            membership.active = False
+        for match in session.scalars(
+            select(SkuMatch).where(
+                SkuMatch.retailer_sku_id == sku.id,
+                SkuMatch.active.is_(True),
+            )
+        ).all():
+            match.active = False
+            match.suspended_reason = "product_withdrawn"
+            match.suspended_at = now
+
+    def _record_catalog_success(
+        self,
+        session: Session,
+        source_id: str,
+        adapter: SourceAdapter,
+        request: FetchRequest,
+        offers: list[SourceOffer],
+        *,
+        now: datetime,
+    ) -> None:
+        scope = request.catalog_scope
+        if not scope or not adapter.retailer_id:
+            return
+        sweep = session.scalars(
+            select(CatalogSweep)
+            .where(
+                CatalogSweep.source_id == source_id,
+                CatalogSweep.scope_key == scope,
+                CatalogSweep.status == "running",
+            )
+            .order_by(CatalogSweep.started_at.desc())
+        ).first()
+        if sweep is None:
+            planned = self.plan_source_requests(source_id, session)
+            keys = [item.key for item in planned if item.catalog_scope == scope]
+            if request.key not in keys:
+                keys.append(request.key)
+            sweep = CatalogSweep(
+                source_id=source_id,
+                scope_key=scope,
+                status="running",
+                expected_pages=len(keys),
+                succeeded_pages=0,
+                total_results=0,
+                started_at=now,
+            )
+            session.add(sweep)
+            session.flush()
+            for key in keys:
+                session.add(
+                    CatalogSweepPage(
+                        sweep_id=sweep.id,
+                        request_key=key,
+                        status="pending",
+                    )
+                )
+            session.flush()
+        page = session.scalars(
+            select(CatalogSweepPage).where(
+                CatalogSweepPage.sweep_id == sweep.id,
+                CatalogSweepPage.request_key == request.key,
+            )
+        ).first()
+        if page is None:
+            page = CatalogSweepPage(
+                sweep_id=sweep.id,
+                request_key=request.key,
+                status="pending",
+            )
+            session.add(page)
+            sweep.expected_pages += 1
+            session.flush()
+        if page.status != "succeeded":
+            page.status = "succeeded"
+            page.result_count = len(offers)
+            page.completed_at = now
+            sweep.succeeded_pages += 1
+            sweep.total_results += len(offers)
+        else:
+            page.result_count = len(offers)
+            page.completed_at = now
+
+        external_skus = {offer.external_sku for offer in offers}
+        if external_skus:
+            skus = session.scalars(
+                select(RetailerSku).where(
+                    RetailerSku.retailer_id == adapter.retailer_id,
+                    RetailerSku.external_sku.in_(external_skus),
+                )
+            ).all()
+            for sku in skus:
+                presence = session.scalars(
+                    select(CatalogSkuPresence).where(
+                        CatalogSkuPresence.scope_key == scope,
+                        CatalogSkuPresence.retailer_sku_id == sku.id,
+                    )
+                ).first()
+                if presence is None:
+                    presence = CatalogSkuPresence(
+                        scope_key=scope,
+                        retailer_sku_id=sku.id,
+                        missing_sweeps=0,
+                    )
+                    session.add(presence)
+                presence.last_seen_sweep_id = sweep.id
+                presence.last_seen_at = now
+                presence.missing_since = None
+                presence.missing_sweeps = 0
+
+        if sweep.expected_pages > 0 and sweep.succeeded_pages >= sweep.expected_pages:
+            sweep.status = "complete"
+            sweep.completed_at = now
+            session.flush()
+            for presence in session.scalars(
+                select(CatalogSkuPresence).where(CatalogSkuPresence.scope_key == scope)
+            ).all():
+                if presence.last_seen_sweep_id == sweep.id:
+                    continue
+                presence.missing_sweeps += 1
+                if presence.missing_since is None:
+                    presence.missing_since = now
+                sku = session.get(RetailerSku, presence.retailer_sku_id)
+                if sku is not None and sku.active and sku.lifecycle_status != "withdrawn":
+                    sku.lifecycle_status = "missing"
+                    sku.missing_since = presence.missing_since
+                    sku.missing_sweeps = presence.missing_sweeps
+        session.flush()
+
     def run_source(self, source_id: str, *, dry_run: bool = False) -> RunReport:
         if source_id not in self.adapters:
             raise KeyError(f"adapter not registered: {source_id}")
@@ -667,7 +846,7 @@ class IngestionService:
         fetched: list[Fetched] = []
         requests = list(requests)
         max_requests = int(
-            (self.source_configs.get(source_id) or {}).get("max_requests") or 150
+            (self.source_configs.get(source_id) or {}).get("max_requests") or 1000
         )
         seen_keys = {request.key for request in requests}
         seen_urls = {request.url for request in requests}
@@ -682,7 +861,7 @@ class IngestionService:
             if item.response is None or item.error is not None:
                 continue
             request_limit = int(
-                (self.source_configs.get(source_id) or {}).get("max_requests") or 150
+                (self.source_configs.get(source_id) or {}).get("max_requests") or 1000
             )
             for follow_up in adapter.follow_up_requests(item.response, request):
                 if len(requests) >= request_limit:
@@ -795,6 +974,46 @@ class IngestionService:
                 if added:
                     obs_added += 1
 
+            verified_missing = 0
+            for outcome in outcomes:
+                request = outcome.fetched.request
+                if outcome.parse_status == "not_found":
+                    verified_missing += 1
+                    external_sku = (
+                        request.key.split(":", 1)[1] if ":" in request.key else None
+                    )
+                    if external_sku:
+                        self._mark_sku_withdrawn(
+                            session,
+                            adapter.retailer_id,
+                            external_sku,
+                            reason="product_page_not_found",
+                            now=now,
+                        )
+                    continue
+                if request.kind in ("product", "verify") and outcome.parse_status == "parsed":
+                    external_sku = (
+                        request.key.split(":", 1)[1] if ":" in request.key else None
+                    )
+                    if external_sku and adapter.retailer_id:
+                        sku = session.scalars(
+                            select(RetailerSku).where(
+                                RetailerSku.retailer_id == adapter.retailer_id,
+                                RetailerSku.external_sku == external_sku,
+                            )
+                        ).first()
+                        if sku is not None:
+                            sku.last_verified_at = now
+                if request.catalog_scope and outcome.parse_status == "parsed":
+                    self._record_catalog_success(
+                        session,
+                        source_id,
+                        adapter,
+                        request,
+                        outcome.offers,
+                        now=now,
+                    )
+
             failed_requests = sum(1 for o in outcomes if _is_failed_outcome(o))
             status = self._run_status(
                 request_count=len(requests), failed_requests=failed_requests, errors=errors
@@ -855,6 +1074,7 @@ class IngestionService:
             error_count=len(errors),
             errors=errors,
             observations_added=obs_added,
+            verified_missing=verified_missing,
             blocked=blocked,
         )
 

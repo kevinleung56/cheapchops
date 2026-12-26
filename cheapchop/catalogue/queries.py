@@ -183,6 +183,13 @@ class ProductDetail:
     group_slug: str | None = None
     group_name: str | None = None
     group_confidence: Decimal | None = None
+    lifecycle_status: str = "active"
+    last_seen_at: datetime | None = None
+    last_verified_at: datetime | None = None
+    missing_since: datetime | None = None
+    missing_sweeps: int = 0
+    withdrawn_at: datetime | None = None
+    removal_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -203,6 +210,13 @@ class ProductSummary:
     group_name: str | None
     group_confidence: Decimal | None
     current: ProductPriceView | None
+    lifecycle_status: str = "active"
+    last_seen_at: datetime | None = None
+    last_verified_at: datetime | None = None
+    missing_since: datetime | None = None
+    missing_sweeps: int = 0
+    withdrawn_at: datetime | None = None
+    removal_reason: str | None = None
 
 
 def _item_view(item: CanonicalItem, mapped_offer_count: int = 0) -> ItemView:
@@ -519,6 +533,13 @@ def get_product(
         group_slug=group_slug,
         group_name=group_name,
         group_confidence=group_confidence,
+        lifecycle_status=sku.lifecycle_status,
+        last_seen_at=sku.last_seen_at,
+        last_verified_at=sku.last_verified_at,
+        missing_since=sku.missing_since,
+        missing_sweeps=sku.missing_sweeps,
+        withdrawn_at=sku.withdrawn_at,
+        removal_reason=sku.removal_reason,
     )
 
 
@@ -886,6 +907,13 @@ def list_products(
                 group_name=group_name,
                 group_confidence=group_confidence,
                 current=current,
+                lifecycle_status=sku.lifecycle_status,
+                last_seen_at=sku.last_seen_at,
+                last_verified_at=sku.last_verified_at,
+                missing_since=sku.missing_since,
+                missing_sweeps=sku.missing_sweeps,
+                withdrawn_at=sku.withdrawn_at,
+                removal_reason=sku.removal_reason,
             )
         )
     return results, int(total)

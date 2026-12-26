@@ -126,6 +126,32 @@ class RetailerSku(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    lifecycle_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default="active"
+    )
+    last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    missing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    missing_sweeps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    withdrawn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    removal_reason: Mapped[str | None] = mapped_column(String(80))
+
+    __table_args__ = (
+        UniqueConstraint("retailer_id", "external_sku", name="uq_sku_retailer_external"),
+        CheckConstraint(
+            "pack_quantity IS NULL OR pack_quantity > 0", name="ck_sku_pack_positive"
+        ),
+        CheckConstraint(
+            "lifecycle_status IN ('active', 'missing', 'withdrawn')",
+            name="ck_sku_lifecycle_status",
+        ),
+    )
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("lifecycle_status", "active")
+        kwargs.setdefault("missing_sweeps", 0)
+        super().__init__(**kwargs)
 
     @property
     def public_id(self) -> str:
@@ -160,6 +186,77 @@ class SkuMatch(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class CatalogSweep(Base):
+    __tablename__ = "catalog_sweeps"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running', 'complete', 'failed')", name="ck_catalog_sweep_status"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
+    source_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    scope_key: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    expected_pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    succeeded_pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_results: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class CatalogSweepPage(Base):
+    __tablename__ = "catalog_sweep_pages"
+    __table_args__ = (
+        UniqueConstraint("sweep_id", "request_key", name="uq_catalog_sweep_page"),
+        CheckConstraint(
+            "status IN ('pending', 'succeeded', 'failed')", name="ck_catalog_sweep_page_status"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
+    sweep_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("catalog_sweeps.id"), nullable=False, index=True
+    )
+    request_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    result_count: Mapped[int | None] = mapped_column(Integer)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class CatalogSkuPresence(Base):
+    __tablename__ = "catalog_sku_presence"
+    __table_args__ = (
+        UniqueConstraint("scope_key", "retailer_sku_id", name="uq_catalog_scope_sku"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
+    scope_key: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    retailer_sku_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("retailer_skus.id"), nullable=False, index=True
+    )
+    last_seen_sweep_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("catalog_sweeps.id"), nullable=True
+    )
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    missing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    missing_sweeps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )

@@ -244,6 +244,7 @@ def test_plan_requests_builds_browse_category_pages():
         f"{BASE}/browse/fruit-vegetables?page=2"
     )
     assert by_key["browse:/browse/deli"].url == f"{BASE}/browse/deli"
+    assert by_key["browse:/browse/deli"].catalog_scope == "coles:browse:all"
 
 
 def test_browse_listing_parses_same_search_results_shape():

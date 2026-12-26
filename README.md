@@ -141,11 +141,11 @@ The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` i
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /health` | Liveness |
-| `GET /v1/sources` | Health per `(source_id, retailer_id)` row; manual rows are separate |
+| `GET /v1/sources` | Health per `(source_id, retailer_id)` row; manual rows are separate; includes `latest_sweep` progress |
 | `GET /v1/groups` | Derived product groups (`category`, `q`, `limit`, `offset`) with inline cheapest fresh comparable offer |
 | `GET /v1/groups/{slug}/prices` | Comparable offers (`confidence >= 0.75`), separate `similar` offers below threshold, and `cheapest` |
 | `GET /v1/products` | Search retailer products by name/brand/size/category (`q`, `retailer`, `limit`, `offset`), with current price and group info |
-| `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`), with category path and group info |
+| `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`), including withdrawn products with category path, group info and lifecycle fields (`lifecycle_status`, `last_seen_at`, `missing_since`, `missing_sweeps`, `withdrawn_at`, `removal_reason`) |
 | `GET /v1/items` | Legacy canonical ingredient list (`category`, `q`, `limit`, `offset`) |
 | `GET /v1/items/{slug}/prices` | Confirmed canonical offers, with unit price, freshness, store context, multibuy fields and provenance |
 | `GET /v1/compare?items=slug1,slug2` | Cheapest fresh comparable offer per group (falls back to group offers for group slugs; excludes low-confidence similar offers) |
@@ -169,7 +169,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 - **Automated offers:** fresh while `last_checked_at` is within the source window (default 36 h; Coles 30 days for the full-catalogue browse crawl, while mapped Coles SKUs refresh daily). A failed run is shown in `/v1/sources`; offers age out after the window.
 - **Manual offers:** fresh through `valid_until` if set, otherwise `observed_at + 14 days`. Re-importing unchanged YAML does not extend freshness; update `observed_at` to re-verify.
 - Campaign promotions without a source end date expire at the next Tuesday 23:59 Australia/Sydney (catalogue-week default).
-- SKUs not returned by a run are not advanced; after 30 days unseen a maintenance step can retire them.
+- **SKU lifecycle and removal:** `retailer_skus.lifecycle_status` is `active`, `missing` or `withdrawn`. Coles browse requests carry `catalog_scope: coles:browse:all`; completed sweeps update `catalog_sku_presence`, and previously-seen SKUs absent from two consecutive complete sweeps trigger a direct `verify` product-page request. HTTP 404/410 marks the SKU withdrawn (excluded from search/groups, history retained); HTTP 200 clears missing; blocked stays unresolved. Partial/blocked/failed sweeps never mark absence. Mapped product direct 404/410 also withdraws.
 
 ## Web app (PWA)
 
@@ -217,8 +217,9 @@ It runs `cheapchop ingest tick --source all` every 15 minutes via `StartInterval
 **How the scheduler behaves**
 
 - **Interval sources** (ALDI; manual defaults to the same): run the adapter's full request plan when due, normally every 720 minutes, then back off (15m → 30m → 60m → 120m → 360m + jitter) on failure.
-- **Adaptive Coles:** makes at most one request per due tick. Discovery (`/on-special`) is due every 12 hours; mapped product pages are due once their default-location `last_checked_at` is over 24 hours old (before the freshness cutoff), least-recently-checked first; full-catalogue `/browse/<category>` pages fill the remaining ticks and refresh after 14 days. Priority is `/on-special` discovery → due mapped pages → browse pages. Spacing defaults to 60m, configured to 10m for Coles so the 15-minute cron can make one request per tick without bursts.
-- **Full Coles browse coverage:** `/browse` is robots-allowed and server-rendered; 22 top-level categories (33,498 products at 48/page) are listed in `config/sources.yml` as 709 `browse_paths` page requests measured 2026-12-26. A full initial sweep takes roughly 8–10 days at one request per 15-minute tick if Coles stays reachable, longer if challenge cooldowns engage. Coles offers use a 30-day freshness window to cover the crawl cadence; mapped Coles items are still refreshed daily.
+- **Adaptive Coles:** makes at most one request per due tick. Discovery (`/on-special`) is due every 12 hours; mapped product pages are due once their default-location `last_checked_at` is over 24 hours old, least-recently-checked first; missing-SKU verification runs next; full-catalogue `/browse/<category>` pages fill the remaining ticks and refresh after 14 days. Priority is `/on-special` discovery → due mapped pages → missing verification → browse pages. During the initial browse backfill (any page never seen), spacing allows one request per 5-minute tick; once all 709 pages have been seen once, steady spacing reverts to ~1 request per 15 minutes.
+- **Full Coles browse coverage:** `/browse` is robots-allowed and server-rendered; 22 top-level categories (33,498 products at 48/page) are listed in `config/sources.yml` as 709 `browse_paths` page requests measured 2026-12-26. Initial backfill runs in roughly 2.5–4 days at one request per 5-minute tick if Coles stays reachable, longer if challenge cooldowns engage. Coles offers use a 30-day freshness window to cover the crawl cadence; mapped Coles items are still refreshed daily.
+- **Sweeps and removal:** each full traverse is recorded in `catalog_sweeps` / `catalog_sweep_pages`; only a complete sweep updates `catalog_sku_presence`. Baseline sweep learns presence; later complete sweeps mark previously-seen absence as `missing` (counted), and after 2 missing sweeps a direct verify request decides active vs `withdrawn` (404/410). Partial or challenged sweeps never trigger absence.
 - **Challenges:** the first challenge stops the attempt (`blocked`) and starts a persisted cooldown. The cooldown level increases 4h → 12h → 24h → 48h on repeated challenges (capped at 48h, ±10% jitter); each success steps the level down one tier.
 - **State** lives in `source_schedules` (due time, cooldown level/until, last request, consecutive successes/failures and run counters), survives restarts, and is shown by `cheapchop sources status` and the `/v1/sources` API/PWA Data view. An overlapping tick claims a due source with a short in-flight hold, so it cannot double-fetch.
 - **No bypass:** Coles `/search/` stays disabled; only robots-allowed discovery and product pages are used.

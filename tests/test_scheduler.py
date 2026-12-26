@@ -572,3 +572,71 @@ def test_adaptive_browse_block_retries_after_global_cooldown(
     recovered = scheduler.tick_source("fake")
     assert recovered.request_key == "browse:/browse/a"
     assert recovered.status == "succeeded"
+
+
+def test_adaptive_browse_backfill_uses_faster_spacing_until_all_pages_seen(
+    session_factory, tmp_path
+):
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    requests = [
+        FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials"),
+        FetchRequest(key="browse:/browse/a", url=f"{BASE}/browse/a", kind="browse"),
+        FetchRequest(
+            key="browse:/browse/b",
+            url=f"{BASE}/browse/b",
+            kind="browse",
+        ),
+    ]
+    adapter = FakeAdapter(
+        requests=requests,
+        include_product_refresh=False,
+        payloads={key: [product_payload("A", 100)] for key in [
+            "specials",
+            "browse:/browse/a",
+            "browse:/browse/b",
+        ]},
+    )
+    service, _transport = make_service(session_factory, tmp_path, adapter, clock)
+    policy = adaptive_policy(
+        min_spacing_minutes=10,
+        browse_backfill_spacing_minutes=1,
+        browse_refresh_minutes=2,
+    )
+    scheduler = make_scheduler(session_factory, service, {"fake": policy}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.request_key == "specials"
+    # Backfill spacing is 1m while browse pages are still unseen.
+    assert first.next_attempt_at == START + timedelta(minutes=1)
+
+    clock.advance(minutes=1)
+    second = scheduler.tick_source("fake")
+    assert second.request_key == "browse:/browse/a"
+    assert second.next_attempt_at == START + timedelta(minutes=2)
+
+    clock.advance(minutes=1)
+    third = scheduler.tick_source("fake")
+    assert third.request_key == "browse:/browse/b"
+    # All browse pages have now been seen once: steady 10m spacing applies,
+    # overriding the 2m browse refresh demand (next tick at +12m).
+    assert third.next_attempt_at == START + timedelta(minutes=12)
+
+    with session_factory() as session:
+        assert session.get(SourceSchedule, "fake").last_discovery_success_at == START
+
+
+def test_policy_accepts_browse_backfill_spacing_and_rejects_invalid():
+    policy = SchedulePolicy.from_dict(
+        {
+            "mode": "adaptive",
+            "min_spacing_minutes": 10,
+            "browse_backfill_spacing_minutes": 1,
+        }
+    )
+    assert policy.spacing_minutes_for(browse_backlog=True) == 1
+    assert policy.spacing_minutes_for(browse_backlog=False) == 10
+    with pytest.raises(ValueError, match="browse_backfill_spacing_minutes"):
+        SchedulePolicy.from_dict(
+            {"mode": "adaptive", "browse_backfill_spacing_minutes": 0}
+        )

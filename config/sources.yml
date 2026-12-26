@@ -43,6 +43,8 @@ sources:
         - {path: /browse/bonus-credit-products, pages: 31}
         - {path: /browse/deliver-more-range, pages: 16}
         - {path: /browse/big-pack-value, pages: 2}
+      # 709 browse pages + specials + mapped pages fit within this full-run cap.
+      max_requests: 800
       enable_search: false
       search_queries: []
       store_context: network_default
@@ -51,9 +53,12 @@ sources:
       discovery_interval_minutes: 720
       product_refresh_after_minutes: 1440
       browse_refresh_minutes: 20160
-      # Cron ticks every 15 minutes; spacing below 15 minutes lets one request
-      # run per tick (at most one request per tick, never a burst).
+      # VM cron ticks every 5 minutes. During the first full browse sweep
+      # (backfill), 1m spacing lets the next 5m tick run (~1 request/5m);
+      # once all 709 pages have been seen, 10m spacing yields ~1 request/15m.
+      browse_backfill_spacing_minutes: 1
       min_spacing_minutes: 10
+      withdraw_after_missing_sweeps: 2
       cooldown_minutes: [240, 720, 1440, 2880]
       failure_backoff_minutes: [15, 30, 60, 120, 360]
       jitter_ratio: 0.1

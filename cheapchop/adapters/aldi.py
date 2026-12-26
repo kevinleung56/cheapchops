@@ -293,7 +293,7 @@ class AldiAdapter(SourceAdapter):
         return requests
 
     def parse(self, response: RawResponse, request: FetchRequest) -> list[SourceOffer]:
-        if request.kind == "product":
+        if request.kind in ("product", "verify"):
             return [self._parse_product(response, request)]
         if request.kind in ("category", "search"):
             return self._parse_tiles(response, request)

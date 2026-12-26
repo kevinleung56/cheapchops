@@ -33,7 +33,7 @@ from cheapchop.catalogue.queries import (
     list_products,
 )
 from cheapchop.db import create_db_engine, create_session_factory
-from cheapchop.models import IngestionRun, SourceHealth, SourceSchedule
+from cheapchop.models import CatalogSweep, IngestionRun, SourceHealth, SourceSchedule
 from cheapchop.settings import Settings, get_settings
 
 
@@ -184,6 +184,13 @@ def _product_json(product: ProductDetail) -> dict[str, Any]:
         "group_slug": product.group_slug,
         "group_name": product.group_name,
         "group_confidence": _float(product.group_confidence),
+        "lifecycle_status": product.lifecycle_status,
+        "last_seen_at": _dt(product.last_seen_at),
+        "last_verified_at": _dt(product.last_verified_at),
+        "missing_since": _dt(product.missing_since),
+        "missing_sweeps": product.missing_sweeps,
+        "withdrawn_at": _dt(product.withdrawn_at),
+        "removal_reason": product.removal_reason,
         "current": _product_price_json(product.current) if product.current else None,
     }
 
@@ -205,6 +212,13 @@ def _product_summary_json(product: ProductSummary) -> dict[str, Any]:
         "group_slug": product.group_slug,
         "group_name": product.group_name,
         "group_confidence": _float(product.group_confidence),
+        "lifecycle_status": product.lifecycle_status,
+        "last_seen_at": _dt(product.last_seen_at),
+        "last_verified_at": _dt(product.last_verified_at),
+        "missing_since": _dt(product.missing_since),
+        "missing_sweeps": product.missing_sweeps,
+        "withdrawn_at": _dt(product.withdrawn_at),
+        "removal_reason": product.removal_reason,
         "current": _product_price_json(product.current) if product.current else None,
     }
 
@@ -248,10 +262,26 @@ def _schedule_json(schedule: SourceSchedule | None) -> dict[str, Any] | None:
     }
 
 
+def _sweep_json(sweep: CatalogSweep | None) -> dict[str, Any] | None:
+    if sweep is None:
+        return None
+    return {
+        "id": str(sweep.id),
+        "scope_key": sweep.scope_key,
+        "status": sweep.status,
+        "expected_pages": sweep.expected_pages,
+        "succeeded_pages": sweep.succeeded_pages,
+        "total_results": sweep.total_results,
+        "started_at": _dt(sweep.started_at),
+        "completed_at": _dt(sweep.completed_at),
+    }
+
+
 def _source_json(
     row: SourceHealth,
     latest_run: IngestionRun | None = None,
     schedule: SourceSchedule | None = None,
+    sweep: CatalogSweep | None = None,
 ) -> dict[str, Any]:
     return {
         "source_id": row.source_id,
@@ -265,6 +295,7 @@ def _source_json(
         "updated_at": _dt(row.updated_at),
         "latest_run": _run_stats_json(latest_run),
         "schedule": _schedule_json(schedule),
+        "latest_sweep": _sweep_json(sweep),
     }
 
 
@@ -384,12 +415,18 @@ def create_app(
             schedule.source_id: schedule
             for schedule in session.scalars(select(SourceSchedule)).all()
         }
+        sweeps: dict[str, CatalogSweep] = {}
+        for sweep in session.scalars(
+            select(CatalogSweep).order_by(CatalogSweep.started_at.asc())
+        ).all():
+            sweeps[sweep.source_id] = sweep
         return {
             "sources": [
                 _source_json(
                     row,
                     runs.get(row.last_run_id) if row.last_run_id else None,
                     schedules.get(row.source_id),
+                    sweeps.get(row.source_id),
                 )
                 for row in rows
             ]
