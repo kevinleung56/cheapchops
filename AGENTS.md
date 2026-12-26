@@ -17,6 +17,7 @@ cheapchop is a product-first grocery price catalogue for Australia (personal, no
 - Public hostname is currently the temporary sslip.io host; a custom domain is pending. Caddy reads `CHEAPCHOP_DOMAIN` from `/opt/cheapchops/.env`.
 - Production secrets live only in `/opt/cheapchops/.env` on the VM and `~/.config/cheapchop/oracle.env` on the operator Mac (mode 600). Never commit them. The PWA uses a bearer token entered by the user.
 - SSH key for the VM: `~/.ssh/cheapchop_oracle_ed25519`. Oracle console access is available through the official `oracle-oci` MCP server (`~/.config/opencode/opencode.json`, OCI profile `DEFAULT`, region `ap-sydney-1`).
+- **Product-first deployment (2026-12-26):** migration `b4e8c2a1d9f0` applied on the VM; live stack rebuilt at commit `48dcb01` (plus docs update). First broad ALDI discovery run succeeded: 120 requests, 1,756 offers, 0 errors; `/v1/groups` shows 1,652 groups (335 comparable, 333 with fresh prices, 165 similar-only) and `/v1/products?q=yogurt` returns 58 products (47 yoghurt groups). ALDI schedule next due ~12h after the run; 15-minute cron remains active. Raw snapshots now include this run.
 - A 15-minute user cron on the VM runs `docker compose -f docker-compose.prod.yml exec -T api cheapchop ingest tick --source all`; logs go to `/home/ubuntu/cheapchop-tick.log`.
 - No custom domain, no off-host backup yet.
 
