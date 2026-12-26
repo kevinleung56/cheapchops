@@ -737,6 +737,10 @@ def create_app(
         location_id: UUID | None = None,
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
+        cache_key = ("group_prices", slug, location_id)
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return cached
         result = get_group_prices(
             session,
             slug,
@@ -745,7 +749,7 @@ def create_app(
         )
         if result is None:
             raise HTTPException(status_code=404, detail=f"group not found: {slug}")
-        return _group_prices_json(result)
+        return cache_set(cache_key, _group_prices_json(result))
 
     @app.get("/v1/products")
     def products(
@@ -784,6 +788,10 @@ def create_app(
         days: int = Query(default=180, ge=1, le=730),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
+        cache_key = ("product_history", public_id, days)
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return cached
         settings_ = request.app.state.settings
         detail = get_product(session, public_id, settings=settings_)
         if detail is None:
@@ -791,7 +799,7 @@ def create_app(
         points = get_product_history(session, public_id, days=days)
         if points is None:
             raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
-        return {
+        payload = {
             "product": _product_json(detail),
             "days": days,
             "points": [
@@ -815,6 +823,7 @@ def create_app(
                 for point in points
             ],
         }
+        return cache_set(cache_key, payload)
 
     @app.get("/v1/products/{public_id}")
     def product(
@@ -822,11 +831,15 @@ def create_app(
         request: Request,
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
+        cache_key = ("product", public_id)
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return cached
         settings_ = request.app.state.settings
         detail = get_product(session, public_id, settings=settings_)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
-        return _product_json(detail)
+        return cache_set(cache_key, _product_json(detail))
 
     web_dir = resolve_web_dir(settings)
     if web_dir is not None:
