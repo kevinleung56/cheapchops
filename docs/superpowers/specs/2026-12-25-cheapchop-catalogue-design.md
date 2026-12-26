@@ -1,5 +1,7 @@
 # cheapchop catalogue-first platform — technical design
 
+> **Direction update (2026-12-26):** the product-first / semantic-grouping direction in `docs/superpowers/specs/2026-12-26-product-first-semantic-catalogue-design.md` supersedes the demand-driven canonical-item assumptions in sections 2 and 3 where they conflict. This v1 design remains the description of the currently deployed system until the next schema/API iteration is designed.
+
 - **Date:** 2026-12-25
 - **Status:** draft for approval
 - **Decisions already made together:** own the retailer adapters; start with Coles and ALDI; add Woolworths/IGA when accessible; keep manual overrides for gaps; personal use now but scale-ready for many households later. Curation (recipes, meal plans, seasonal editorial) is deferred until the catalogue and price layer is trusted.

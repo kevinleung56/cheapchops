@@ -15,8 +15,10 @@ The v1 backend ingests retailer offers and manual entries into PostgreSQL, norma
 - `tests/` — unit, adapter fixture, pipeline, replay, API, PWA asset and migration tests (all run offline).
 - `scripts/` — launchd scheduler template and Phase 0 probe.
 - `prototype/` — the original no-build design-concept prototype (`prototype/index.html`).
-- `docs/superpowers/specs/2026-12-25-cheapchop-catalogue-design.md` — approved design.
+- `docs/superpowers/specs/2026-12-25-cheapchop-catalogue-design.md` — v1 approved design (currently deployed canonical-first system).
+- `docs/superpowers/specs/2026-12-26-product-first-semantic-catalogue-design.md` — agreed direction for product-first catalogue + semantic grouping (next design phase; not yet implemented).
 - `docs/superpowers/plans/2026-12-26-cheapchop-catalogue-v1.md` — implementation plan.
+- `docs/superpowers/plans/2026-12-26-adaptive-ingestion-scheduler.md` — adaptive scheduler implementation plan.
 - `docs/hosting-options.md` — 2026 desk research on free/low-cost hosting for API, Postgres, scheduler and PWA.
 - `docs/phase0-report.md` — live access probes (including time-separated pass 2) and coverage notes.
 
