@@ -1,0 +1,18 @@
+{
+  "sku": "180000000654",
+  "name": "Alfalfa Beanshoots",
+  "brand": "Australian Grown",
+  "price": "$1.99",
+  "wasPrice": null,
+  "priceLabel": "",
+  "unitOfMeasure": {"abbreviation": "g", "label": "Gram", "size": 100, "type": "gram"},
+  "unitsOfSize": {"abbreviation": "g", "label": "Gram", "size": 250, "type": "gram"},
+  "unitPrice": "$0.80/100g",
+  "sellBy": "each",
+  "available": true,
+  "categories": [
+    {"category": "Grocery", "categoryBreadcrumb": "/Grocery"},
+    {"category": "Vegetables", "categoryBreadcrumb": "/Grocery/Fruit and Vegetable/Vegetables"}
+  ],
+  "primaryImage": "https://cdn.metcash.media/example2.jpg"
+}

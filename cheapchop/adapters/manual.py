@@ -116,7 +116,7 @@ class ManualAdapter(SourceAdapter):
         }
         payload: dict[str, Any] = {
             "retailer_id": retailer_id,
-            "location_external_id": entry.get("location") or "catalogue",
+            "location_external_id": entry.get("location") or None,
             "external_sku": external_sku,
             "name": name,
             "brand": entry.get("brand"),

@@ -12,7 +12,7 @@ import typer
 import yaml
 from sqlalchemy import select
 
-from cheapchop.adapters import AldiAdapter, ColesAdapter, ManualAdapter
+from cheapchop.adapters import AldiAdapter, ColesAdapter, IgaShopAdapter, ManualAdapter
 from cheapchop.catalogue.grouping import (
     assign_sku_to_group,
     audit_groups,
@@ -91,7 +91,7 @@ def _load_sources(settings: Settings) -> dict[str, Any]:
 def _build_service(settings: Settings, session_factory) -> IngestionService:
     service = IngestionService(session_factory, settings=settings)
     service.register(ManualAdapter(settings.manual_prices_path))
-    registry = {"coles": ColesAdapter, "aldi": AldiAdapter}
+    registry = {"coles": ColesAdapter, "aldi": AldiAdapter, "igashop": IgaShopAdapter}
     for source_id, entry in _load_sources(settings).items():
         if not entry or entry.get("enabled", True) is False:
             continue

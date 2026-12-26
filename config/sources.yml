@@ -92,3 +92,33 @@ sources:
       interval_minutes: 720
       failure_backoff_minutes: [15, 30, 60, 120, 360]
       jitter_ratio: 0.1
+  igashop:
+    adapter: igashop
+    enabled: true
+    # Store-specific IGA Shop Online feed pinned to Locali by Romeo's IGA,
+    # 388 George St, Sydney 2000 (retailerStoreId 82212). Public storefront API
+    # is robots-allowed on www.igashop.com.au; ~9,971 items at 100/page = 100 pages.
+    stale_after_minutes: 5760
+    config:
+      base_url: https://www.igashop.com.au
+      api_prefix: /api/storefront
+      retailer_store_id: "82212"
+      location_external_id: locali-george-st
+      shopping_mode_id: "11111111-1111-1111-1111-111111111111"
+      store_context: configured_store
+      category_identifier: Grocery
+      page_size: 100
+      pages: 100
+      browse_scope: igashop:store:82212:grocery
+    schedule:
+      mode: adaptive
+      discovery_interval_minutes: 720
+      product_refresh_after_minutes: 1440
+      browse_refresh_minutes: 4320
+      browse_backfill_spacing_minutes: 1
+      min_spacing_minutes: 10
+      withdraw_after_missing_sweeps: 2
+      sweep_max_age_minutes: 28800
+      cooldown_minutes: [240, 720, 1440, 2880]
+      failure_backoff_minutes: [15, 30, 60, 120, 360]
+      jitter_ratio: 0.1

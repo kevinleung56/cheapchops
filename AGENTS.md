@@ -8,7 +8,7 @@ cheapchop is a product-first grocery price catalogue for Australia (personal, no
 
 - **Repo:** https://github.com/kevinleung56/cheapchops (public; keep secrets/raw snapshots/personal paths out)
 - **Stack:** Python 3.12, FastAPI, SQLAlchemy 2, Alembic, psycopg 3, Pydantic v2, httpx, selectolax, Typer, pytest, PostgreSQL 16. PWA is plain HTML/CSS/JS with no build step.
-- **Retailers:** ALDI, Coles, manual YAML fallback. Woolworths/IGA are not implemented.
+- **Retailers:** ALDI, Coles, IGA Shop Online pinned to Locali by Romeo's IGA George St (store `82212`), manual YAML fallback. Woolworths is not implemented.
 
 ## Current deployed state (as of 2026-12-26)
 
@@ -28,7 +28,7 @@ cheapchop is a product-first grocery price catalogue for Australia (personal, no
 - `migrations/` — Alembic; head is `d2e3f4a5b6c7` (adds `catalog_scopes`, trigram/scan indexes; previous `c9d1e2f3a4b5` added sweeps/lifecycle, `b4e8c2a1d9f0` groups).
 - `config/` — `sources.yml` (adapter + schedule config), `seed/canonical_items.yml` (legacy 24 canonical items), `mappings.yml` (versioned confirmed mappings: 15 active — 6 ALDI + 9 Coles), `manual_prices.yml`.
 - `deploy/Caddyfile`, `docker-compose.prod.yml`, `Dockerfile`, `.dockerignore`, `fly.toml` (optional template).
-- `tests/` — 130 offline tests (unit, fixtures, grouping/GTIN/corrections, lifecycle/sweeps, maintenance/blob retention, runner/replay/scheduler, API/history/freshness, web, migrations). Requires Postgres 16.
+- `tests/` — 134 offline tests (unit, fixtures, grouping/GTIN/corrections, lifecycle/sweeps, IGA Shop adapter/seed, maintenance/blob retention, runner/replay/scheduler, API/history/freshness, web, migrations). Requires Postgres 16.
 - `docs/specs/` — design docs. `docs/plans/` — implementation plans. `docs/hosting-options.md` — hosting research. `docs/phase0-report.md` — live Coles/ALDI access probes.
 
 ## Commands
@@ -95,7 +95,7 @@ docker compose -f docker-compose.prod.yml exec -T api cheapchop ingest tick --so
 - **PWA:** catalogue lists product groups with inline cheapest prices and category/search filters; search also queries `/v1/products` for matching retailer products; group sheets show comparable offers plus a separate "Similar products" section; existing list/compare planner uses group slugs. Static data caches remain `cheapchop-shell-v2` / `cheapchop-api-v1`.
 - **Grouping engine/overrides:** deterministic title/category/pack-size rules; shared GTINs across active products create exact `gtin-<barcode>` groups at confidence `0.99` (GTIN membership joins all matching products incrementally). `groups audit` reports listed/singleton/comparable/similar/GTIN/ungrouped/excluded metrics. Corrections: `groups assign` creates a retained `manual` membership (confidence default 1.0); `groups unassign` sets `attributes.grouping_override=exclude` and removes auto/gtin/manual memberships (curated canonical stays); `groups merge` moves memberships between same-unit groups and deactivates source. Manual/exclusion overrides survive rebuilds.
 - **Price history & freshness tiers:** `GET /v1/products/{public_id}/history?days=180` returns recorded observations with pack/unit price. Offers are tagged `freshness_tier`: `tracked` uses the normal short window (`settings.stale_after_minutes`, 36h) for SKUs with active confirmed mappings; `catalogue` uses the source window (Coles 30d) for bulk-browse-only products. `/v1/groups` returns category facets; search ordering favors prefix/name matches. PWA: 60-group server pagination/search/category filters, product detail route `#/product/<public_id>` with 6-month SVG sparkline, local watchlist (`cheapchop.watch.v1`) with target price alerts (toast + Notification when granted), and catalogue-snapshot badge on bulk offers.
-- **Retailer coverage:** ALDI, Coles, manual YAML. Woolworths live scraping was not attempted (site disrupted following a reported hack/outage; `/shop/search` robots-disallowed) and IGA remains unreachable; adapter boundary stays ready and manual entries support any seeded retailer.
+- **Retailer coverage:** ALDI, Coles, IGA Shop Online (Locali by Romeo's IGA, 388 George St Sydney 2000, `retailerStoreId=82212`, public `/api/storefront` storefront endpoints, pinned Pickup shopping mode), manual YAML. IGA Shop crawls its `Grocery` category (~9,971 items at 100/page = 100 pages), location `locali-george-st` seeded as IGA default; product URLs are public IGA Shop product pages while verification uses the storefront product API endpoint. Woolworths live scraping was not attempted (site disrupted following a reported hack/outage; `/shop/search` robots-disallowed).
 - **Tests:** tests run offline (no live retailer calls). Add/adjust tests for behaviour changes; run full suite before pushing. Commit/push to `main` (repo is public).
 
 ## Agreed design direction — product-first catalogue with semantic grouping (implemented first pass)

@@ -57,6 +57,35 @@ def load_seed(session: Session, seed_path: Path) -> SeedSummary:
             location.is_default = True
         session.flush()
 
+    for row in data.get("locations") or []:
+        if not isinstance(row, dict) or not row.get("retailer") or not row.get("external_id"):
+            continue
+        retailer_id = str(row["retailer"])
+        external_id = str(row["external_id"])
+        if session.get(Retailer, retailer_id) is None:
+            continue
+        location = session.scalars(
+            select(Location).where(
+                Location.retailer_id == retailer_id,
+                Location.external_id == external_id,
+            )
+        ).first()
+        if location is None:
+            location = Location(retailer_id=retailer_id, external_id=external_id)
+            session.add(location)
+        location.name = str(row.get("name") or external_id)
+        location.suburb = row.get("suburb")
+        location.state = row.get("state")
+        location.postcode = str(row["postcode"]) if row.get("postcode") is not None else None
+        location.is_default = bool(row.get("is_default"))
+        session.flush()
+        if location.is_default:
+            session.query(Location).filter(
+                Location.retailer_id == retailer_id,
+                Location.id != location.id,
+            ).update({"is_default": False})
+            session.flush()
+
     for row in items:
         item = session.scalars(
             select(CanonicalItem).where(CanonicalItem.slug == row["slug"])

@@ -145,7 +145,7 @@ The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` i
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /health` | Liveness |
-| `GET /v1/sources` | Health per `(source_id, retailer_id)` row; manual rows are separate; includes `latest_sweep` progress |
+| `GET /v1/sources` | Health per `(source_id, retailer_id)` row; manual rows are separate; includes `latest_sweep` progress (ALDI, Coles, IGA Shop `igashop`/`iga`) |
 | `GET /v1/groups` | Derived product groups (`category`, `q`, `limit`, `offset`), SQL-paginated; auto groups with fewer than 2 active members are hidden while curated groups stay listed |
 | `GET /v1/groups/{slug}/prices` | Comparable offers (`confidence >= 0.75`), separate `similar` offers below threshold, and `cheapest` |
 | `GET /v1/products` | Search active retailer products by name/brand/size/category (`q`, `retailer`, `limit`, `offset`), joined current price and group info |
@@ -197,7 +197,8 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 
 - **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, robots-allowed `/browse/<category>` pages (including `?page=N`), optional `/search/products?q=...` (disabled) and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests. Challenge/bot-check pages raise `SourceBlockedError` (recorded as `blocked`, never bypassed). Store context defaults to `network_default` unless configured. **Enabled with adaptive scheduling** across `/on-special`, mapped SKU pages and the full robots-allowed `/browse` catalogue tree (22 top-level categories, ~709 pages, stale window 30 days, background page refresh 14 days). Access can be intermittent; persisted cooldowns and source health expose blocks.
 - **ALDI** (`cheapchop/adapters/aldi.py`): parses category product tiles (category sitemap URLs) and direct product pages; optional `/results?query=...` search stays disabled. When `follow_links: true` (default in `config/sources.yml`), a run follows same-aisle subcategory links and `?page=N` pagination found on category pages, bounded by `max_category_pages` (6) and `max_requests` (120). Pack sizes handled for `g`, `kg`, `mL`, `L`, `each`, and per-kg items.
-- **Manual** (`cheapchop/adapters/manual.py`): one YAML run can span retailers; updates only `(manual, retailer_id)` health rows and never overwrites automated health.
+- **IGA Shop** (`cheapchop/adapters/igashop.py`): store-specific source pinned to Locali by Romeo's IGA, 388 George St Sydney 2000 (`retailerStoreId=82212`, Pickup mode). Uses IGA Shop's public `/api/storefront` endpoints under a 5-minute-tick adaptive sweep (100-item pages, ~100 pages); parsed pack/unit prices, promos, availability and store-specific prices, with `locali-george-st` seeded as the IGA default location. Product URLs are public IGA Shop pages; missing-SKU verification uses the product API endpoint.
+- **Manual** (`cheapchop/adapters/manual.py`): one YAML run can span retailers; updates only `(manual, retailer_id)` health rows and never overwrites automated health. Entries without `location` use the retailer's default location.
 
 Configuration lives in `config/sources.yml`. Search endpoints are disabled by default; enabling them is an explicit accepted-risk choice under the personal-use posture.
 
