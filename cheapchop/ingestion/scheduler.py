@@ -45,6 +45,7 @@ class SchedulePolicy:
     withdraw_after_missing_sweeps: int = 2
     min_spacing_minutes: int = 60
     cooldown_minutes: tuple[int, ...] = DEFAULT_COOLDOWN_MINUTES
+    cooldown_step_down_minutes: int = 1440
     failure_backoff_minutes: tuple[int, ...] = DEFAULT_FAILURE_BACKOFF
     jitter_ratio: float = 0.1
     claim_lease_minutes: int = 10
@@ -121,6 +122,9 @@ class SchedulePolicy:
             withdraw_after_missing_sweeps=positive_int("withdraw_after_missing_sweeps", 2),
             min_spacing_minutes=positive_int("min_spacing_minutes", 60),
             cooldown_minutes=minutes_list("cooldown_minutes", DEFAULT_COOLDOWN_MINUTES),
+            cooldown_step_down_minutes=positive_int(
+                "cooldown_step_down_minutes", 1440
+            ),
             failure_backoff_minutes=minutes_list(
                 "failure_backoff_minutes", DEFAULT_FAILURE_BACKOFF
             ),
@@ -365,12 +369,36 @@ class IngestionScheduler:
             schedule.runs_succeeded += 1
             schedule.consecutive_successes += 1
             schedule.consecutive_failures = 0
-            schedule.cooldown_level = max(0, schedule.cooldown_level - 1)
         else:
             schedule.consecutive_successes = 0
             schedule.consecutive_failures += 1
             if blocked:
                 schedule.runs_blocked += 1
+
+    def _step_down_cooldown(
+        self,
+        schedule: SourceSchedule,
+        policy: SchedulePolicy,
+        now: datetime,
+    ) -> None:
+        if schedule.cooldown_level <= 0:
+            schedule.cooldown_decay_at = None
+            return
+        if schedule.cooldown_decay_at is None:
+            schedule.cooldown_decay_at = now + timedelta(
+                minutes=policy.cooldown_step_down_minutes
+            )
+            return
+        if now < ensure_aware(schedule.cooldown_decay_at):
+            return
+        schedule.cooldown_level -= 1
+        if schedule.cooldown_level <= 0:
+            schedule.cooldown_level = 0
+            schedule.cooldown_decay_at = None
+        else:
+            schedule.cooldown_decay_at = now + timedelta(
+                minutes=policy.cooldown_step_down_minutes
+            )
 
     def _failure_delay(
         self,
@@ -378,10 +406,14 @@ class IngestionScheduler:
         policy: SchedulePolicy,
         *,
         blocked: bool,
+        now: datetime,
     ) -> tuple[timedelta, int]:
         if blocked:
             level = min(schedule.cooldown_level + 1, len(policy.cooldown_minutes))
             schedule.cooldown_level = level
+            schedule.cooldown_decay_at = now + timedelta(
+                minutes=policy.cooldown_step_down_minutes
+            )
             return self._delay(policy.cooldown_minutes[level - 1], policy), level
         index = min(schedule.consecutive_failures - 1, len(policy.failure_backoff_minutes) - 1)
         return self._delay(policy.failure_backoff_minutes[max(0, index)], policy), schedule.cooldown_level
@@ -416,13 +448,16 @@ class IngestionScheduler:
             if report is not None and report.run_id is not None:
                 schedule.last_run_id = report.run_id
             if success:
+                self._step_down_cooldown(schedule, policy, finished)
                 schedule.last_success_at = finished
                 schedule.last_outcome = "succeeded"
                 schedule.last_error = None
                 schedule.cooldown_until = None
                 schedule.next_attempt_at = finished + self._delay(policy.interval_minutes, policy)
             else:
-                delay, _level = self._failure_delay(schedule, policy, blocked=blocked)
+                delay, _level = self._failure_delay(
+                    schedule, policy, blocked=blocked, now=finished
+                )
                 schedule.cooldown_until = finished + delay
                 schedule.next_attempt_at = schedule.cooldown_until
                 schedule.last_outcome = "blocked" if blocked else ("failed" if report else "error")
@@ -504,7 +539,7 @@ class IngestionScheduler:
             due_candidates.append(due)
         product_due.sort(key=lambda entry: (entry[0], entry[1]))
 
-        browse_due: list[tuple[datetime, int, FetchRequest]] = []
+        browse_due: list[tuple[bool, datetime, int, FetchRequest]] = []
         browse_backlog = False
         if browse:
             browse_keys = [request.key for request in browse]
@@ -547,11 +582,12 @@ class IngestionScheduler:
                     if request.catalog_scope
                     else None
                 )
-                if running is not None and request.key not in succeeded_by_sweep.get(
+                unvisited_sweep = running is not None and request.key not in succeeded_by_sweep.get(
                     running.id, set()
-                ):
+                )
+                if unvisited_sweep:
                     # A sweep in progress treats unvisited pages as due now so
-                    # page-order drift cannot leave a sweep stuck until refresh.
+                    # page-order drift or refresh due times cannot strand it.
                     due = now
                 else:
                     checked = last_browse.get(request.key)
@@ -561,9 +597,9 @@ class IngestionScheduler:
                         due = checked + timedelta(
                             minutes=policy.browse_refresh_minutes
                         )
-                browse_due.append((due, index, request))
+                browse_due.append((unvisited_sweep, due, index, request))
                 due_candidates.append(due)
-            browse_due.sort(key=lambda entry: (entry[0], entry[1]))
+            browse_due.sort(key=lambda entry: (not entry[0], entry[1], entry[2]))
 
         verification_due: list[tuple[datetime, int, FetchRequest]] = []
         if adapter.retailer_id:
@@ -614,8 +650,8 @@ class IngestionScheduler:
             due, _index, request = verification_due[0]
             chosen = request
             chosen_due = due
-        elif browse_due and browse_due[0][0] <= now:
-            due, _index, request = browse_due[0]
+        elif browse_due and browse_due[0][1] <= now:
+            _unvisited_sweep, due, _index, request = browse_due[0]
             chosen = request
             chosen_due = due
         return _AdaptivePlan(
@@ -702,6 +738,7 @@ class IngestionScheduler:
                 schedule.last_run_id = report.run_id
 
             if success:
+                self._step_down_cooldown(schedule, policy, finished)
                 schedule.last_success_at = finished
                 schedule.last_outcome = "succeeded"
                 schedule.last_error = None
@@ -724,7 +761,9 @@ class IngestionScheduler:
                     after.demand_next, spacing_until
                 )
             else:
-                delay, _level = self._failure_delay(schedule, policy, blocked=blocked)
+                delay, _level = self._failure_delay(
+                    schedule, policy, blocked=blocked, now=finished
+                )
                 schedule.cooldown_until = finished + delay
                 schedule.next_attempt_at = schedule.cooldown_until
                 schedule.last_outcome = "blocked" if blocked else ("failed" if report else "error")

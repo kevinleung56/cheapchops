@@ -253,6 +253,7 @@ def _schedule_json(schedule: SourceSchedule | None) -> dict[str, Any] | None:
         "next_attempt_at": _dt(schedule.next_attempt_at),
         "cooldown_until": _dt(schedule.cooldown_until),
         "cooldown_level": schedule.cooldown_level,
+        "cooldown_decay_at": _dt(schedule.cooldown_decay_at),
         "last_outcome": schedule.last_outcome,
         "last_error": schedule.last_error,
         "last_request_key": schedule.last_request_key,

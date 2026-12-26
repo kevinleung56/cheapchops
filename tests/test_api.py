@@ -245,6 +245,7 @@ def test_sources_includes_manual_and_automated_rows(seeded_client):
     assert schedule["last_request_kind"] == "specials"
     assert schedule["cooldown_until"] is None
     assert schedule["cooldown_level"] == 0
+    assert schedule["cooldown_decay_at"] is None
     assert schedule["consecutive_successes"] == 2
     assert schedule["runs_attempted"] == 3
     assert schedule["runs_succeeded"] == 2

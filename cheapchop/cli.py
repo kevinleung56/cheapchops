@@ -890,6 +890,7 @@ def sources_status(json_output: bool = typer.Option(False, "--json")) -> None:
                         "next_attempt_at": _iso(schedule.next_attempt_at),
                         "cooldown_until": _iso(schedule.cooldown_until),
                         "cooldown_level": schedule.cooldown_level,
+                        "cooldown_decay_at": _iso(schedule.cooldown_decay_at),
                         "last_outcome": schedule.last_outcome,
                         "last_error": schedule.last_error,
                         "last_request_key": schedule.last_request_key,

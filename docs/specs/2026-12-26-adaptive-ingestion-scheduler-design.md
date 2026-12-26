@@ -41,8 +41,9 @@ Two modes are configured under `schedule:` on a source in `config/sources.yml`:
   - `product_refresh_after_minutes` (default 1440): each mapped SKU with a `product_url` is due when its default-location `CurrentPrice.last_checked_at` is older than this (or missing).
   - `min_spacing_minutes` (default 60): minimum gap between the end of a successful attempt and the next HTTP request; bounds bursts while still allowing demand to drive the cadence.
   - `cooldown_minutes` (default 240, 720, 1440, 2880): on a blocked outcome, increment `cooldown_level` (capped at list length) and hold until `now + cooldown[level-1]` with `jitter_ratio` (default 0.1).
+  - `cooldown_step_down_minutes` (default 1440): after a challenge, set `cooldown_decay_at = now + step_down_minutes`; the level only decreases one tier once a success occurs at or after `cooldown_decay_at`, then schedules the next decay window. A quick success does not reset escalation.
   - `failure_backoff_minutes`: non-block failures use the consecutive-failure list.
-  - On success: `cooldown_level = max(0, cooldown_level - 1)`, failure counters reset, `cooldown_until = null`, and `next_attempt_at` is recomputed as `max(earliest demand due, finished_at + min_spacing_minutes)`.
+  - On success: failure counters reset, `consecutive_successes` increments, `cooldown_until = null`, and `next_attempt_at` is recomputed as `max(earliest demand due, finished_at + min_spacing_minutes)`. `cooldown_level` steps down one tier only when `finished_at >= cooldown_decay_at`, then `cooldown_decay_at` advances by `cooldown_step_down_minutes`.
   - When both discovery and a product are due, discovery runs first. Product requests are chosen least-recently-checked first; discovery offers refresh mapped SKUs naturally because they are persisted from the discovery raw document.
   - If nothing is due, the tick only updates `next_attempt_at` (when needed) and makes no HTTP request.
 
@@ -60,7 +61,7 @@ A tick claims a due source by moving `next_attempt_at` forward by a short lease 
 
 ## Testing
 
-- Fake-clock scheduler tests: discovery priority, product least-recently-checked rotation, min spacing, discovery-offer refresh skipping a product, cooldown escalation 4h→12h→24h→48h cap, gradual cooldown step-down on success, transient failure backoff, interval cadence, and no HTTP when skipped.
+- Fake-clock scheduler tests: discovery priority, product least-recently-checked rotation, min spacing, discovery-offer refresh skipping a product, cooldown escalation 4h→12h→24h→48h cap, time-gated cooldown step-down after 24h challenge-free, quick success not resetting escalation, transient failure backoff, interval cadence, and no HTTP when skipped.
 - Challenge classification tests for Coles/ALDI parser and RunReport.blocked.
 - Migration round-trip includes `source_schedules`; API includes schedule payload; CLI tick skip path and help.
 - PWA JS syntax check; existing suite remains green.

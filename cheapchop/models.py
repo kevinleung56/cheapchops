@@ -498,6 +498,7 @@ class SourceSchedule(Base):
     consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cooldown_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cooldown_decay_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     runs_attempted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     runs_succeeded: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     runs_blocked: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

@@ -269,6 +269,7 @@ def test_adaptive_cooldown_escalates_caps_and_steps_down_on_success(session_fact
         assert schedule.runs_succeeded == 0
         assert schedule.consecutive_failures == 1
         assert schedule.last_outcome == "blocked"
+        assert schedule.cooldown_decay_at == START + timedelta(hours=24)
         assert "challenge" in (schedule.last_error or "")
         health = session.get(SourceHealth, ("fake", "coles"))
         assert health is not None and health.last_status == "failed"
@@ -294,7 +295,7 @@ def test_adaptive_cooldown_escalates_caps_and_steps_down_on_success(session_fact
         assert result.next_attempt_at == clock.now + delay
     assert len(transport.urls) == 5
 
-    # Recovery succeeds and steps the level down only one tier.
+    # Recovery after a long clean gap steps the level down only one tier.
     clock.now = START + timedelta(hours=136)
     adapter.blocked.clear()
     recovered = scheduler.tick_source("fake")
@@ -310,13 +311,61 @@ def test_adaptive_cooldown_escalates_caps_and_steps_down_on_success(session_fact
         assert schedule.runs_blocked == 5
         assert schedule.runs_succeeded == 1
         assert schedule.cooldown_until is None
+        assert schedule.cooldown_decay_at == clock.now + timedelta(hours=24)
         assert schedule.last_success_at == clock.now
 
+    # A success before the clean period has elapsed does not decay further.
     clock.now = recovered.next_attempt_at
     recovered_again = scheduler.tick_source("fake")
     assert recovered_again.status == "succeeded"
-    assert recovered_again.cooldown_level == 2
+    assert recovered_again.cooldown_level == 3
     assert recovered_again.next_attempt_at == clock.now + timedelta(hours=12)
+
+    # Once the 24h clean period passes, the next success steps down one tier.
+    clock.now = recovered_again.next_attempt_at
+    decayed = scheduler.tick_source("fake")
+    assert decayed.status == "succeeded"
+    assert decayed.cooldown_level == 2
+
+
+def test_quick_success_does_not_reset_cooldown_escalation(session_factory, tmp_path):
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    adapter = FakeAdapter(
+        requests=[FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials")],
+        payloads={"specials": []},
+        blocked={"specials"},
+    )
+    service, _transport = make_service(session_factory, tmp_path, adapter, clock)
+    scheduler = make_scheduler(session_factory, service, {"fake": adaptive_policy()}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.status == "failed"
+    assert first.cooldown_level == 1
+    assert first.cooldown_until == START + timedelta(hours=4)
+
+    adapter.blocked.clear()
+    clock.now = first.cooldown_until
+    recovered = scheduler.tick_source("fake")
+    assert recovered.action == "ran"
+    assert recovered.status == "succeeded"
+    assert recovered.cooldown_level == 1
+    assert recovered.cooldown_until is None
+    assert recovered.next_attempt_at == clock.now + timedelta(hours=12)
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "fake")
+        assert schedule.cooldown_decay_at == START + timedelta(hours=24)
+
+    # Blocked again before the 24h clean period: escalate to the next tier.
+    adapter.blocked.add("specials")
+    clock.now = recovered.next_attempt_at
+    reblocked = scheduler.tick_source("fake")
+    assert reblocked.status == "failed"
+    assert reblocked.cooldown_level == 2
+    assert reblocked.cooldown_until == clock.now + timedelta(hours=12)
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "fake")
+        assert schedule.cooldown_decay_at == clock.now + timedelta(hours=24)
 
 
 def test_adaptive_transient_failures_backoff_and_recover(session_factory, tmp_path):
@@ -574,6 +623,52 @@ def test_adaptive_browse_block_retries_after_global_cooldown(
     assert recovered.status == "succeeded"
 
 
+def test_running_sweep_unseen_pages_take_priority_over_due_refresh(
+    session_factory, tmp_path
+):
+    from cheapchop.models import CatalogSweep
+
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    requests = [
+        FetchRequest(
+            key="browse:/browse/a",
+            url=f"{BASE}/browse/a",
+            kind="browse",
+            catalog_scope="fake:scope",
+        ),
+        FetchRequest(
+            key="browse:/browse/b",
+            url=f"{BASE}/browse/b",
+            kind="browse",
+            catalog_scope="fake:scope",
+        ),
+    ]
+    adapter = FakeAdapter(
+        requests=requests,
+        include_product_refresh=False,
+        payloads={
+            "browse:/browse/a": [product_payload("A", 100)],
+            "browse:/browse/b": [product_payload("B", 200)],
+        },
+    )
+    service, _transport = make_service(session_factory, tmp_path, adapter, clock)
+    policy = adaptive_policy(min_spacing_minutes=1, browse_refresh_minutes=2)
+    scheduler = make_scheduler(session_factory, service, {"fake": policy}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.request_key == "browse:/browse/a"
+    with session_factory() as session:
+        sweep = session.scalars(select(CatalogSweep)).one()
+        assert sweep.status == "running"
+        assert sweep.succeeded_pages == 1
+
+    # Page A is due for its 2m refresh, but the running sweep has not visited B.
+    clock.advance(minutes=5)
+    second = scheduler.tick_source("fake")
+    assert second.request_key == "browse:/browse/b"
+
+
 def test_adaptive_browse_backfill_uses_faster_spacing_until_all_pages_seen(
     session_factory, tmp_path
 ):
@@ -637,9 +732,14 @@ def test_policy_accepts_browse_backfill_spacing_and_rejects_invalid():
     assert policy.spacing_minutes_for(browse_backlog=True) == 1
     assert policy.spacing_minutes_for(browse_backlog=False) == 10
     assert policy.spacing_minutes_for(browse_backlog=True, allow_backfill=False) == 10
+    assert policy.cooldown_step_down_minutes == 1440
     with pytest.raises(ValueError, match="browse_backfill_spacing_minutes"):
         SchedulePolicy.from_dict(
             {"mode": "adaptive", "browse_backfill_spacing_minutes": 0}
+        )
+    with pytest.raises(ValueError, match="cooldown_step_down_minutes"):
+        SchedulePolicy.from_dict(
+            {"mode": "adaptive", "cooldown_step_down_minutes": 0}
         )
 
 

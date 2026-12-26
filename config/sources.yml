@@ -58,14 +58,19 @@ sources:
       product_refresh_after_minutes: 1440
       browse_refresh_minutes: 20160
       browse_index_interval_minutes: 1440
-      sweep_max_age_minutes: 28800
-      # VM cron ticks every 5 minutes. During the first full browse sweep
-      # (backfill), 1m spacing lets the next 5m tick run (~1 request/5m);
-      # once all 709 pages have been seen, 10m spacing yields ~1 request/15m.
-      browse_backfill_spacing_minutes: 1
-      min_spacing_minutes: 10
+      # At ~1 request/hour ~13-24 browse pages/day remain after priorities;
+      # a full 709-page sweep takes roughly 50-60 days. Keep sweeps alive long
+      # enough to complete instead of aborting/restarting them every 20 days.
+      sweep_max_age_minutes: 129600
+      # Coles bot management challenged the 5m backfill cadence after ~4
+      # requests and ~15m spacing after 5 requests. Keep Coles on steady
+      # ~1 request/hour (5m cron); do not set browse_backfill_spacing_minutes.
+      min_spacing_minutes: 60
       withdraw_after_missing_sweeps: 2
+      # Repeated challenges escalate 4h -> 12h -> 24h -> 48h; the level only
+      # steps down after a 24h challenge-free period.
       cooldown_minutes: [240, 720, 1440, 2880]
+      cooldown_step_down_minutes: 1440
       failure_backoff_minutes: [15, 30, 60, 120, 360]
       jitter_ratio: 0.1
   aldi:
