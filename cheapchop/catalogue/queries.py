@@ -131,6 +131,16 @@ class GroupPrices:
 
 
 @dataclass(frozen=True)
+class SpecialView:
+    offer: OfferView
+    group_slug: str
+    group_name: str
+    group_category: str
+    discount_cents: int | None
+    discount_percent: float | None
+
+
+@dataclass(frozen=True)
 class ItemComparison:
     item: ItemView
     offers: list[OfferView]
@@ -1095,6 +1105,119 @@ def list_groups_page(
     groups = list(session.scalars(stmt).all())
     prices = _group_prices_map(session, groups, settings=settings, now=now)
     return [prices[group.id].group for group in groups], int(total)
+
+
+def list_specials(
+    session: Session,
+    *,
+    retailer_id: str | None = None,
+    category: str | None = None,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> list[SpecialView]:
+    settings = settings or Settings()
+    now = _aware(now or datetime.now(timezone.utc))
+    stmt = (
+        select(
+            ProductGroupMembership,
+            ProductGroup,
+            RetailerSku,
+            Retailer,
+            CurrentPrice,
+            Location,
+            PriceObservation.raw_document_id,
+        )
+        .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
+        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+        .join(Location, Location.id == CurrentPrice.location_id)
+        .join(PriceObservation, PriceObservation.id == CurrentPrice.last_observation_id)
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+            ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
+            ProductGroup.active.is_(True),
+            RetailerSku.active.is_(True),
+            Retailer.active.is_(True),
+            Location.is_default.is_(True),
+            or_(
+                CurrentPrice.offer_kind == "promotion",
+                and_(
+                    CurrentPrice.regular_price_cents.is_not(None),
+                    CurrentPrice.regular_price_cents > CurrentPrice.current_price_cents,
+                ),
+            ),
+        )
+        .order_by(
+            RetailerSku.id,
+            CurrentPrice.location_id,
+            ProductGroupMembership.confidence.desc(),
+            ProductGroupMembership.source.desc(),
+        )
+    )
+    if retailer_id:
+        stmt = stmt.where(RetailerSku.retailer_id == retailer_id)
+    if category:
+        stmt = stmt.where(ProductGroup.category == category)
+    rows = session.execute(stmt).all()
+    health = _health_windows(session)
+    mapped_ids = _mapped_sku_ids(
+        session, list({row[2].id for row in rows})
+    )
+    seen: set[tuple[UUID, UUID]] = set()
+    specials: list[SpecialView] = []
+    for membership, group, sku, retailer, cp, location, raw_document_id in rows:
+        if membership.base_unit != group.default_unit:
+            continue
+        key = (sku.id, location.id)
+        if key in seen:
+            continue
+        seen.add(key)
+        offer = _offer_from_group_row(
+            membership,
+            sku,
+            retailer,
+            cp,
+            location,
+            raw_document_id,
+            settings=settings,
+            now=now,
+            health=health,
+            tracked=sku.id in mapped_ids,
+        )
+        if (
+            offer.freshness != "fresh"
+            or not offer.is_comparable
+            or offer.availability == "unavailable"
+        ):
+            continue
+        regular = offer.regular_price_cents
+        discount_cents: int | None = None
+        discount_percent: float | None = None
+        if regular is not None and regular > offer.price_cents:
+            discount_cents = regular - offer.price_cents
+            discount_percent = round(discount_cents / regular * 100, 1)
+        specials.append(
+            SpecialView(
+                offer=offer,
+                group_slug=group.slug,
+                group_name=group.name,
+                group_category=group.category,
+                discount_cents=discount_cents,
+                discount_percent=discount_percent,
+            )
+        )
+    specials.sort(
+        key=lambda item: (
+            -(item.discount_percent or 0),
+            -(item.discount_cents or 0),
+            _retailer_rank(item.offer.retailer_id),
+            item.offer.name,
+            item.offer.public_id,
+        )
+    )
+    return specials
 
 
 def list_groups(

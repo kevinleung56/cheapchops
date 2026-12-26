@@ -1,0 +1,138 @@
+# Initial featured recipes — one per supported retailer, grounded in live catalogue groups.
+# These are agent-generated seeds; a future LLM workflow can update the recipes table.
+recipes:
+  - slug: coles-mango-avocado-chicken-salad
+    retailer_id: coles
+    title: Mango, avocado & chicken salad
+    description: >-
+      A bright Sydney-summer salad built around Coles mangoes, avocado and
+      half-price olive oil, with quickly pan-seared chicken and crunchy
+      cucumber and lettuce.
+    servings: 4
+    prep_minutes: 15
+    cook_minutes: 12
+    ingredients:
+      - group_slug: breast-thinly-chicken
+        quantity: "500 g"
+        note: "seasoned and pan-seared"
+      - group_slug: mangoes
+        quantity: "2"
+        note: "ripe, sliced"
+      - group_slug: hass-avocados
+        quantity: "1"
+        note: "sliced"
+      - group_slug: cherry-vine-ripened-tomatoes
+        quantity: "1 pack"
+        note: "halved"
+      - group_slug: cucumbers
+        quantity: "1"
+        note: "thinly sliced"
+      - group_slug: baby-cos-lettuce
+        quantity: "1 pack"
+        note: "leaves torn"
+      - group_slug: extra-virgin-olive-oil
+        quantity: "2 tbsp"
+        note: "for the dressing"
+    steps:
+      - Season the chicken with salt and pepper, pan-sear until cooked through, then rest and slice.
+      - Whisk the olive oil with a squeeze of citrus or a splash of vinegar and season the dressing.
+      - Toss the lettuce, cucumber, tomatoes and sliced mango with most of the dressing.
+      - Top with avocado and sliced chicken, drizzle the remaining dressing and serve.
+    featured_items:
+      - group_slug: mangoes
+        reason: "In season and on special"
+      - group_slug: extra-virgin-olive-oil
+        reason: "Half price this week"
+      - group_slug: breast-thinly-chicken
+        reason: "On special"
+      - group_slug: baby-cos-lettuce
+        reason: "On special"
+    source: agent-seed
+    prompt_version: seed-v1
+  - slug: iga-baked-brie-spinach-sourdough
+    retailer_id: iga
+    title: Baked brie with spinach & olive-oil sourdough
+    description: >-
+      A shareable summer starter from IGA: creamy brie baked with spinach and
+      sweet red onion, mopped up with toasted sourdough and IGA's 40%-off
+      extra-virgin olive oil.
+    servings: 2
+    prep_minutes: 10
+    cook_minutes: 15
+    ingredients:
+      - group_slug: brie-cheese
+        quantity: "1 wheel"
+        note: "room temperature"
+      - group_slug: spinach
+        quantity: "1 bag"
+        note: "wilted"
+      - group_slug: red-onion
+        quantity: "1"
+        note: "thinly sliced and softened"
+      - group_slug: sourdough
+        quantity: "1 loaf"
+        note: "sliced and toasted"
+      - group_slug: extra-virgin-olive-oil
+        quantity: "2 tbsp"
+        note: "for drizzling"
+    steps:
+      - Preheat the oven to 180°C. Score the top of the brie and place it in a small baking dish.
+      - Warm the olive oil in a pan, soften the red onion, then wilt the spinach and season.
+      - Pile the spinach and onion over the brie and bake until molten and golden.
+      - Toast the sourdough, drizzle with olive oil and serve alongside the baked brie.
+    featured_items:
+      - group_slug: extra-virgin-olive-oil
+        reason: "40% off this week"
+      - group_slug: brie-cheese
+        reason: "A creamy centre for a shareable starter"
+      - group_slug: spinach
+        reason: "In season"
+    source: agent-seed
+    prompt_version: seed-v1
+  - slug: aldi-mango-avocado-rocket-salad
+    retailer_id: aldi
+    title: Mango, avocado & rocket salad
+    description: >-
+      A fresh ALDI summer salad of mango, avocado, cherry tomatoes, cucumber,
+      rocket and red onion, finished with a simple extra-virgin olive oil
+      dressing.
+    servings: 4
+    prep_minutes: 15
+    cook_minutes: 0
+    ingredients:
+      - group_slug: mangoes
+        quantity: "2"
+        note: "sliced"
+      - group_slug: hass-avocados
+        quantity: "1 pack"
+        note: "use two avocados, sliced"
+      - group_slug: cherry-tomatoes
+        quantity: "1 punnet"
+        note: "halved"
+      - group_slug: lebanese-cucumbers
+        quantity: "1 pack"
+        note: "sliced"
+      - group_slug: bagged-rocket
+        quantity: "1 bag"
+        note: "washed"
+      - group_slug: red-onions
+        quantity: "1"
+        note: "thinly sliced"
+      - group_slug: extra-virgin-olive-oil
+        quantity: "2 tbsp"
+        note: "for drizzling"
+    steps:
+      - Arrange the rocket on a platter and scatter over the cucumber, tomatoes and red onion.
+      - Add the sliced mango and avocado.
+      - Drizzle generously with olive oil, season with salt and pepper and serve immediately.
+    featured_items:
+      - group_slug: mangoes
+        reason: "In season"
+      - group_slug: hass-avocados
+        reason: "In season"
+      - group_slug: cherry-tomatoes
+        reason: "In season"
+      - group_slug: bagged-rocket
+        reason: "In season"
+    source: agent-seed
+    prompt_version: seed-v1

@@ -52,6 +52,10 @@ class Settings(BaseSettings):
         return self.config_dir / "mappings.yml"
 
     @property
+    def recipes_seed_path(self) -> Path:
+        return self.config_dir / "seed" / "recipes.yml"
+
+    @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip().rstrip("/") for origin in self.cors_origins.split(",") if origin.strip()]
 

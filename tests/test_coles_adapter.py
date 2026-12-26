@@ -57,6 +57,10 @@ def test_listing_parses_products_prices_pack_sizes_urls_and_multibuy():
     assert straw.offer_kind == "promotion"
     assert straw.promotion_type == "SPECIAL"
     assert straw.product_url == f"{BASE}/product/strawberries-5191256"
+    assert (
+        straw.image_url
+        == "https://cdn.productimages.coles.com.au/productimages/5/5191256.jpg"
+    )
     assert straw.store_context == "network_default"
     assert straw.availability == "in_stock"
     assert straw.product_url and "strawberries" in straw.product_url
@@ -87,6 +91,7 @@ def test_product_page_parses_price_was_size_and_gtin():
     assert offer.pack_unit == "each"
     assert offer.gtin == "7501035013742"
     assert offer.product_url == request.url
+    assert offer.image_url == "https://cdn.productimages.coles.com.au/productimages/2/2710131.jpg"
     assert offer.unit_price_cents == Decimal("10714")
     assert offer.unit_price_measure == "1L"
 

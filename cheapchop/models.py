@@ -530,3 +530,34 @@ class SourceHealth(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )
+
+
+class Recipe(Base):
+    __tablename__ = "recipes"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
+    slug: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    retailer_id: Mapped[str] = mapped_column(
+        ForeignKey("retailers.id"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    servings: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    prep_minutes: Mapped[int | None] = mapped_column(Integer)
+    cook_minutes: Mapped[int | None] = mapped_column(Integer)
+    ingredients: Mapped[list[dict]] = mapped_column(JSONB, nullable=False, default=list)
+    steps: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    featured_items: Mapped[list[dict]] = mapped_column(JSONB, nullable=False, default=list)
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="agent-seed")
+    model: Mapped[str | None] = mapped_column(String(120))
+    prompt_version: Mapped[str | None] = mapped_column(String(64))
+    generated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )

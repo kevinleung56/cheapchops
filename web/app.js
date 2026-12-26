@@ -128,6 +128,31 @@
     }
   }
 
+  function imageFrameMarkup(url, { className = "", imgClass = "", fallback = "🛒" } = {}) {
+    const src = safeExternalUrl(url);
+    const classes = [className, src ? "image-frame" : ""].filter(Boolean).join(" ");
+    const img = src
+      ? `<img${imgClass ? ` class="${esc(imgClass)}"` : ""} src="${esc(src)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.closest('.image-frame')?.classList.add('is-fallback');this.remove();">`
+      : "";
+    return `<span class="${classes}" aria-hidden="true">${img}<span class="image-fallback">${esc(fallback)}</span></span>`;
+  }
+
+  function dateLabel(value) {
+    if (!value) return "";
+    const parsed = new Date(`${value}T12:00:00+11:00`);
+    if (Number.isNaN(parsed.getTime())) return String(value);
+    try {
+      return new Intl.DateTimeFormat("en-AU", {
+        timeZone: "Australia/Sydney",
+        weekday: "short",
+        day: "numeric",
+        month: "short"
+      }).format(parsed);
+    } catch {
+      return String(value);
+    }
+  }
+
   function absoluteTime(iso) {
     const date = new Date(iso);
     if (Number.isNaN(date.getTime())) return "Unknown time";
@@ -373,6 +398,8 @@
     }
     if (parts[0] === "list") return { name: "list" };
     if (parts[0] === "data") return { name: "data" };
+    if (parts[0] === "specials") return { name: "specials" };
+    if (parts[0] === "recipes") return { name: "recipes" };
     return { name: "catalogue" };
   }
 
@@ -381,6 +408,8 @@
     if (route.name === "product") return `#/product/${encodeURIComponent(route.publicId)}`;
     if (route.name === "list") return "#/list";
     if (route.name === "data") return "#/data";
+    if (route.name === "specials") return "#/specials";
+    if (route.name === "recipes") return "#/recipes";
     return "#/";
   }
 
@@ -421,6 +450,20 @@
     sources: null,
     itemsError: null,
     sourcesError: null,
+    specials: null,
+    specialsTotal: 0,
+    specialsRetailers: [],
+    specialsCategories: [],
+    specialsRetailer: "all",
+    specialsCategory: "all",
+    specialsLoading: false,
+    specialsError: null,
+    specialsSeq: 0,
+    recipes: null,
+    recipesLoading: false,
+    recipesError: null,
+    recipesSeq: 0,
+    dialogItems: new Map(),
     unauthorized: false,
     offlineCopy: false,
     online: typeof navigator.onLine === "boolean" ? navigator.onLine : true,
@@ -562,6 +605,7 @@
   }
 
   function getItem(slug) {
+    if (state.dialogItems.has(slug)) return state.dialogItems.get(slug);
     if (!Array.isArray(state.items)) return null;
     return state.items.find((item) => item.slug === slug) || null;
   }
@@ -815,12 +859,17 @@
       : similar
         ? `${item.name} — view ${plural(similar, "similar product")}`
         : `${item.name} — no prices yet`;
+    const art = imageFrameMarkup(item.cheapest?.image_url, {
+      className: "item-card__art",
+      imgClass: "item-card__img",
+      fallback: emoji
+    });
     return `<button type="button" class="item-card" data-slug="${esc(item.slug)}" data-mapped="${mapped > 0}" aria-label="${esc(label)}">
       <span class="item-card__top">
         <span class="item-card__cat">${esc(categoryLabel(item.category))}</span>
         <span class="item-card__mapped ${mapped ? "" : "is-empty"}">${esc(badge)}</span>
       </span>
-      <span class="item-card__art" aria-hidden="true">${emoji}</span>
+      ${art}
       <span class="item-card__name">${esc(item.name)}</span>
       <span class="item-card__unit">per ${esc(item.default_unit)} · ${item.source === "curated" ? "curated group" : "auto group"}</span>
       <span class="item-card__price" data-price-slug="${esc(item.slug)}">${priceSlotMarkup(item.slug, mapped)}</span>
@@ -978,6 +1027,11 @@
         ? `<a class="product-result__link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">View product ${icon("external")}</a>`
         : "";
     return `<article class="product-result">
+      ${imageFrameMarkup(product.image_url, {
+        className: "product-result__thumb",
+        imgClass: "product-result__image",
+        fallback: "🛒"
+      })}
       <div class="product-result__main">
         <button type="button" class="product-result__name" data-action="open-product" data-public-id="${esc(product.public_id)}">${esc(product.name)}</button>
         <span class="micro">${esc(meta)}</span>
@@ -1140,6 +1194,13 @@
         ? `<span class="offer-was">was ${money(offer.regular_price_cents)}</span>`
         : "";
 
+    const offerThumb = safeExternalUrl(offer.image_url)
+      ? imageFrameMarkup(offer.image_url, {
+          className: "offer-thumb",
+          imgClass: "offer-thumb__image",
+          fallback: "🛒"
+        })
+      : "";
     return `<li class="offer-card ${fresh ? "" : "is-muted"} ${best ? "is-best" : ""}" style="--store-color:${color}">
       <div class="offer-top">
         <div class="offer-store">
@@ -1153,8 +1214,11 @@
         </div>
       </div>
       <div class="offer-body">
-        <div class="offer-name">${esc(offer.name)}${packBits.length ? `<span>${esc(packBits.join(" · "))}</span>` : ""}</div>
-        ${best || chips.length ? `<div class="offer-chips">${best ? '<span class="badge badge--best">Best unit price</span>' : ""}${chips.join("")}</div>` : ""}
+        ${offerThumb}
+        <div class="offer-body__text">
+          <div class="offer-name">${esc(offer.name)}${packBits.length ? `<span>${esc(packBits.join(" · "))}</span>` : ""}</div>
+          ${best || chips.length ? `<div class="offer-chips">${best ? '<span class="badge badge--best">Best unit price</span>' : ""}${chips.join("")}</div>` : ""}
+        </div>
       </div>
       <div class="offer-foot">
         <span class="offer-provenance">${esc(source)} · ${esc(offer.location_name || "Catalogue")} · ${esc(offer.store_context || "catalogue")} · checked ${timeAgoEl(offer.last_checked_at || offer.observed_at)}</span>
@@ -1260,8 +1324,17 @@
 
     const watching = watchFor(slug);
     const watchButton = `<button type="button" class="btn btn-outline" data-action="watch-item" data-slug="${esc(slug)}" data-name="${esc(item.name)}">${watching ? `Watching ≤ ${money(watching.targetCents)}` : "Watch price"}</button>`;
+    const dialogImage =
+      item.cheapest?.image_url ||
+      (cached?.data?.offers || []).find((offer) => safeExternalUrl(offer.image_url))?.image_url ||
+      "";
+    const sheetArt = imageFrameMarkup(dialogImage, {
+      className: "item-sheet-art",
+      imgClass: "item-sheet-img",
+      fallback: emoji
+    });
     els.itemDialogContent.innerHTML = `<div class="item-sheet-head">
-        <div class="item-sheet-art" aria-hidden="true">${emoji}</div>
+        ${sheetArt}
         <div class="item-sheet-intro">
           <p class="eyebrow">${esc(categoryLabel(item.category))} · compared per ${esc(item.default_unit)}</p>
           <h2 id="item-dialog-title">${esc(item.name)}</h2>
@@ -1279,11 +1352,37 @@
       ${body}`;
   }
 
-  function openItemDialog(slug) {
+  async function openItemDialog(slug) {
     state.currentItemSlug = slug;
     if (!els.itemDialog.open) {
       els.itemDialog.showModal();
       document.documentElement.classList.add("modal-open");
+    }
+    if (!getItem(slug)) {
+      els.itemDialogContent.innerHTML = `<div class="loading-card loading-card--inline"><span class="spinner" aria-hidden="true"></span><p>Checking fresh offers…</p></div>`;
+      try {
+        const data = await api(`/v1/groups/${encodeURIComponent(slug)}/prices`);
+        if (state.currentItemSlug !== slug) return;
+        const group = data?.group;
+        if (!group) throw new ApiError("That product group could not be found.", { status: 404 });
+        state.dialogItems.set(slug, normalizeGroup(group));
+        state.priceCache.set(slug, { status: "ready", data });
+        state.pricePromises.delete(slug);
+      } catch (error) {
+        if (state.currentItemSlug !== slug) return;
+        if (error instanceof AuthError) {
+          state.unauthorized = true;
+          els.itemDialogContent.innerHTML = authGateMarkup();
+          return;
+        }
+        els.itemDialogContent.innerHTML = `<div class="inline-empty">
+          <span class="inline-empty__art" aria-hidden="true">🧭</span>
+          <h2 id="item-dialog-title">Group unavailable</h2>
+          <p>${esc(errorMessage(error))}</p>
+          <button type="button" class="btn btn-ink" data-action="close-item-dialog">Close</button>
+        </div>`;
+        return;
+      }
     }
     renderItemDialogBody(slug);
     const item = getItem(slug);
@@ -1359,6 +1458,11 @@
     const fresh = current && current.freshness === "fresh";
     const store = retailerName(detail.retailer_id, detail.retailer_name);
     const external = safeExternalUrl(detail.product_url);
+    const detailArt = imageFrameMarkup(detail.image_url, {
+      className: "item-sheet-art",
+      imgClass: "item-sheet-img",
+      fallback: "🧾"
+    });
     const watchSlug = detail.group_slug || null;
     const watching = watchSlug ? watchFor(watchSlug) : null;
     const lifecycle = detail.lifecycle_status || "active";
@@ -1381,7 +1485,7 @@
          <button type="button" class="btn btn-outline" data-action="watch-item" data-slug="${esc(detail.group_slug)}" data-name="${esc(detail.group_name || detail.name)}">${watching ? `Watching ≤ ${money(watching.targetCents)}` : "Watch price"}</button>`
       : "";
     els.itemDialogContent.innerHTML = `<div class="item-sheet-head">
-        <div class="item-sheet-art" aria-hidden="true">🧾</div>
+        ${detailArt}
         <div class="item-sheet-intro">
           <p class="eyebrow">${esc(store)} · ${esc(detail.external_sku)}</p>
           <h2 id="item-dialog-title">${esc(detail.name)}</h2>
@@ -2025,10 +2129,333 @@
       </section>`;
   }
 
+  // ── Weekly specials ────────────────────────────────────────────────────
+  function specialsQueryString(offset = 0) {
+    const params = new URLSearchParams({
+      limit: "60",
+      offset: String(offset)
+    });
+    if (state.specialsRetailer !== "all") params.set("retailer", state.specialsRetailer);
+    if (state.specialsCategory !== "all") params.set("category", state.specialsCategory);
+    return params.toString();
+  }
+
+  async function fetchSpecials({ append = false } = {}) {
+    const seq = ++state.specialsSeq;
+    const offset = append ? (state.specials || []).length : 0;
+    if (!append) state.specials = null;
+    state.specialsLoading = true;
+    state.specialsError = null;
+    updateSpecialsView();
+    try {
+      const data = await api(`/v1/specials?${specialsQueryString(offset)}`);
+      if (seq !== state.specialsSeq) return;
+      const rows = Array.isArray(data.specials) ? data.specials : [];
+      state.specials = append ? [...(state.specials || []), ...rows] : rows;
+      state.specialsTotal = Number(data.total) || state.specials.length;
+      state.specialsRetailers = Array.isArray(data.retailers) ? data.retailers : [];
+      state.specialsCategories = Array.isArray(data.categories) ? data.categories : [];
+    } catch (error) {
+      if (seq !== state.specialsSeq) return;
+      if (error instanceof AuthError) {
+        state.unauthorized = true;
+        renderMain(state.currentView || "specials", { preserveScroll: true });
+        return;
+      }
+      state.specialsError = errorMessage(error);
+    } finally {
+      if (seq === state.specialsSeq) {
+        state.specialsLoading = false;
+        if (state.currentView === "specials") updateSpecialsView();
+      }
+    }
+  }
+
+  function ensureSpecialsLoaded() {
+    if (state.specials === null && !state.specialsLoading && !state.specialsError) {
+      fetchSpecials();
+    }
+  }
+
+  function specialsViewMarkup() {
+    return `<section class="page-view specials-view" aria-labelledby="specials-heading">
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">Weekly specials</p>
+          <h1 id="specials-heading">What’s on special this week.</h1>
+          <p class="page-dek">Fresh, comparable promotions grouped by store and category. Dates come from each retailer’s own offer — Coles and Locali IGA often align Wednesday–Tuesday, ALDI runs its own drops, so never assume one rollover day for everyone.</p>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn btn-outline" data-action="refresh-specials">${icon("refresh")} Refresh specials</button>
+        </div>
+      </div>
+      <div id="specials-filters" class="specials-filters"></div>
+      <div id="specials-meta" class="catalogue-meta" aria-live="polite"></div>
+      <div id="specials-grid" class="specials-grid"></div>
+    </section>`;
+  }
+
+  function specialCardMarkup(item) {
+    const store = retailerName(item.retailer_id, item.retailer_name);
+    const color = retailerColor(item.retailer_id);
+    const discount = item.discount_percent != null
+      ? `-${Math.round(Number(item.discount_percent))}%`
+      : item.promotion_label || item.promotion_type || "Special";
+    const was = item.regular_price_cents && Number(item.regular_price_cents) > Number(item.price_cents)
+      ? `<span class="special-card__was">was ${money(item.regular_price_cents)}</span>`
+      : "";
+    const expiry = item.valid_until ? `Ends ${esc(dateLabel(item.valid_until))}` : "No end date in source";
+    const checked = item.last_checked_at || item.observed_at;
+    const groupButton = item.group_slug
+      ? `<button type="button" class="btn btn-outline btn-compact" data-action="open-item" data-slug="${esc(item.group_slug)}">View group ${icon("arrow")}</button>`
+      : "";
+    return `<article class="special-card" style="--store-color:${color}">
+      <div class="special-card__top">
+        ${imageFrameMarkup(item.image_url, {
+          className: "special-card__thumb",
+          imgClass: "special-card__img",
+          fallback: "🏷️"
+        })}
+        <div class="special-card__head">
+          <span class="special-card__store"><i class="store-dot" aria-hidden="true"></i>${esc(store)}</span>
+          <span class="special-card__group">${esc(item.group_name || categoryLabel(item.group_category))}</span>
+          <h2 class="special-card__name">${esc(item.name)}</h2>
+          <span class="special-card__meta">${esc(item.brand || "")}${item.brand && item.size_text ? " · " : ""}${esc(item.size_text || "")}</span>
+        </div>
+      </div>
+      <div class="special-card__price">
+        <span class="special-card__discount">${esc(discount)}</span>
+        <strong>${money(item.price_cents)}</strong>
+        ${was}
+        <span class="special-card__unit">${money(item.unit_price_cents)}/${esc(item.base_unit)}</span>
+      </div>
+      <div class="special-card__chips">
+        <span class="badge badge--promo">${esc(item.promotion_label || item.promotion_type || "Special")}</span>
+        <span class="badge badge--similar">${expiry}</span>
+      </div>
+      <div class="special-card__foot">
+        <span class="micro">Checked ${timeAgoEl(checked)} · ${esc(item.location_name || "Catalogue")}</span>
+        ${groupButton}
+      </div>
+    </article>`;
+  }
+
+  function updateSpecialsView() {
+    if (state.currentView !== "specials") return;
+    const filters = $("#specials-filters");
+    const meta = $("#specials-meta");
+    const grid = $("#specials-grid");
+    if (!filters || !meta || !grid) return;
+    if (state.specialsError && !(state.specials || []).length) {
+      filters.innerHTML = "";
+      meta.innerHTML = "";
+      grid.innerHTML = `<div class="inline-empty">
+        <span class="inline-empty__art" aria-hidden="true">🏷️</span>
+        <h3>Couldn’t load specials.</h3>
+        <p>${esc(state.specialsError)}</p>
+        <button type="button" class="btn btn-outline" data-action="retry-specials">${icon("refresh")} Try again</button>
+      </div>`;
+      return;
+    }
+    if (state.specials === null) {
+      filters.innerHTML = "";
+      meta.innerHTML = "";
+      grid.innerHTML = `<div class="loading-card loading-card--inline"><span class="spinner" aria-hidden="true"></span><p>Loading this week’s specials…</p></div>`;
+      return;
+    }
+    const specials = state.specials;
+    const totalAllRetailers = state.specialsRetailers.reduce((sum, row) => sum + (Number(row.count) || 0), 0);
+    const totalAllCategories = state.specialsCategories.reduce((sum, row) => sum + (Number(row.count) || 0), 0);
+    const retailerButtons = [
+      { id: "all", name: "All stores", count: totalAllRetailers || state.specialsTotal },
+      ...state.specialsRetailers.map((row) => ({
+        id: row.retailer_id,
+        name: retailerName(row.retailer_id, row.retailer_name),
+        count: row.count
+      }))
+    ];
+    const categoryButtons = [
+      { id: "all", name: "All aisles", count: totalAllCategories || state.specialsTotal },
+      ...state.specialsCategories.map((row) => ({
+        id: row.category,
+        name: categoryLabel(row.category),
+        count: row.count
+      }))
+    ];
+    filters.innerHTML = `<div class="specials-filter-row">
+        <span class="rail-label">Store</span>
+        <div class="category-list" role="group" aria-label="Filter specials by store">
+          ${retailerButtons.map((row) => `<button type="button" class="category-button" data-action="filter-specials-retailer" data-value="${esc(row.id)}" aria-pressed="${state.specialsRetailer === row.id}"><span>${esc(row.name)}</span><span class="cat-count">${Number(row.count) || 0}</span></button>`).join("")}
+        </div>
+      </div>
+      <div class="specials-filter-row">
+        <span class="rail-label">Aisle</span>
+        <div class="category-list" role="group" aria-label="Filter specials by aisle">
+          ${categoryButtons.map((row) => `<button type="button" class="category-button" data-action="filter-specials-category" data-value="${esc(row.id)}" aria-pressed="${state.specialsCategory === row.id}"><span>${esc(row.name)}</span><span class="cat-count">${Number(row.count) || 0}</span></button>`).join("")}
+        </div>
+      </div>`;
+    const loadMore = specials.length < state.specialsTotal
+      ? `<button type="button" class="btn btn-outline" data-action="load-more-specials" ${state.specialsLoading ? "disabled" : ""}>${state.specialsLoading ? "Loading…" : `Load more specials (${specials.length} of ${state.specialsTotal})`}</button>`
+      : "";
+    meta.innerHTML = `<span><strong>${specials.length}</strong> of ${state.specialsTotal} specials${state.specialsError ? ` · ${esc(state.specialsError)}` : ""}</span>
+      <span class="meta-sort">${loadMore || "Biggest discounts first"}</span>`;
+    if (!specials.length) {
+      grid.innerHTML = `<div class="inline-empty">
+        <span class="inline-empty__art" aria-hidden="true">🏷️</span>
+        <h3>No fresh specials match those filters.</h3>
+        <p>Try another store or aisle. Older catalogue snapshots are excluded from comparisons.</p>
+        <button type="button" class="btn btn-outline" data-action="clear-specials-filters">Show all specials</button>
+      </div>`;
+      return;
+    }
+    grid.innerHTML = specials.map(specialCardMarkup).join("");
+  }
+
+  // ── Recipes ────────────────────────────────────────────────────────────
+  async function fetchRecipes() {
+    const seq = ++state.recipesSeq;
+    state.recipesLoading = true;
+    state.recipesError = null;
+    updateRecipesView();
+    try {
+      const data = await api("/v1/recipes");
+      if (seq !== state.recipesSeq) return;
+      state.recipes = Array.isArray(data.recipes) ? data.recipes : [];
+    } catch (error) {
+      if (seq !== state.recipesSeq) return;
+      if (error instanceof AuthError) {
+        state.unauthorized = true;
+        renderMain(state.currentView || "recipes", { preserveScroll: true });
+        return;
+      }
+      state.recipesError = errorMessage(error);
+    } finally {
+      if (seq === state.recipesSeq) {
+        state.recipesLoading = false;
+        if (state.currentView === "recipes") updateRecipesView();
+      }
+    }
+  }
+
+  function ensureRecipesLoaded() {
+    if (state.recipes === null && !state.recipesLoading && !state.recipesError) {
+      fetchRecipes();
+    }
+  }
+
+  function recipesViewMarkup() {
+    return `<section class="page-view recipes-view" aria-labelledby="recipes-heading">
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">Recipes</p>
+          <h1 id="recipes-heading">One recipe from each shop.</h1>
+          <p class="page-dek">Seasonal and specials-led ideas built from real catalogue groups. Ingredient prices are live fresh-offer estimates from that shop; check pack sizes and availability before you buy.</p>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn btn-outline" data-action="refresh-recipes">${icon("refresh")} Refresh recipes</button>
+        </div>
+      </div>
+      <div id="recipes-grid" class="recipes-grid"></div>
+    </section>`;
+  }
+
+  function recipeCardMarkup(recipe) {
+    const store = retailerName(recipe.retailer_id, recipe.retailer_name);
+    const color = retailerColor(recipe.retailer_id);
+    const metaBits = [
+      recipe.servings ? `Serves ${recipe.servings}` : null,
+      recipe.prep_minutes != null ? `Prep ${recipe.prep_minutes} min` : null,
+      recipe.cook_minutes != null ? `Cook ${recipe.cook_minutes} min` : null,
+      recipe.estimated_total_cents != null ? `Est. ${money(recipe.estimated_total_cents)}` : null
+    ].filter(Boolean);
+    const featured = (recipe.featured_items || []).map((item) => {
+      const price = item.offer ? `<strong>${money(item.offer.price_cents)}</strong>` : "";
+      return `<button type="button" class="recipe-feature" data-action="open-item" data-slug="${esc(item.group_slug)}">
+        <span>${esc(item.group_name || item.group_slug)}</span>
+        ${item.reason ? `<em>${esc(item.reason)}</em>` : ""}
+        ${price}
+      </button>`;
+    }).join("");
+    const ingredients = (recipe.ingredients || []).map((item) => {
+      const offer = item.offer;
+      const qty = [item.quantity, item.note].filter(Boolean).join(" · ");
+      const price = offer
+        ? `<strong>${money(offer.price_cents)}</strong>
+           <span>${money(offer.unit_price_cents)}/${esc(offer.base_unit)}${offer.regular_price_cents && Number(offer.regular_price_cents) > Number(offer.price_cents) ? ` · was ${money(offer.regular_price_cents)}` : ""}${offer.valid_until ? ` · ends ${esc(dateLabel(offer.valid_until))}` : ""}</span>`
+        : `<span class="price-none">No fresh ${esc(store)} offer</span>`;
+      return `<li class="recipe-ingredient">
+        ${imageFrameMarkup(offer?.image_url, {
+          className: "recipe-ingredient__thumb",
+          imgClass: "recipe-ingredient__img",
+          fallback: "🥄"
+        })}
+        <div class="recipe-ingredient__text">
+          <button type="button" class="recipe-link" data-action="open-item" data-slug="${esc(item.group_slug)}">${esc(item.group_name || item.group_slug)}</button>
+          ${qty ? `<span>${esc(qty)}</span>` : ""}
+        </div>
+        <div class="recipe-ingredient__price">${price}</div>
+      </li>`;
+    }).join("");
+    const steps = (recipe.steps || []).map((step) => `<li>${esc(step)}</li>`).join("");
+    return `<article class="recipe-card" style="--store-color:${color}">
+      <header class="recipe-card__head">
+        <div class="recipe-card__store">
+          <span class="store-name"><i class="store-dot" aria-hidden="true"></i>${esc(store)}</span>
+          <span class="badge badge--similar">${esc(recipe.source === "agent-seed" ? "AI-assisted seed" : recipe.source || "Recipe")}</span>
+        </div>
+        <h2>${esc(recipe.title)}</h2>
+        <p class="recipe-card__description">${esc(recipe.description)}</p>
+        <div class="recipe-card__meta">${metaBits.map((bit) => `<span>${esc(bit)}</span>`).join("")}</div>
+      </header>
+      ${featured ? `<div class="recipe-featured" aria-label="Featured ingredients">${featured}</div>` : ""}
+      <div class="recipe-card__body">
+        <section class="recipe-panel" aria-label="Ingredients">
+          <h3>Ingredients <span class="micro">live at ${esc(store)}</span></h3>
+          <ul class="recipe-ingredients">${ingredients}</ul>
+        </section>
+        <section class="recipe-panel" aria-label="Method">
+          <h3>Method</h3>
+          <ol class="recipe-steps">${steps}</ol>
+        </section>
+      </div>
+      <p class="sheet-footnote">${icon("info")} AI-assisted recipe seeded from real catalogue groups. Prices are fresh comparable catalogue estimates at ${esc(store)}, not guaranteed shelf prices or stock. ${recipe.generated_at ? `Generated ${esc(absoluteTime(recipe.generated_at))}.` : ""}</p>
+    </article>`;
+  }
+
+  function updateRecipesView() {
+    if (state.currentView !== "recipes") return;
+    const grid = $("#recipes-grid");
+    if (!grid) return;
+    if (state.recipesError && state.recipes === null) {
+      grid.innerHTML = `<div class="inline-empty">
+        <span class="inline-empty__art" aria-hidden="true">🍳</span>
+        <h3>Couldn’t load recipes.</h3>
+        <p>${esc(state.recipesError)}</p>
+        <button type="button" class="btn btn-outline" data-action="retry-recipes">${icon("refresh")} Try again</button>
+      </div>`;
+      return;
+    }
+    if (state.recipes === null) {
+      grid.innerHTML = `<div class="loading-card loading-card--inline"><span class="spinner" aria-hidden="true"></span><p>Loading this week’s recipes…</p></div>`;
+      return;
+    }
+    if (!state.recipes.length) {
+      grid.innerHTML = `<div class="inline-empty">
+        <span class="inline-empty__art" aria-hidden="true">🍳</span>
+        <h3>No recipes yet.</h3>
+        <p>Seed the initial recipes on the server with <code>cheapchop recipes seed</code>.</p>
+      </div>`;
+      return;
+    }
+    grid.innerHTML = state.recipes.map(recipeCardMarkup).join("");
+  }
+
   // ── Main render and routing ─────────────────────────────────────────────
   function titleForView(view) {
     if (view === "list") return "My list — cheapchop";
     if (view === "data") return "Data & source health — cheapchop";
+    if (view === "specials") return "Weekly specials — cheapchop";
+    if (view === "recipes") return "Recipes — cheapchop";
     return "cheapchop — Sydney grocery price guide";
   }
 
@@ -2042,7 +2469,7 @@
   }
 
   function renderMain(view, { preserveScroll = false } = {}) {
-    const name = ["catalogue", "list", "data"].includes(view) ? view : "catalogue";
+    const name = ["catalogue", "list", "data", "specials", "recipes"].includes(view) ? view : "catalogue";
     const previousView = state.currentView;
     const scrollY = window.scrollY;
     state.currentView = name;
@@ -2058,6 +2485,10 @@
       html = dataViewMarkup();
     } else if (name === "list") {
       html = listViewMarkup();
+    } else if (name === "specials") {
+      html = specialsViewMarkup();
+    } else if (name === "recipes") {
+      html = recipesViewMarkup();
     } else if (state.itemsError && !Array.isArray(state.items)) {
       html = errorStateMarkup();
     } else if (Array.isArray(state.items) && !state.items.length) {
@@ -2069,6 +2500,14 @@
     els.app.innerHTML = html;
     updateInstallButtons();
 
+    if (name === "specials" && !state.unauthorized) {
+      updateSpecialsView();
+      ensureSpecialsLoaded();
+    }
+    if (name === "recipes" && !state.unauthorized) {
+      updateRecipesView();
+      ensureRecipesLoaded();
+    }
     if (name === "catalogue" && !state.unauthorized && !(state.loading && !state.items) && Array.isArray(state.items) && state.items.length) {
       bindCatalogueControls();
       updateCatalogueResults();
@@ -2093,9 +2532,7 @@
     state.route = parseRoute();
     if (state.route.name === "item") {
       renderMain("catalogue");
-      if (!state.unauthorized && Array.isArray(state.items) && state.items.length) {
-        openItemDialog(state.route.slug);
-      }
+      if (!state.unauthorized) openItemDialog(state.route.slug);
       return;
     }
     if (state.route.name === "product") {
@@ -2131,11 +2568,7 @@
         return;
       }
       if (next.name === "item") {
-        if (Array.isArray(state.items) && state.items.length) {
-          openItemDialog(next.slug);
-        } else if (!state.loading) {
-          renderMain(state.currentView, { preserveScroll: true });
-        }
+        openItemDialog(next.slug);
       } else {
         openProductDialog(next.publicId);
       }
@@ -2177,6 +2610,16 @@
     state.cacheEpoch += 1;
     state.priceCache.clear();
     state.pricePromises.clear();
+    state.dialogItems.clear();
+    state.specialsSeq += 1;
+    state.specials = null;
+    state.specialsTotal = 0;
+    state.specialsLoading = false;
+    state.specialsError = null;
+    state.recipesSeq += 1;
+    state.recipes = null;
+    state.recipesLoading = false;
+    state.recipesError = null;
     state.productResults = [];
     state.productSearchStatus = "idle";
     state.productSearchError = null;
@@ -2242,11 +2685,8 @@
     if (state.route.name === "item") {
       const underlying = state.currentView || "catalogue";
       renderMain(underlying, { preserveScroll: true });
-      if (!state.unauthorized && Array.isArray(state.items) && state.items.length) {
-        openItemDialog(state.route.slug);
-      } else {
-        closeItemDialogSilently();
-      }
+      if (!state.unauthorized) openItemDialog(state.route.slug);
+      else closeItemDialogSilently();
     } else if (state.route.name === "product") {
       const underlying = state.currentView || "catalogue";
       renderMain(underlying, { preserveScroll: true });
@@ -2380,6 +2820,53 @@
       case "refresh-data": {
         event.preventDefault();
         refreshData();
+        break;
+      }
+      case "refresh-specials": {
+        event.preventDefault();
+        fetchSpecials({ append: false });
+        break;
+      }
+      case "retry-specials": {
+        event.preventDefault();
+        state.specialsError = null;
+        fetchSpecials({ append: false });
+        break;
+      }
+      case "filter-specials-retailer": {
+        event.preventDefault();
+        state.specialsRetailer = actionEl.getAttribute("data-value") || "all";
+        fetchSpecials({ append: false });
+        break;
+      }
+      case "filter-specials-category": {
+        event.preventDefault();
+        state.specialsCategory = actionEl.getAttribute("data-value") || "all";
+        fetchSpecials({ append: false });
+        break;
+      }
+      case "clear-specials-filters": {
+        event.preventDefault();
+        state.specialsRetailer = "all";
+        state.specialsCategory = "all";
+        fetchSpecials({ append: false });
+        break;
+      }
+      case "load-more-specials": {
+        event.preventDefault();
+        if (!state.specialsLoading) fetchSpecials({ append: true });
+        break;
+      }
+      case "refresh-recipes": {
+        event.preventDefault();
+        state.recipesError = null;
+        fetchRecipes();
+        break;
+      }
+      case "retry-recipes": {
+        event.preventDefault();
+        state.recipesError = null;
+        fetchRecipes();
         break;
       }
       case "open-token": {

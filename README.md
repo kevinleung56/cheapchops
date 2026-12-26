@@ -55,6 +55,7 @@ python3.12 -m venv .venv
 
 .venv/bin/cheapchop db upgrade
 .venv/bin/cheapchop seed load
+.venv/bin/cheapchop recipes seed
 .venv/bin/cheapchop mappings import
 ```
 
@@ -148,6 +149,9 @@ The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` i
 | `GET /v1/sources` | Health per `(source_id, retailer_id)` row; manual rows are separate; includes `latest_sweep` progress (ALDI, Coles, IGA Shop `igashop`/`iga`) |
 | `GET /v1/groups` | Derived product groups (`category`, `q`, `limit`, `offset`), SQL-paginated; auto groups with fewer than 2 active members are hidden while curated groups stay listed |
 | `GET /v1/groups/{slug}/prices` | Comparable offers (`confidence >= 0.75`), separate `similar` offers below threshold, and `cheapest` |
+| `GET /v1/specials` | Fresh comparable promotions (`retailer`, `category`, `limit`, `offset`), with discount cents/percent, group link, image and retailer/category facets |
+| `GET /v1/recipes` | Active recipes with live retailer-specific ingredient offers, featured seasonal/special items and estimated total |
+| `GET /v1/recipes/{slug}` | One recipe with enriched ingredients and method |
 | `GET /v1/products` | Search active retailer products by name/brand/size/category (`q`, `retailer`, `limit`, `offset`), joined current price and group info |
 | `GET /v1/products/{public_id}/history` | Recorded price observations (`days`, default 180) with pack and normalised unit prices |
 | `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`), including withdrawn products with category path, group info and lifecycle fields (`lifecycle_status`, `last_seen_at`, `missing_since`, `missing_sweeps`, `withdrawn_at`, `removal_reason`) |
@@ -168,7 +172,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 - `compare` ranks by unit price, then pack price, then fixed retailer order; multibuy offers are returned but ignored.
 - Every offer carries `freshness` (`fresh` / `stale` / `expired` / `unavailable`) and `is_stale`, plus `observed_at`, `last_checked_at`, `raw_document_id`, `run_id`, `source_type` and product URL.
 - Low-confidence group memberships (`confidence < 0.75`) are returned in `similar` and never in `offers`/`cheapest`.
-- Deferred endpoints: `/v1/runs`, equivalents history, 30-day stats, specials, favourites, price targets.
+- Deferred endpoints: `/v1/runs`, equivalents history, 30-day stats, favourites, server-side price target delivery.
 
 ### Freshness rules
 
@@ -181,7 +185,9 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 
 `web/` is served at `/` by `cheapchop serve` and the Docker image:
 
-- **Catalogue** — server-paginated, searchable product groups (60 per page with Load more) with category filters; cards show comparable/similar counts and cheapest fresh comparable offer directly from `/v1/groups`. Search also queries `/v1/products` live for matching retailer products.
+- **Catalogue** — server-paginated, searchable product groups (60 per page with Load more) with category filters; cards show comparable/similar counts, cheapest fresh comparable offer and remote product-image thumbnails (emoji fallback) directly from `/v1/groups`. Search also queries `/v1/products` live for matching retailer products.
+- **Specials** — `#/specials` shows fresh comparable promotions by store/category with discount breakdown, images, expiry per offer and load-more, sourced from `/v1/specials`.
+- **Recipes** — `#/recipes` shows one seasonal/specials-led recipe per shop (Coles, IGA, ALDI), with real group links and live retailer-specific ingredient prices from `/v1/recipes`; seeded with `cheapchop recipes seed` and structured for later LLM regeneration.
 - **Category sheet / groups** — product groups carry 6-month price history, and corrections can be retained via `groups assign`, `groups unassign` and `groups merge`; `groups audit` reports grouping quality metrics. Shared GTINs create exact cross-retailer groups at confidence 0.99.
 - **Group sheets** — comparable offers with pack price, normalised unit price, freshness, promotion/multibuy notes, store context, last-checked time and a link to the retailer page. Lower-confidence matches appear in a separate **Similar products** section and are never ranked as equivalent. Stale/expired offers remain visible for reference.
 - **Product detail/history** — search results open `#/product/<public_id>` with lifecycle status, current price/tier, group info, 6-month SVG price-history chart and a local watch-price target (toast/browser notification when the target is met).
@@ -191,11 +197,11 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 
 **Runtime config:** `web/config.js` contains only `apiBase` (empty = same origin) and no secrets. For separate static hosting (for example Cloudflare Pages), set `apiBase` to the API origin, set `CHEAPCHOP_CORS_ORIGINS` on the API to the exact PWA origin(s), and redeploy. Never put an API token in `config.js` or any static file.
 
-**Files:** `web/index.html`, `web/styles.css`, `web/app.js`, `web/config.js`, `web/manifest.webmanifest`, `web/sw.js`, `web/favicon.svg`, `web/icons/`. Static responses use `Cache-Control: no-cache` for ETag revalidation. The app is hash-routed (`#/`, `#/item/<slug>`, `#/list`, `#/data`), so no server rewrite/fallback is needed.
+**Files:** `web/index.html`, `web/styles.css`, `web/app.js`, `web/config.js`, `web/manifest.webmanifest`, `web/sw.js`, `web/favicon.svg`, `web/icons/`. Static responses use `Cache-Control: no-cache` for ETag revalidation. The app is hash-routed (`#/`, `#/item/<slug>`, `#/specials`, `#/recipes`, `#/list`, `#/data`), so no server rewrite/fallback is needed.
 
 ## Adapters
 
-- **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, robots-allowed `/browse/<category>` pages (including `?page=N`), optional `/search/products?q=...` (disabled) and `/product/...` pages. Mapped SKUs are refreshed by direct product-page requests. Challenge/bot-check pages raise `SourceBlockedError` (recorded as `blocked`, never bypassed). Store context defaults to `network_default` unless configured. **Enabled with adaptive scheduling** across `/on-special`, mapped SKU pages and the full robots-allowed `/browse` catalogue tree (22 top-level categories, ~709 pages, 21-day freshness window, 7-day catalogue comparison cap, background page refresh 14 days). Access can be intermittent; persisted cooldowns and source health expose blocks.
+- **Coles** (`cheapchop/adapters/coles.py`): parses embedded `__NEXT_DATA__` from `/on-special`, robots-allowed `/browse/<category>` pages (including `?page=N`), optional `/search/products?q=...` (disabled) and `/product/...` pages. Maps relative `imageUris` against the page's `assetsUrl` CDN base. Mapped SKUs are refreshed by direct product-page requests. Challenge/bot-check pages raise `SourceBlockedError` (recorded as `blocked`, never bypassed). Store context defaults to `network_default` unless configured. **Enabled with adaptive scheduling** across `/on-special`, mapped SKU pages and the full robots-allowed `/browse` catalogue tree (22 top-level categories, ~709 pages, 21-day freshness window, 7-day catalogue comparison cap, background page refresh 14 days). Access can be intermittent; persisted cooldowns and source health expose blocks.
 - **ALDI** (`cheapchop/adapters/aldi.py`): parses category product tiles (category sitemap URLs) and direct product pages; optional `/results?query=...` search stays disabled. When `follow_links: true` (default in `config/sources.yml`), a run follows same-aisle subcategory links and `?page=N` pagination found on category pages, bounded by `max_category_pages` (6) and `max_requests` (120). Pack sizes handled for `g`, `kg`, `mL`, `L`, `each`, and per-kg items.
 - **IGA Shop** (`cheapchop/adapters/igashop.py`): store-specific source pinned to Locali by Romeo's IGA, 388 George St Sydney 2000 (`retailerStoreId=82212`, Pickup mode). Uses IGA Shop's public `/api/storefront` endpoints under a 5-minute-tick adaptive sweep (100-item pages, ~100 pages); parsed pack/unit prices, promos, availability and store-specific prices, with `locali-george-st` seeded as the IGA default location. Product URLs are public IGA Shop pages; missing-SKU verification uses the product API endpoint.
 - **Manual** (`cheapchop/adapters/manual.py`): one YAML run can span retailers; updates only `(manual, retailer_id)` health rows and never overwrites automated health. Entries without `location` use the retailer's default location.

@@ -33,6 +33,7 @@ from cheapchop.catalogue.queries import (
     search_products,
 )
 from cheapchop.catalogue.seed import load_seed
+from cheapchop.catalogue.recipes import load_recipes_seed
 from cheapchop.db import create_db_engine, create_session_factory
 from cheapchop.ingestion.blob import LocalBlobStore
 from cheapchop.ingestion.runner import IngestionService, RunReport
@@ -44,6 +45,7 @@ from cheapchop.settings import Settings
 app = typer.Typer(no_args_is_help=True, help="cheapchop catalogue and price data layer")
 db_app = typer.Typer(help="Database migrations")
 seed_app = typer.Typer(help="Seed reference data")
+recipes_app = typer.Typer(help="Seed or inspect featured recipes")
 ingest_app = typer.Typer(help="Run or replay ingestion")
 products_app = typer.Typer(help="Browse ingested retailer products")
 groups_app = typer.Typer(help="Inspect derived product groups")
@@ -57,6 +59,7 @@ maintenance_app = typer.Typer(help="Retention and storage maintenance")
 for name, sub in [
     ("db", db_app),
     ("seed", seed_app),
+    ("recipes", recipes_app),
     ("ingest", ingest_app),
     ("products", products_app),
     ("groups", groups_app),
@@ -223,6 +226,20 @@ def seed_load(path: Path | None = typer.Option(None, "--path", help="Seed YAML p
         f"Seeded {summary.items} items, {summary.retailers} retailers, "
         f"{summary.locations} catalogue locations."
     )
+
+
+@recipes_app.command("seed")
+def recipes_seed(path: Path | None = typer.Option(None, "--path", help="Recipe seed YAML path")) -> None:
+    """Upsert featured recipes from the versioned seed file."""
+    settings = _settings()
+    seed_path = path or settings.recipes_seed_path
+    if not seed_path.exists():
+        typer.echo(f"Recipe seed file not found: {seed_path}", err=True)
+        raise typer.Exit(1)
+    factory = _session_factory(settings)
+    with factory() as session:
+        summary = load_recipes_seed(session, seed_path)
+    typer.echo(f"Seeded {summary.recipes} recipes.")
 
 
 @ingest_app.command("run")

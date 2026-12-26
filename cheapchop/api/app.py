@@ -24,6 +24,7 @@ from cheapchop.catalogue.queries import (
     ProductDetail,
     ProductPriceView,
     ProductSummary,
+    SpecialView,
     compare_items,
     get_group_prices,
     get_item_prices,
@@ -33,6 +34,14 @@ from cheapchop.catalogue.queries import (
     list_groups_page,
     list_items,
     list_products,
+    list_specials,
+)
+from cheapchop.catalogue.recipes import (
+    RecipeFeaturedView,
+    RecipeIngredientView,
+    RecipeView,
+    get_recipe,
+    list_recipes,
 )
 from cheapchop.db import create_db_engine, create_session_factory
 from cheapchop.models import CatalogSweep, IngestionRun, SourceHealth, SourceSchedule
@@ -198,6 +207,69 @@ def _product_json(product: ProductDetail) -> dict[str, Any]:
         "withdrawn_at": _dt(product.withdrawn_at),
         "removal_reason": product.removal_reason,
         "current": _product_price_json(product.current) if product.current else None,
+    }
+
+
+def _retailer_order(retailer_id: str) -> int:
+    return {"coles": 0, "aldi": 1, "woolworths": 2, "iga": 3}.get(retailer_id, 99)
+
+
+def _special_json(item: SpecialView) -> dict[str, Any]:
+    data = _offer_json(item.offer)
+    data.update(
+        {
+            "group_slug": item.group_slug,
+            "group_name": item.group_name,
+            "group_category": item.group_category,
+            "discount_cents": item.discount_cents,
+            "discount_percent": item.discount_percent,
+        }
+    )
+    return data
+
+
+def _recipe_ingredient_json(item: RecipeIngredientView) -> dict[str, Any]:
+    return {
+        "group_slug": item.group_slug,
+        "group_name": item.group_name,
+        "group_category": item.group_category,
+        "quantity": item.quantity,
+        "note": item.note,
+        "offer": _offer_json(item.offer) if item.offer else None,
+    }
+
+
+def _recipe_featured_json(item: RecipeFeaturedView) -> dict[str, Any]:
+    return {
+        "group_slug": item.group_slug,
+        "group_name": item.group_name,
+        "reason": item.reason,
+        "offer": _offer_json(item.offer) if item.offer else None,
+    }
+
+
+def _recipe_json(recipe: RecipeView) -> dict[str, Any]:
+    return {
+        "slug": recipe.slug,
+        "retailer_id": recipe.retailer_id,
+        "retailer_name": recipe.retailer_name,
+        "title": recipe.title,
+        "description": recipe.description,
+        "servings": recipe.servings,
+        "prep_minutes": recipe.prep_minutes,
+        "cook_minutes": recipe.cook_minutes,
+        "source": recipe.source,
+        "model": recipe.model,
+        "prompt_version": recipe.prompt_version,
+        "generated_at": _dt(recipe.generated_at),
+        "estimated_total_cents": recipe.estimated_total_cents,
+        "ingredients": [
+            _recipe_ingredient_json(item) for item in recipe.ingredients
+        ],
+        "steps": recipe.steps,
+        "featured_items": [
+            _recipe_featured_json(item) for item in recipe.featured_items
+        ],
     }
 
 
@@ -492,6 +564,80 @@ def create_app(
         return {
             "include_stale": include_stale,
             "comparisons": [_comparison_json(r) for r in results],
+        }
+
+    @app.get("/v1/recipes")
+    def recipes(
+        request: Request,
+        retailer: str | None = None,
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        rows = list_recipes(
+            session,
+            retailer_id=retailer,
+            settings=request.app.state.settings,
+        )
+        return {"recipes": [_recipe_json(row) for row in rows], "count": len(rows)}
+
+    @app.get("/v1/recipes/{slug}")
+    def recipe(
+        slug: str,
+        request: Request,
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        result = get_recipe(session, slug, settings=request.app.state.settings)
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"recipe not found: {slug}")
+        return _recipe_json(result)
+
+    @app.get("/v1/specials")
+    def specials(
+        request: Request,
+        retailer: str | None = None,
+        category: str | None = None,
+        limit: int = Query(default=200, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        all_specials = list_specials(
+            session,
+            settings=request.app.state.settings,
+        )
+        retailer_counts: dict[str, tuple[str, int]] = {}
+        category_counts: dict[str, int] = {}
+        for item in all_specials:
+            rid = item.offer.retailer_id
+            name, count = retailer_counts.get(rid, (item.offer.retailer_name, 0))
+            retailer_counts[rid] = (name, count + 1)
+            category_counts[item.group_category] = (
+                category_counts.get(item.group_category, 0) + 1
+            )
+        filtered = [
+            item
+            for item in all_specials
+            if (not retailer or item.offer.retailer_id == retailer)
+            and (not category or item.group_category == category)
+        ]
+        page = filtered[offset : offset + limit]
+        return {
+            "specials": [_special_json(item) for item in page],
+            "count": len(page),
+            "total": len(filtered),
+            "retailers": [
+                {
+                    "retailer_id": rid,
+                    "retailer_name": retailer_counts[rid][0],
+                    "count": retailer_counts[rid][1],
+                }
+                for rid in sorted(
+                    retailer_counts,
+                    key=lambda value: (_retailer_order(value), retailer_counts[value][0]),
+                )
+            ],
+            "categories": [
+                {"category": name, "count": count}
+                for name, count in sorted(category_counts.items())
+            ],
         }
 
     @app.get("/v1/groups")

@@ -19,6 +19,7 @@ from cheapchop.ingestion.packsize import parse_pack_size
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
 
 DEFAULT_BASE_URL = "https://www.coles.com.au"
+DEFAULT_ASSETS_URL = "https://cdn.productimages.coles.com.au/productimages"
 _PRODUCT_ANCHOR_RE = re.compile(r"/product/[^?#]+-(\d+)(?:[?#]|$)")
 _COMPARABLE_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*/\s*(.+)")
 
@@ -228,6 +229,7 @@ class ColesAdapter(SourceAdapter):
         if not isinstance(search, dict) or not isinstance(search.get("results"), list):
             raise ParseError("Coles listing missing searchResults.results")
         links = self._product_links(response.text, response.url or request.url)
+        assets_url = props.get("assetsUrl")
         offers: list[SourceOffer] = []
         for item in search["results"]:
             if not isinstance(item, dict) or item.get("_type") != "PRODUCT":
@@ -237,6 +239,7 @@ class ColesAdapter(SourceAdapter):
                 response=response,
                 request=request,
                 product_url=links.get(str(item.get("id"))),
+                assets_url=str(assets_url) if assets_url else None,
             )
             if offer is not None:
                 offers.append(offer)
@@ -248,12 +251,14 @@ class ColesAdapter(SourceAdapter):
         item = props.get("product")
         if not isinstance(item, dict):
             raise ParseError("Coles product page missing props.pageProps.product")
+        assets_url = props.get("assetsUrl")
         offer = self._item_to_offer(
             item,
             response=response,
             request=request,
             product_url=response.url or request.url,
             require_pricing=True,
+            assets_url=str(assets_url) if assets_url else None,
         )
         if offer is None:
             raise ParseError("Coles product page has no usable pricing")
@@ -283,6 +288,7 @@ class ColesAdapter(SourceAdapter):
         request: FetchRequest,
         product_url: str | None,
         require_pricing: bool = False,
+        assets_url: str | None = None,
     ) -> SourceOffer | None:
         product_id = item.get("id")
         name = item.get("name")
@@ -381,8 +387,12 @@ class ColesAdapter(SourceAdapter):
         image_uris = item.get("imageUris") or []
         if image_uris and isinstance(image_uris[0], dict):
             uri = image_uris[0].get("uri")
-            if isinstance(uri, str) and uri.startswith("http"):
-                image_url = uri
+            if isinstance(uri, str) and uri:
+                if uri.startswith(("http://", "https://")):
+                    image_url = uri
+                else:
+                    base = (assets_url or DEFAULT_ASSETS_URL).rstrip("/") + "/"
+                    image_url = urljoin(base, uri.lstrip("/"))
 
         attributes: dict[str, Any] = {}
         if item.get("description"):

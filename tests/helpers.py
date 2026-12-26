@@ -11,6 +11,8 @@ from cheapchop.models import (
     CurrentPrice,
     Location,
     PriceObservation,
+    ProductGroup,
+    ProductGroupMembership,
     Retailer,
     RetailerSku,
     SkuMatch,
@@ -86,12 +88,16 @@ def add_offer(
     unit_price_measure: str | None = None,
     size_text: str | None = None,
     category_path: str | None = None,
+    image_url: str | None = None,
     gtin: str | None = None,
     product_url: str | None = None,
     observed_at: datetime = NOW,
     last_checked_at: datetime | None = None,
     valid_until: date | None = None,
     offer_kind: str = "regular",
+    regular_price_cents: int | None = None,
+    promotion_type: str | None = None,
+    promotion_label: str | None = None,
     source_type: str = "retailer_page",
     availability: str = "in_stock",
     match_active: bool = True,
@@ -111,6 +117,7 @@ def add_offer(
         pack_quantity=Decimal(str(pack_quantity)) if pack_quantity is not None else None,
         pack_unit=pack_unit,
         category_path=category_path,
+        image_url=image_url,
         gtin=gtin,
         unit_price_cents=unit_price_cents,
         unit_price_measure=unit_price_measure,
@@ -146,10 +153,13 @@ def add_offer(
         source_type=source_type,
         observed_at=observed_at,
         price_cents=price_cents,
-        regular_price_cents=None,
+        regular_price_cents=regular_price_cents,
         currency="AUD",
         offer_kind=offer_kind,
-        promotion_type="SPECIAL" if offer_kind == "promotion" else None,
+        promotion_type=promotion_type
+        if promotion_type is not None
+        else ("SPECIAL" if offer_kind == "promotion" else None),
+        promotion_label=promotion_label,
         valid_until=valid_until,
         availability=availability,
         multibuy_quantity=multibuy_quantity,
@@ -168,10 +178,11 @@ def add_offer(
             location_id=loc.id,
             last_observation_id=obs.id,
             current_price_cents=price_cents,
-            regular_price_cents=None,
+            regular_price_cents=regular_price_cents,
             currency="AUD",
             offer_kind=offer_kind,
             promotion_type=obs.promotion_type,
+            promotion_label=promotion_label,
             valid_until=valid_until,
             availability=availability,
             multibuy_quantity=multibuy_quantity,
@@ -186,3 +197,50 @@ def add_offer(
     )
     session.commit()
     return sku, match
+
+
+def ensure_group(
+    session,
+    slug: str,
+    *,
+    name: str | None = None,
+    category: str = "pantry",
+    default_unit: str = "each",
+) -> ProductGroup:
+    group = session.scalars(
+        select(ProductGroup).where(ProductGroup.slug == slug)
+    ).first()
+    if group is None:
+        group = ProductGroup(
+            slug=slug,
+            name=name or slug.replace("-", " ").title(),
+            category=category,
+            default_unit=default_unit,
+            search_terms=[slug],
+        )
+        session.add(group)
+        session.flush()
+    return group
+
+
+def link_group(
+    session,
+    group: ProductGroup,
+    sku: RetailerSku,
+    *,
+    base_quantity: float | Decimal = 1,
+    base_unit: str | None = None,
+    confidence: Decimal = Decimal("0.8000"),
+) -> ProductGroupMembership:
+    membership = ProductGroupMembership(
+        group_id=group.id,
+        retailer_sku_id=sku.id,
+        base_quantity=Decimal(str(base_quantity)),
+        base_unit=base_unit or group.default_unit,
+        confidence=confidence,
+        active=True,
+    )
+    session.add(membership)
+    session.flush()
+    session.commit()
+    return membership
