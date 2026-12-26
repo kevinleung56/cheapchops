@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -85,6 +86,7 @@ def load_recipes_seed(session: Session, seed_path: Path) -> RecipeSeedSummary:
     if not isinstance(rows, list):
         raise ValueError("recipes seed must contain a recipes list")
     count = 0
+    seeded_slugs: set[str] = set()
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("recipe entries must be objects")
@@ -123,8 +125,18 @@ def load_recipes_seed(session: Session, seed_path: Path) -> RecipeSeedSummary:
         )
         recipe.generated_at = _parse_datetime(row.get("generated_at"))
         recipe.active = bool(row.get("active", True))
+        seeded_slugs.add(slug)
         session.flush()
         count += 1
+    if seeded_slugs:
+        for stale in session.scalars(
+            select(Recipe).where(
+                Recipe.active.is_(True),
+                Recipe.source == "agent-seed",
+                Recipe.slug.not_in(seeded_slugs),
+            )
+        ).all():
+            stale.active = False
     session.commit()
     return RecipeSeedSummary(recipes=count)
 
@@ -167,8 +179,9 @@ def _enrich_recipe(
         prices = group_cache[group_slug]
         if prices is None:
             return None, None, None
+        display_name = re.sub(r"\s*\((?:kg|L|each)\)\s*$", "", prices.group.name or "").strip()
         return (
-            prices.group.name,
+            display_name or prices.group.name,
             prices.group.category,
             _retailer_offer(prices.offers, recipe.retailer_id),
         )
