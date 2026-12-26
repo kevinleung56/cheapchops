@@ -96,6 +96,7 @@ class OfferView:
     confidence: Decimal | None = None
     freshness_tier: str = "catalogue"
     is_comparable: bool = True
+    variant: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -897,6 +898,7 @@ def _offer_from_group_row(
         confidence=membership.confidence,
         freshness_tier=freshness_tier,
         is_comparable=is_comparable,
+        variant=dict(membership.attributes or {}),
     )
 
 

@@ -325,17 +325,17 @@ def test_group_endpoint_separates_low_confidence_similar_products(seeded_client,
         add_offer(
             session,
             retailer_id="aldi",
-            external_sku="mystery-200g",
-            name="Mystery Item 200g",
+            external_sku="mystery-toothpaste",
+            name="Mystery Toothpaste 200g",
             price_cents=250,
             pack_quantity=200,
             pack_unit="g",
-            category_path="Pantry > Miscellaneous",
+            category_path="Miscellaneous",
         )
         rebuild_groups(session)
         session.commit()
 
-    prices = seeded_client.get("/v1/groups/mystery-item/prices").json()
+    prices = seeded_client.get("/v1/groups/toothpaste/prices").json()
     assert prices["group"]["comparable"] is False
     assert prices["group"]["similar_count"] == 1
     assert prices["offers"] == []
@@ -343,14 +343,52 @@ def test_group_endpoint_separates_low_confidence_similar_products(seeded_client,
     assert len(prices["similar"]) == 1
     assert prices["similar"][0]["confidence"] < 0.75
 
-    compared = seeded_client.get("/v1/compare", params={"items": "mystery-item"}).json()
+    compared = seeded_client.get("/v1/compare", params={"items": "toothpaste"}).json()
     assert compared["comparisons"][0]["offers"] == []
     assert compared["comparisons"][0]["cheapest"] is None
 
     products = seeded_client.get("/v1/products", params={"q": "mystery"}).json()
     assert products["total"] == 1
-    assert products["products"][0]["group_slug"] == "mystery-item"
+    assert products["products"][0]["group_slug"] == "toothpaste"
     assert products["products"][0]["group_confidence"] < 0.75
+
+
+def test_group_offers_expose_variant_metadata_and_keep_families_together(
+    seeded_client, session_factory
+):
+    from cheapchop.catalogue.grouping import rebuild_groups
+
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="aldi",
+            external_sku="greek-vanilla",
+            name="Greek Style Vanilla Yogurt 500g",
+            price_cents=300,
+            pack_quantity=500,
+            pack_unit="g",
+            category_path="Dairy, Eggs & Fridge > Yoghurt > Greek Yoghurt",
+        )
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="greek-honey",
+            name="Greek Style Honey Yoghurt 1kg",
+            price_cents=600,
+            pack_quantity=1,
+            pack_unit="kg",
+            category_path="Dairy, Eggs & Fridge > Yoghurt > Greek Yoghurt",
+        )
+        rebuild_groups(session)
+        session.commit()
+
+    body = seeded_client.get("/v1/groups/greek-yoghurt/prices").json()
+    offers = {offer["public_id"]: offer for offer in body["offers"]}
+    assert set(offers) >= {"aldi_greek-vanilla", "coles_greek-honey"}
+    assert offers["aldi_greek-vanilla"]["variant"]["flavor"] == "vanilla"
+    assert offers["coles_greek-honey"]["variant"]["flavor"] == "honey"
+    assert body["group"]["slug"] == "greek-yoghurt"
+    assert seeded_client.get("/v1/groups/vanilla-greek-yoghurt/prices").status_code == 404
 
 
 def test_product_exposes_lifecycle_fields_and_sources_sweep(seeded_client, session_factory):

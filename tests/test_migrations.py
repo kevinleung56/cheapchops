@@ -73,6 +73,14 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 )
             }
             assert "cooldown_decay_at" in schedule_columns
+            membership_columns = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name='product_group_memberships'"
+                )
+            }
+            assert "attributes" in membership_columns
 
         cfg = Config(str(ROOT / "alembic.ini"))
         cfg.set_main_option("script_location", str(ROOT / "migrations"))

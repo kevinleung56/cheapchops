@@ -35,15 +35,18 @@ def test_semantic_spec_groups_yoghurt_variants_without_false_equivalence():
         pack_unit="g",
     )
     assert greek_1kg and greek_500g and vanilla and mango
-    assert greek_1kg.slug == greek_500g.slug == "greek-yoghurt"
-    assert vanilla.slug == "vanilla-greek-yoghurt"
-    assert vanilla.slug != greek_1kg.slug
+    assert greek_1kg.slug == greek_500g.slug == vanilla.slug == "greek-yoghurt"
+    assert greek_1kg.variant.get("style") == "greek"
+    assert vanilla.variant.get("flavor") == "vanilla"
+    assert mango.slug == "flavoured-yoghurt"
+    assert mango.variant.get("flavor") == "mango"
     assert mango.slug != vanilla.slug
     assert greek_1kg.default_unit == "kg"
     assert greek_1kg.base_quantity == Decimal("1.0000")
     assert greek_500g.base_quantity == Decimal("0.5000")
     assert greek_1kg.confidence >= Decimal("0.75")
     assert "yogurt" in mango.search_terms
+    assert "vanilla" in vanilla.search_terms
 
 
 def test_plain_yoghurt_separates_flavoured_and_keeps_product_searchable():
@@ -53,8 +56,135 @@ def test_plain_yoghurt_separates_flavoured_and_keeps_product_searchable():
         pack_quantity=1,
         pack_unit="kg",
     )
-    assert plain and plain.name == "Plain Yoghurt"
-    assert plain.slug == "plain-yoghurt"
+    honey = semantic_spec(
+        name="Thick & Creamy Yoghurt Yellow Box Honey 500g",
+        category_path="Dairy, Eggs & Fridge > Yoghurt",
+        pack_quantity=500,
+        pack_unit="g",
+    )
+    assert plain and plain.name == "Natural Yoghurt"
+    assert plain.slug == "natural-yoghurt"
+    assert plain.variant.get("style") == "natural"
+    assert honey and honey.slug == "flavoured-yoghurt"
+    assert honey.variant.get("flavor") == "honey"
+    assert honey.slug != plain.slug
+
+
+def test_flavoured_and_cheese_variants_stay_in_their_families():
+    greek_vanilla = semantic_spec(
+        name="Chobani Fit Greek Yoghurt Vanilla 160g",
+        brand="Chobani",
+        category_path="Dairy, Eggs & Fridge > Yoghurt > Greek Yoghurt",
+        pack_quantity=160,
+        pack_unit="g",
+    )
+    greek_plain = semantic_spec(
+        name="Farmers Union Yoghurt Greek Yoghurt 240g",
+        brand="Farmers Union",
+        category_path="Dairy, Eggs & Fridge > Yoghurt > Natural Yoghurt",
+        pack_quantity=240,
+        pack_unit="g",
+    )
+    brie = semantic_spec(
+        name="Jindi Brie Cheese 115g",
+        brand="Jindi",
+        category_path="Dairy, Eggs & Fridge > Cheese > Brie and Soft Cheese",
+        pack_quantity=115,
+        pack_unit="g",
+    )
+    camembert = semantic_spec(
+        name="Double Cream Camembert 200g",
+        category_path="Dairy, Eggs & Fridge > Cheese",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    cheddar_slices = semantic_spec(
+        name="Bega Tasty Cheese Slices 250g",
+        brand="Bega",
+        category_path="Dairy, Eggs & Fridge > Cheese > Sliced Cheese",
+        pack_quantity=250,
+        pack_unit="g",
+    )
+    cheddar_block = semantic_spec(
+        name="Mainland Tasty Cheese Block 500g",
+        brand="Mainland",
+        category_path="Dairy, Eggs & Fridge > Cheese > Cheese Blocks",
+        pack_quantity=500,
+        pack_unit="g",
+    )
+    assert greek_vanilla and greek_plain and greek_vanilla.slug == greek_plain.slug == "greek-yoghurt"
+    assert greek_vanilla.variant.get("flavor") == "vanilla"
+    assert brie and camembert and brie.slug == "brie-cheese"
+    assert camembert.slug == "camembert-cheese"
+    assert cheddar_slices and cheddar_block
+    assert cheddar_slices.slug == cheddar_block.slug == "cheddar-cheese"
+    assert cheddar_slices.variant.get("form") == "slices"
+    assert cheddar_block.variant.get("form") == "block"
+
+
+def test_potato_chips_flavors_collapse_and_corn_chips_stay_separate():
+    chicken = semantic_spec(
+        name="Smith's Potato Chips Chicken 150g",
+        brand="Smith's",
+        category_path="Pantry > Snacks > Potato Chips",
+        pack_quantity=150,
+        pack_unit="g",
+    )
+    salt_vinegar = semantic_spec(
+        name="Smith's Potato Chips Salt & Vinegar 150g",
+        brand="Smith's",
+        category_path="Pantry > Snacks > Potato Chips",
+        pack_quantity=150,
+        pack_unit="g",
+    )
+    corn = semantic_spec(
+        name="CC's Corn Chips Original 200g",
+        brand="CC's",
+        category_path="Pantry > Snacks > Corn Chips and Salsa",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    shapes = semantic_spec(
+        name="Arnott's Shapes Chicken Crimpy 175g",
+        brand="Arnott's",
+        category_path="Pantry > Snacks > Crisps and Crackers",
+        pack_quantity=175,
+        pack_unit="g",
+    )
+    assert chicken and salt_vinegar and chicken.slug == salt_vinegar.slug == "potato-chips"
+    assert chicken.variant.get("flavor") == "chicken"
+    assert "salt & vinegar" in (salt_vinegar.variant.get("flavor") or "")
+    assert corn and corn.slug == "corn-chips"
+    assert shapes and shapes.slug == "crackers"
+    assert shapes.variant.get("flavor") == "chicken"
+
+
+def test_unknown_product_type_stays_ungrouped_without_singleton_group(session):
+    from cheapchop.catalogue.queries import list_products
+
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="mystery-200g",
+        name="Mystery Item 200g",
+        price_cents=250,
+        pack_quantity=200,
+        pack_unit="g",
+        size_text="200g",
+        category_path="Miscellaneous",
+    )
+    rebuild_groups(session)
+    session.commit()
+    assert semantic_spec(
+        name="Mystery Item 200g",
+        category_path="Miscellaneous",
+        pack_quantity=200,
+        pack_unit="g",
+    ) is None
+    assert get_group_prices(session, "mystery-item") is None
+    products, _total = list_products(session, q="Mystery Item")
+    assert len(products) == 1
+    assert products[0].group_slug is None
 
 
 def test_rebuild_groups_combines_pack_sizes_using_unit_prices(session):
@@ -107,18 +237,18 @@ def test_low_confidence_products_are_similar_only(session):
     add_offer(
         session,
         retailer_id="aldi",
-        external_sku="mystery-200g",
-        name="Mystery Item 200g",
+        external_sku="mystery-toothpaste",
+        name="Mystery Toothpaste 200g",
         price_cents=250,
         pack_quantity=200,
         pack_unit="g",
         size_text="200g",
-        category_path="Pantry > Miscellaneous",
+        category_path="Miscellaneous",
     )
     rebuild_groups(session)
     session.commit()
 
-    result = get_group_prices(session, "mystery-item")
+    result = get_group_prices(session, "toothpaste")
     assert result is not None
     assert result.group.comparable is False
     assert result.offers == []

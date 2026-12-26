@@ -59,6 +59,14 @@
   const RETAILER_ORDER = ["coles", "aldi", "woolworths", "iga"];
   const FALLBACK_STORE_COLOR = "#5b625e";
   const FRESHNESS_RANK = { fresh: 0, unavailable: 1, stale: 2, expired: 3 };
+  const VARIANT_LABELS = {
+    flavor: "Flavor",
+    variety: "Variety",
+    form: "Form",
+    claims: "Attribute",
+    style: "Style"
+  };
+  const VARIANT_FACET_ORDER = ["flavor", "variety", "form", "claims"];
 
   const ICON_PATHS = {
     search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
@@ -480,6 +488,7 @@
     list: loadSavedList(),
     watch: loadSavedWatch(),
     watchAlerted: new Set(),
+    variantFilters: {},
     compare: { key: null, status: "idle", data: null, error: null },
     planMode: "smart",
     lastListModel: null,
@@ -1150,6 +1159,36 @@
     });
   }
 
+  function variantValues(offer, key) {
+    const raw = offer?.variant?.[key];
+    if (Array.isArray(raw)) {
+      return raw.map((value) => String(value).trim()).filter(Boolean);
+    }
+    if (typeof raw === "string" && raw.trim()) {
+      if (key === "flavor" || key === "claims") {
+        return raw.split(",").map((value) => value.trim()).filter(Boolean);
+      }
+      return [raw.trim()];
+    }
+    return [];
+  }
+
+  function variantChipsMarkup(offer) {
+    const values = [];
+    const seen = new Set();
+    for (const [key, label] of Object.entries(VARIANT_LABELS)) {
+      if (key === "style") continue;
+      for (const value of variantValues(offer, key)) {
+        const text = `${label}: ${titleCase(value)}`;
+        if (!seen.has(text)) {
+          seen.add(text);
+          values.push(`<span class="badge badge--variant">${esc(text)}</span>`);
+        }
+      }
+    }
+    return values.join("");
+  }
+
   function offerCardMarkup(offer, cheapestId) {
     const color = retailerColor(offer.retailer_id);
     const fresh = offer.freshness === "fresh";
@@ -1167,6 +1206,7 @@
     if (offer.offer_kind === "promotion") {
       chips.push(`<span class="badge badge--promo">${esc(offer.promotion_label || offer.promotion_type || "Special")}</span>`);
     }
+    const variantChips = variantChipsMarkup(offer);
     if (offer.multibuy_quantity && offer.multibuy_total_cents) {
       chips.push(`<span class="badge badge--multibuy">${esc(offer.multibuy_quantity)} for ${money(offer.multibuy_total_cents)}</span>`);
     }
@@ -1217,7 +1257,7 @@
         ${offerThumb}
         <div class="offer-body__text">
           <div class="offer-name">${esc(offer.name)}${packBits.length ? `<span>${esc(packBits.join(" · "))}</span>` : ""}</div>
-          ${best || chips.length ? `<div class="offer-chips">${best ? '<span class="badge badge--best">Best unit price</span>' : ""}${chips.join("")}</div>` : ""}
+          ${best || chips.length || variantChips ? `<div class="offer-chips">${best ? '<span class="badge badge--best">Best unit price</span>' : ""}${variantChips}${chips.join("")}</div>` : ""}
         </div>
       </div>
       <div class="offer-foot">
@@ -1238,7 +1278,61 @@
       </div>`;
     }
 
-    const sorted = offers.slice().sort((a, b) => {
+    const activeFilters = Object.entries(state.variantFilters || {}).filter(
+      ([key, value]) => value && variantValues({ variant: { [key]: value } }, key).length
+    );
+    const matchesVariants = (offer) =>
+      activeFilters.every(([key, value]) => variantValues(offer, key).includes(value));
+    const facets = [];
+    for (const key of VARIANT_FACET_ORDER) {
+      const counts = new Map();
+      for (const offer of offers) {
+        for (const value of variantValues(offer, key)) {
+          counts.set(value, (counts.get(value) || 0) + 1);
+        }
+      }
+      if (counts.size >= 2) {
+        facets.push({
+          key,
+          label: VARIANT_LABELS[key] || titleCase(key),
+          values: [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        });
+      }
+    }
+    const variantBar = facets.length || activeFilters.length
+      ? `<div class="variant-filters" aria-label="Filter offers by variant">
+          ${facets
+            .map(
+              (facet) => `<div class="variant-filter-row">
+                <span class="rail-label">${esc(facet.label)}</span>
+                <div class="variant-chip-list">
+                  ${facet.values
+                    .map(([value, count]) => {
+                      const selected = state.variantFilters?.[facet.key] === value;
+                      return `<button type="button" class="variant-chip ${selected ? "is-active" : ""}" data-action="filter-variant" data-key="${esc(facet.key)}" data-value="${esc(value)}" aria-pressed="${selected}">${esc(titleCase(value))}<span>${count}</span></button>`;
+                    })
+                    .join("")}
+                </div>
+              </div>`
+            )
+            .join("")}
+          ${activeFilters.length ? '<button type="button" class="variant-clear" data-action="clear-variants">Clear filters</button>' : ""}
+        </div>`
+      : "";
+
+    const filteredOffers = offers.filter(matchesVariants);
+    const filteredSimilar = similar.filter(matchesVariants);
+    if (!filteredOffers.length && !filteredSimilar.length) {
+      return `${variantBar}
+        <div class="inline-empty inline-empty--compact">
+          <span class="inline-empty__art" aria-hidden="true">🧺</span>
+          <h3>No offers match that variant.</h3>
+          <p>Clear or change the variant filter to see the rest of this family’s offers.</p>
+          <button type="button" class="btn btn-outline" data-action="clear-variants">Clear variant filters</button>
+        </div>`;
+    }
+
+    const sorted = filteredOffers.slice().sort((a, b) => {
       const rankA = FRESHNESS_RANK[a.freshness] ?? 9;
       const rankB = FRESHNESS_RANK[b.freshness] ?? 9;
       return rankA - rankB || compareOffers(a, b);
@@ -1250,7 +1344,7 @@
     const comparableMarkup = sorted.length
       ? `<div class="offers-head">
           <h3>Comparable offers</h3>
-          <span class="micro">${fresh.length} fresh of ${sorted.length} comparable</span>
+          <span class="micro">${fresh.length} fresh of ${sorted.length} comparable${activeFilters.length ? " · filtered" : ""}</span>
         </div>
         <ul class="offers-list">
           ${sorted.map((offer) => offerCardMarkup(offer, cheapestId)).join("")}
@@ -1260,20 +1354,20 @@
           <h3>No high-confidence equivalents yet.</h3>
           <p>Products below are similar, but not confirmed as the same item, so they are left out of price comparisons.</p>
         </div>`;
-    const similarMarkup = similar.length
+    const similarMarkup = filteredSimilar.length
       ? `<div class="offers-head offers-head--similar">
           <h3>Similar products</h3>
           <span class="micro">Lower confidence · not compared as equivalent</span>
         </div>
         <ul class="offers-list">
-          ${similar
+          ${filteredSimilar
             .slice()
             .sort((a, b) => compareOffers(a, b))
             .map((offer) => offerCardMarkup(offer, null))
             .join("")}
         </ul>`
       : "";
-    return `${comparableMarkup}${similarMarkup}
+    return `${variantBar}${comparableMarkup}${similarMarkup}
       <p class="sheet-footnote">${icon("info")} Comparable offers are ranked by unit price, then pack price. Lower-confidence products are shown as similar only and never used for the cheapest price. Catalogue observations are not guaranteed shelf prices or stock; stale and expired offers are excluded from estimates.</p>`;
   }
 
@@ -1353,6 +1447,9 @@
   }
 
   async function openItemDialog(slug) {
+    if (state.currentItemSlug && state.currentItemSlug !== slug) {
+      state.variantFilters = {};
+    }
     state.currentItemSlug = slug;
     if (!els.itemDialog.open) {
       els.itemDialog.showModal();
@@ -2867,6 +2964,24 @@
         event.preventDefault();
         state.recipesError = null;
         fetchRecipes();
+        break;
+      }
+      case "filter-variant": {
+        event.preventDefault();
+        const key = actionEl.getAttribute("data-key");
+        const value = actionEl.getAttribute("data-value");
+        if (!key || !value) break;
+        const next = { ...(state.variantFilters || {}) };
+        if (next[key] === value) delete next[key];
+        else next[key] = value;
+        state.variantFilters = next;
+        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        break;
+      }
+      case "clear-variants": {
+        event.preventDefault();
+        state.variantFilters = {};
+        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
         break;
       }
       case "open-token": {

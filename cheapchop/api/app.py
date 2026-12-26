@@ -112,6 +112,7 @@ def _offer_json(offer: OfferView) -> dict[str, Any]:
         "confidence": _float(offer.confidence),
         "freshness_tier": offer.freshness_tier,
         "is_comparable": offer.is_comparable,
+        "variant": offer.variant,
     }
 
 
