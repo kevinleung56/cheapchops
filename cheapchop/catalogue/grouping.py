@@ -569,6 +569,15 @@ GENERIC_LEAVES: frozenset[str] = frozenset(
         "fresh fruits",
         "fresh vegetables",
         "fresh fruits & vegetables",
+        "apples pears and bananas",
+        "berries cherries and grapes",
+        "citrus fruit",
+        "tomatoes avocados capsicum and mushrooms",
+        "spinach lettuce greens and kale",
+        "onions potatoes and pumpkin",
+        "cucumber zuchinni and eggplant",
+        "broccoli cauliflower and cabbage",
+        "carrots and other root vegetables",
         "bakery",
         "multipacks",
         "canned food",
@@ -871,6 +880,7 @@ def _infer_category(category_path: str | None, tokens: set[str]) -> str:
             k in lowered
             for k in (
                 "fruit & vegetables",
+                "fruit and vegetables",
                 "fruits vegetables",
                 "fruit vegetables",
                 "fresh fruits",
