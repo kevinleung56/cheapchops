@@ -40,6 +40,15 @@ _UNIT_BASE = {
     "ml": (Decimal("0.001"), "L"),
     "l": (Decimal("1"), "L"),
     "each": (Decimal("1"), "each"),
+    # Produce/manual count labels occasionally leak through as non-standard
+    # units; treat them as a single countable pack rather than dropping the
+    # product out of grouping entirely.
+    "bunch": (Decimal("1"), "each"),
+    "bunches": (Decimal("1"), "each"),
+    "punnet": (Decimal("1"), "each"),
+    "punnets": (Decimal("1"), "each"),
+    "pack": (Decimal("1"), "each"),
+    "packs": (Decimal("1"), "each"),
 }
 
 # Longest phrases win. Keep flavor-like nouns (mango, strawberry, vanilla) out
@@ -51,6 +60,7 @@ _TYPE_PHRASES: tuple[tuple[str, ...], ...] = tuple(
             ("yogurt",),
             ("milk",),
             ("coconut", "cream"),
+            ("coconut",),
             ("cheese",),
             ("butter",),
             ("cream",),
@@ -202,6 +212,27 @@ _TYPE_PHRASES: tuple[tuple[str, ...], ...] = tuple(
             ("peanut",),
             ("dates",),
             ("olives",),
+            ("radishes",),
+            ("radish",),
+            ("sardines",),
+            ("sardine",),
+            ("mackerel",),
+            ("herring",),
+            ("anchovies",),
+            ("anchovy",),
+            ("pilchards",),
+            ("pilchard",),
+            ("frankfurts",),
+            ("frankfurt",),
+            ("turkey",),
+            ("mince",),
+            ("mirin",),
+            ("miso",),
+            ("ramen",),
+            ("risotto",),
+            ("crepes",),
+            ("crepe",),
+            ("broccolini",),
             ("chocolate",),
             ("chips",),
             ("pretzels",),
@@ -548,14 +579,14 @@ _CATEGORY_HINTS: tuple[tuple[str, set[str]], ...] = (
             "fish", "sausage", "sausages", "bacon", "ham", "turkey", "meat",
             "seafood", "mince", "steak", "deli", "meatball", "meatballs",
             "octopus", "squid", "calamari", "mussels", "oysters", "scallops",
-            "crab", "lobster", "kyiv", "kyivs",
+            "crab", "lobster", "kyiv", "kyivs", "frankfurt", "frankfurts",
         },
     ),
     (
         "pantry",
         {
             "rice", "pasta", "noodles", "oil", "sauce", "sauces", "cereal", "muesli",
-            "oats", "flour", "sugar", "honey", "jam", "spread", "beans", "chickpeas",
+            "oats", "flour", "honey", "jam", "spread", "beans", "chickpeas",
             "lentils", "stock", "gravy", "spice", "spices", "tea", "coffee",
             "chocolate", "chips", "biscuits", "cookies", "crackers", "nuts",
             "macadamias", "almonds", "dates", "tortillas", "soup", "dressing",
@@ -563,6 +594,8 @@ _CATEGORY_HINTS: tuple[tuple[str, set[str]], ...] = (
             "tinned", "snack", "snacks", "cereal", "baking", "cookie",
             "stock", "broth", "couscous", "capers", "seaweed", "paste",
             "energy", "beer", "lager", "sesame", "custard", "snaps",
+            "sardine", "sardines", "anchovy", "anchovies", "nori", "miso",
+            "mirin", "coconut", "vegemite", "marmite",
         },
     ),
     (
@@ -580,6 +613,11 @@ _CATEGORY_HINTS: tuple[tuple[str, set[str]], ...] = (
             "coriander", "chives", "chive", "dill", "rosemary", "thyme", "oregano",
             "sage", "tarragon", "herb", "herbs",
             "apricot", "apricots", "papaya", "papayas", "lychee", "lychees",
+            "radish", "radishes", "broccolini", "eschallot", "eschallots",
+            "eschalot", "echalote", "eshallot", "eshallots", "choy",
+            "beetroot", "fennel", "parsnip",
+            "parsnips", "turnip", "turnips", "sweet", "witlof", "endive",
+            "peas", "snow", "snap", "sprouts",
         },
     ),
 )
@@ -971,14 +1009,18 @@ LEAF_FAMILIES: dict[str, tuple[str, str]] = {
     "salt and pepper": ("seasoning", "Salt & Pepper"),
     "gravy and stocks": ("gravy", "Gravy & Stock"),
     "stocks gravy": ("gravy", "Gravy & Stock"),
-    "canned tuna": ("tuna", "Canned Tuna"),
-    "canned salmon and seafood": ("seafood", "Canned Seafood"),
+    "canned tuna": ("canned-seafood", "Canned Seafood"),
+    "canned salmon and seafood": ("canned-seafood", "Canned Seafood"),
     "canned tomatoes": ("canned-tomatoes", "Canned Tomatoes"),
     "canned beans and legumes": ("canned-beans", "Canned Beans & Legumes"),
     "baked beans and spaghetti": ("baked-beans", "Baked Beans & Spaghetti"),
     "canned vegetables": ("canned-vegetables", "Canned Vegetables"),
     "canned fruit": ("canned-fruit", "Canned Fruit"),
     "canned meat and meals": ("canned-meat", "Canned Meat & Meals"),
+    "canned fish": ("canned-seafood", "Canned Seafood"),
+    "canned seafood": ("canned-seafood", "Canned Seafood"),
+    "canned sardines": ("canned-seafood", "Canned Seafood"),
+    "canned salmon": ("canned-seafood", "Canned Seafood"),
     "canned soup": ("soup", "Soup"),
     "packet and instant soup": ("soup", "Soup"),
     "instant noodles, meals and side dishes": ("instant-noodles", "Instant Noodles & Meals"),
@@ -989,6 +1031,7 @@ LEAF_FAMILIES: dict[str, tuple[str, str]] = {
     "peanut butter": ("peanut-butter", "Peanut Butter"),
     "spreads": ("spread", "Spread"),
     "breakfast cereals": ("breakfast-cereal", "Breakfast Cereal"),
+    "cereals and muesli": ("breakfast-cereal", "Breakfast Cereal"),
     "muesli and oats": ("muesli", "Muesli & Oats"),
     "protein bars": ("protein-bars", "Protein Bars"),
     "cereal bars & nutritional snacks": ("snack-bars", "Snack Bars"),
@@ -1013,6 +1056,13 @@ LEAF_FAMILIES: dict[str, tuple[str, str]] = {
     "kombucha": ("kombucha", "Kombucha"),
     "meatballs": ("meatballs", "Meatballs"),
     "fries": ("fries", "Fries"),
+    "frozen potato": ("fries", "Fries"),
+    "frozen potatoes": ("fries", "Fries"),
+    "frozen chips": ("fries", "Fries"),
+    "frozen fries": ("fries", "Fries"),
+    "chips and wedges": ("fries", "Fries"),
+    "potato wedges": ("fries", "Fries"),
+    "wedges": ("fries", "Fries"),
     "mousse": ("mousse", "Mousse"),
     "mousses": ("mousse", "Mousse"),
     "pudding": ("pudding", "Pudding"),
@@ -1116,11 +1166,26 @@ _PRODUCE_ALIASES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("eggplants",), "eggplant", "Eggplant"),
     (("eggplant",), "eggplant", "Eggplant"),
     (("broccoli",), "broccoli", "Broccoli"),
+    (("broccolini",), "broccolini", "Broccolini"),
     (("cauliflower",), "cauliflower", "Cauliflower"),
+    (("radishes",), "radishes", "Radishes"),
+    (("radish",), "radishes", "Radishes"),
+    (("beetroot",), "beetroot", "Beetroot"),
+    (("fennel",), "fennel", "Fennel"),
+    (("parsnips",), "parsnips", "Parsnips"),
+    (("parsnip",), "parsnips", "Parsnips"),
+    (("turnips",), "turnips", "Turnips"),
+    (("turnip",), "turnips", "Turnips"),
+    (("witlof",), "witlof", "Witlof"),
+    (("endive",), "endive", "Endive"),
     (("carrots",), "carrots", "Carrots"),
     (("carrot",), "carrots", "Carrots"),
+    (("spring", "onions"), "onions", "Onions"),
+    (("spring", "onion"), "onions", "Onions"),
     (("onions",), "onions", "Onions"),
     (("onion",), "onions", "Onions"),
+    (("sweet", "potatoes"), "sweet-potatoes", "Sweet Potatoes"),
+    (("sweet", "potato"), "sweet-potatoes", "Sweet Potatoes"),
     (("potatoes",), "potatoes", "Potatoes"),
     (("potato",), "potatoes", "Potatoes"),
     (("pumpkins",), "pumpkin", "Pumpkin"),
@@ -1165,6 +1230,8 @@ _PRODUCE_ALIASES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("mushrooms",), "mushrooms", "Mushrooms"),
     (("mushroom",), "mushrooms", "Mushrooms"),
     (("celery",), "celery", "Celery"),
+    (("sugar", "snap", "peas"), "sugar-snap-peas", "Sugar Snap Peas"),
+    (("snow", "peas"), "snow-peas", "Snow Peas"),
     (("beans",), "beans", "Beans"),
     (("peas",), "peas", "Peas"),
     (("cherries",), "cherries", "Cherries"),
@@ -1180,10 +1247,16 @@ _PRODUCE_ALIASES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("coleslaw",), "coleslaw", "Coleslaw"),
     (("slaw",), "coleslaw", "Coleslaw"),
     (("stir fry",), "stir-fry-vegetables", "Stir-Fry Vegetables"),
-    (("snow peas",), "snow-peas", "Snow Peas"),
-    (("sugar snap peas",), "sugar-snap-peas", "Sugar Snap Peas"),
     (("shallots",), "shallots", "Shallots"),
     (("shallot",), "shallots", "Shallots"),
+    (("eschallots",), "shallots", "Shallots"),
+    (("eschallot",), "shallots", "Shallots"),
+    (("eschalots",), "shallots", "Shallots"),
+    (("eschalot",), "shallots", "Shallots"),
+    (("eshallots",), "shallots", "Shallots"),
+    (("eshallot",), "shallots", "Shallots"),
+    (("echalotes",), "shallots", "Shallots"),
+    (("echalote",), "shallots", "Shallots"),
     (("basil",), "basil", "Basil"),
     (("mint",), "mint", "Mint"),
     (("parsley",), "parsley", "Parsley"),
@@ -1198,6 +1271,14 @@ _PRODUCE_ALIASES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("tarragon",), "tarragon", "Tarragon"),
     (("herbs",), "fresh-herbs", "Fresh Herbs"),
     (("herb",), "fresh-herbs", "Fresh Herbs"),
+)
+
+# Some historical aliases were written as a single space-delimited string.
+# Normalise them into token tuples so multi-word produce aliases (dragon
+# fruit, pak choy, snow peas, ...) actually match product tokens.
+_PRODUCE_ALIASES = tuple(
+    (tuple(" ".join(phrase).split()), slug, display)
+    for phrase, slug, display in _PRODUCE_ALIASES
 )
 _GENERIC_CHEESE_GUARD = (
     "frozen",
@@ -1329,7 +1410,17 @@ _FAMILY_CATEGORY_OVERRIDES: dict[str, str] = {
     "dip": "pantry",
     "chicken-kyivs": "protein",
     "seafood": "protein",
+    "canned-seafood": "pantry",
     "tteokbokki": "pantry",
+    "sugar": "pantry",
+    "desiccated-coconut": "pantry",
+    "fried-shallots": "pantry",
+    "seasoning-powder": "pantry",
+    "biscuit-sticks": "pantry",
+    "waffle-cones": "pantry",
+    "yeast-spread": "pantry",
+    "crepes": "bakery",
+    "breakfast-cereal": "pantry",
 }
 
 _PASTA_TYPES = frozenset(
@@ -1889,6 +1980,30 @@ def semantic_spec(
         token for token in tokens if token in _FLAVOR_NON_TYPE_WORDS
     }
 
+    # 0) Mislabeled household/appliance products can appear under food
+    # aisles; trust the title product noun and keep them non-comparable.
+    if "frother" in tokens:
+        return finish(
+            "kitchen-appliance",
+            "Kitchen Appliance",
+            family_category="other",
+            confidence=LOW_CONFIDENCE,
+        )
+    if any(word in tokens for word in ("cleaner", "cleaners", "detergent", "bleach")):
+        if "toilet" in tokens:
+            return finish(
+                "toilet-cleaner",
+                "Toilet Cleaner",
+                family_category="other",
+                confidence=LOW_CONFIDENCE,
+            )
+        return finish(
+            "household-cleaner",
+            "Household Cleaner",
+            family_category="other",
+            confidence=LOW_CONFIDENCE,
+        )
+
     # 0a) Frozen desserts / ice cream beat brownie, biscuit, cream and
     # flavour head nouns ("Ice Cream Chocolate Fudge Brownie").
     frozen_leaf_cues = (
@@ -2086,6 +2201,246 @@ def semantic_spec(
             return finish("kimchi", "Kimchi", family_category="pantry")
         if "mochi" in tokens or type_tokens == "mochi":
             return finish("mochi", "Mochi", family_category="pantry")
+        if "mirin" in tokens and category != "protein" and not any(
+            word in tokens
+            for word in ("chicken", "beef", "pork", "lamb", "salmon", "fish", "glaze", "sauce", "marinade")
+        ):
+            return finish("mirin", "Mirin", family_category="pantry")
+        if "miso" in tokens and category != "protein" and not any(
+            word in tokens
+            for word in (
+                "chicken",
+                "beef",
+                "pork",
+                "lamb",
+                "salmon",
+                "fish",
+                "prawn",
+                "prawns",
+                "tofu",
+                "glaze",
+                "sauce",
+                "marinade",
+                "dressing",
+            )
+        ):
+            return finish("miso", "Miso", family_category="pantry")
+        if any(word in tokens for word in ("pocky", "pepero")) or (
+            bool(set(tokens) & {"biscuit", "biscuits"})
+            and bool(set(tokens) & {"stick", "sticks"})
+        ):
+            return finish(
+                "biscuit-sticks", "Biscuit Sticks", family_category="pantry"
+            )
+        if (
+            any(word in tokens for word in ("shallot", "shallots"))
+            and any(word in tokens for word in ("fried", "crispy", "roasted", "toasted"))
+            and category != "protein"
+            and not any(
+                word in tokens
+                for word in ("chicken", "beef", "pork", "lamb", "salmon", "fish", "soup", "sauce")
+            )
+        ):
+            return finish(
+                "fried-shallots", "Fried Shallots", family_category="pantry"
+            )
+        if any(word in tokens for word in ("waffle", "waffles")) and any(
+            word in tokens for word in ("cone", "cones")
+        ):
+            return finish(
+                "waffle-cones", "Waffle Cones", family_category="pantry"
+            )
+        if (
+            (any(word in tokens for word in ("vegemite", "marmite", "promite")) or (
+                "yeast" in tokens and "extract" in tokens
+            ))
+            and not any(
+                key in leaf or key in path_lower
+                for key in ("snack", "cracker", "biscuit", "chip", "crisp")
+            )
+            and "shapes" not in tokens
+        ):
+            return finish(
+                "yeast-spread", "Yeast Spread", family_category="pantry"
+            )
+        if (
+            "risotto" in tokens
+            and "rice" not in tokens
+            and not any(
+                word in tokens
+                for word in (
+                    "ball",
+                    "balls",
+                    "cake",
+                    "cakes",
+                    "chip",
+                    "chips",
+                    "crisp",
+                    "crisps",
+                    "cracker",
+                    "crackers",
+                )
+            )
+        ):
+            return finish("ready-meals", "Ready Meals", family_category="pantry")
+        if (
+            any(word in tokens for word in ("crepe", "crepes"))
+            and not any(word in tokens for word in ("mix", "cake", "cakes"))
+        ):
+            return finish("crepes", "Crepes", family_category="bakery")
+        if (
+            "powder" in tokens
+            and any(
+                word in tokens
+                for word in ("chicken", "beef", "stock", "bouillon", "seasoning")
+            )
+            and not any(
+                word in tokens
+                for word in (
+                    "protein",
+                    "baking",
+                    "custard",
+                    "milk",
+                    "drink",
+                    "shake",
+                    "cocoa",
+                    "chocolate",
+                )
+            )
+        ):
+            return finish(
+                "seasoning-powder",
+                "Seasoning Powder",
+                family_category="pantry",
+            )
+        if (
+            type_tokens == "sugar"
+            and category in ("pantry", "other")
+            and not any(
+                word in tokens
+                for word in (
+                    "free",
+                    "zero",
+                    "no",
+                    "reduced",
+                    "less",
+                    "diet",
+                    "lite",
+                    "light",
+                    "peas",
+                    "pea",
+                    "snap",
+                    "mint",
+                    "mints",
+                    "lolly",
+                    "lollies",
+                    "candy",
+                    "gummy",
+                    "chocolate",
+                    "biscuit",
+                    "biscuits",
+                    "cookie",
+                    "cookies",
+                    "cereal",
+                    "muesli",
+                    "bar",
+                    "bars",
+                    "soft",
+                    "drink",
+                    "drinks",
+                    "ale",
+                    "cola",
+                    "soda",
+                    "coffee",
+                    "tea",
+                )
+            )
+        ):
+            return finish(
+                "sugar", "Sugar & Sweeteners", family_category="pantry"
+            )
+        if (
+            type_tokens == "coconut"
+            and category != "produce"
+            and not any(
+                word in tokens
+                for word in (
+                    "oil",
+                    "milk",
+                    "cream",
+                    "water",
+                    "sugar",
+                    "flour",
+                    "vinegar",
+                    "sauce",
+                    "yoghurt",
+                    "yogurt",
+                    "ice",
+                    "chocolate",
+                    "bar",
+                    "bars",
+                    "drink",
+                    "drinks",
+                    "rough",
+                    "cake",
+                    "cakes",
+                    "biscuit",
+                    "biscuits",
+                    "cookie",
+                    "cookies",
+                    "macaroon",
+                    "macaroons",
+                )
+            )
+            and not any(
+                key in leaf or key in path_lower
+                for key in (
+                    "confection",
+                    "sweets",
+                    "chocolate",
+                    "snack",
+                    "bakery",
+                    "biscuit",
+                    "cracker",
+                    "cake",
+                )
+            )
+        ):
+            return finish(
+                "desiccated-coconut",
+                "Desiccated Coconut",
+                family_category="pantry",
+            )
+        if (
+            "power" in tokens
+            and "grain" in tokens
+            and not any(
+                word in tokens for word in ("bread", "breads", "loaf", "cracker", "crackers", "chips", "crisps")
+            )
+        ):
+            return finish(
+                "breakfast-cereal",
+                "Breakfast Cereal",
+                family_category="pantry",
+            )
+        if (
+            "yopro" in brand_tokens
+            or "yopro" in raw_tokens
+            or (category == "dairy" and "perform" in tokens)
+        ):
+            if flavors_sorted:
+                return finish(
+                    "flavoured-yoghurt",
+                    "Flavoured Yoghurt",
+                    family_category="dairy",
+                    style="flavoured",
+                )
+            return finish(
+                "natural-yoghurt",
+                "Natural Yoghurt",
+                family_category="dairy",
+                style="natural",
+            )
 
     # 0) Soups and stir-fry mixes take precedence over pasta/noodle/fry tokens.
     if not non_food_path and ("soup" in tokens or type_tokens == "soup"):
@@ -2142,7 +2497,9 @@ def semantic_spec(
             and not any(word in tokens for word in ("pea", "peas"))
         ):
             return finish("sesame-snaps", "Sesame Snaps", family_category="pantry")
-        if "seaweed" in tokens and not any(
+        if any(
+            word in tokens for word in ("seaweed", "nori", "kombu", "wakame")
+        ) and not any(
             word in tokens
             for word in (
                 "cracker",
@@ -2377,9 +2734,25 @@ def semantic_spec(
             or any(word in tokens for word in _PASTA_TYPES)
         ):
             return finish("pasta", "Pasta", family_category="pantry")
-        if ("noodle" in tokens or "noodles" in tokens) and "soup" not in tokens:
+        if (
+            "noodle" in tokens
+            or "noodles" in tokens
+            or "ramen" in tokens
+        ) and "soup" not in tokens:
             if "sauce" in leaf:
                 pass
+            elif "ramen" in tokens:
+                fresh_ramen = (
+                    any(key in leaf or key in path_lower for key in ("fresh", "chilled"))
+                    and not any(word in tokens for word in ("instant", "cup", "bowl"))
+                )
+                if fresh_ramen:
+                    return finish("noodles", "Noodles", family_category="pantry")
+                return finish(
+                    "instant-noodles",
+                    "Instant Noodles & Meals",
+                    family_category="pantry",
+                )
             elif (
                 any(word in tokens for word in ("bowl", "bowls", "cup", "cups", "instant"))
                 or any(key in leaf for key in ("instant", "bowl", "cup"))
@@ -2391,12 +2764,40 @@ def semantic_spec(
                 return finish("noodles", "Noodles", family_category="pantry")
 
     # 1d) Hot potato fries / wedges; protein-based fries stay protein.
-    if (
-        not non_food_path
-        and (type_tokens == "fries" or "fries" in tokens)
-        and not any(word in tokens for word in _FRIES_PROTEIN_TOKENS)
+    if not non_food_path and not any(
+        word in tokens for word in _FRIES_PROTEIN_TOKENS
     ):
-        return finish("fries", "Fries", family_category="pantry")
+        frozen_potato_leaf = (
+            "frozen" in path_lower
+            and any(
+                key in leaf
+                for key in ("chip", "chips", "fries", "fry", "wedges", "potato")
+            )
+        ) or any(
+            key in leaf
+            for key in (
+                "frozen potato",
+                "chips and wedges",
+                "potato wedges",
+                "wedges",
+            )
+        )
+        lattice_cue = "lattice" in tokens and (
+            "frozen" in path_lower
+            or any(
+                key in leaf or key in path_lower
+                for key in ("chip", "chips", "fries", "wedges", "potato")
+            )
+            or bool(set(tokens) & {"chips", "fries", "wedges", "potato"})
+            or (
+                {"birds", "eye"} <= set(tokens)
+                or {"birds", "eye"} <= set(brand_tokens)
+                or "birdseye" in raw_tokens
+                or "birdseye" in brand_tokens
+            )
+        )
+        if type_tokens == "fries" or "fries" in tokens or frozen_potato_leaf or lattice_cue:
+            return finish("fries", "Fries", family_category="pantry")
 
     # 2) Yoghurt families: Greek / Natural / Flavoured; flavor is a variant.
     if "yoghurt" in tokens or "yogurt" in tokens:
@@ -2415,8 +2816,23 @@ def semantic_spec(
     if not non_food_path:
         if "snacking cheese" in leaf:
             return finish("cheese-snack", "Cheese Snack", family_category="dairy", form="snack")
-        cheese_guard = any(
-            key in leaf or key in lower_title for key in _GENERIC_CHEESE_GUARD
+        pizza_cheese_product = (
+            "pizza" in tokens
+            and "cheese" in tokens
+            and category == "dairy"
+            and any(
+                word in tokens
+                for word in ("shredded", "shred", "grated", "grate")
+            )
+        )
+        cheese_guard = (
+            any(key in leaf or key in lower_title for key in _GENERIC_CHEESE_GUARD)
+            and "pizza" not in tokens
+            or (
+                "pizza" in tokens
+                and not pizza_cheese_product
+                and any(key in leaf or key in lower_title for key in _GENERIC_CHEESE_GUARD)
+            )
         ) and not ("cream cheese" in lower_title and "spread" in leaf)
         cheese_variety = next(
             (
@@ -2933,6 +3349,9 @@ def semantic_spec(
             ("soft" in tokens and "drink" in tokens)
             or any(word in tokens for word in ("cola", "soda", "lemonade"))
             or ("ginger" in tokens and "ale" in tokens)
+            or "jarritos" in tokens
+            or "jarritos" in brand_tokens
+            or "jarritos" in raw_tokens
         )
         snack_aisle_guard = any(
             key in leaf
@@ -3221,6 +3640,8 @@ def semantic_spec(
                     "noodles",
                     "pancake",
                     "pancakes",
+                    "granola",
+                    "porridge",
                 )
             )
             and (
@@ -3241,6 +3662,7 @@ def semantic_spec(
                     category in ("other", "pantry")
                     and any(key in leaf for key in ("sports", "nutrition", "protein", "health"))
                 )
+                or type_tokens is None
             )
         ):
             return finish("protein-powder", "Protein Powder", family_category="pantry")
@@ -3263,6 +3685,88 @@ def semantic_spec(
             and not processed_produce_tokens
         ):
             return finish("shallots", "Shallots", family_category="produce")
+        canned_title_context = not non_food_path and (
+            "canned" in path_lower
+            or "tinned" in path_lower
+            or "canned" in tokens
+            or "tinned" in tokens
+        )
+        if canned_title_context and not any(
+            word in tokens for word in ("soup", "sauce")
+        ):
+            if any(
+                word in tokens
+                for word in (
+                    "tuna",
+                    "salmon",
+                    "sardine",
+                    "sardines",
+                    "mackerel",
+                    "herring",
+                    "anchovy",
+                    "anchovies",
+                    "pilchard",
+                    "pilchards",
+                    "fish",
+                    "seafood",
+                    "prawn",
+                    "prawns",
+                    "crab",
+                    "oyster",
+                    "oysters",
+                    "mussel",
+                    "mussels",
+                    "squid",
+                    "calamari",
+                )
+            ):
+                return finish(
+                    "canned-seafood", "Canned Seafood", family_category="pantry"
+                )
+            if any(
+                word in tokens
+                for word in (
+                    "chicken",
+                    "beef",
+                    "pork",
+                    "ham",
+                    "spam",
+                    "luncheon",
+                    "meat",
+                    "meatball",
+                    "meatballs",
+                    "sausage",
+                    "sausages",
+                    "frankfurt",
+                    "frankfurts",
+                    "turkey",
+                )
+            ):
+                return finish(
+                    "canned-meat", "Canned Meat & Meals", family_category="pantry"
+                )
+        if any(
+            word in tokens
+            for word in (
+                "sardines",
+                "sardine",
+                "anchovy",
+                "anchovies",
+                "pilchards",
+                "pilchard",
+                "mackerel",
+                "herring",
+            )
+        ) and (
+            category in ("pantry", "other")
+            or any(
+                word in tokens
+                for word in ("springwater", "spring", "brine", "canned", "tinned", "smoked")
+            )
+        ):
+            return finish(
+                "canned-seafood", "Canned Seafood", family_category="pantry"
+            )
         if category == "produce":
             for phrase, slug, display in _PRODUCE_ALIASES:
                 if slug in ("shallots", "asparagus") and (
@@ -3271,6 +3775,42 @@ def semantic_spec(
                     continue
                 if _remove_phrase_tokens(tokens, phrase)[1]:
                     return finish(slug, display, family_category="produce")
+        if category == "protein":
+            if "sausage" in tokens or "sausages" in tokens:
+                return finish("sausages", "Sausages", family_category="protein")
+            if any(
+                word in tokens for word in ("frankfurt", "frankfurts")
+            ):
+                return finish(
+                    "frankfurts", "Frankfurts", family_category="protein"
+                )
+            if "mince" in tokens:
+                return finish("mince", "Mince", family_category="protein")
+            protein_head = next(
+                (
+                    word
+                    for word in (
+                        "salmon",
+                        "tuna",
+                        "chicken",
+                        "beef",
+                        "pork",
+                        "lamb",
+                        "bacon",
+                        "ham",
+                        "turkey",
+                        "fish",
+                    )
+                    if word in tokens
+                ),
+                None,
+            )
+            if protein_head is not None:
+                return finish(
+                    protein_head,
+                    protein_head.title(),
+                    family_category="protein",
+                )
         if (
             any(
                 word in tokens
@@ -3289,6 +3829,12 @@ def semantic_spec(
                     "crab",
                     "lobster",
                     "seafood",
+                    "sardine",
+                    "sardines",
+                    "mackerel",
+                    "herring",
+                    "anchovy",
+                    "anchovies",
                 )
             )
             and not any(
@@ -3387,6 +3933,17 @@ def semantic_spec(
             and not any(key in leaf for key in ("capsule", "capsules", "beans", "ground"))
         ):
             return finish("coffee-mix", "Coffee Mix", family_category="pantry")
+        if (
+            "lazzio" in brand_tokens
+            or "lazzio" in raw_tokens
+            or (
+                "luxe" in tokens
+                and "reserve" in tokens
+                and "tea" not in tokens
+                and "chocolate" not in tokens
+            )
+        ):
+            return finish("coffee", "Coffee", family_category="pantry")
         if "coffee" in leaf and "instant coffee" in leaf:
             return finish("instant-coffee", "Instant Coffee")
         if "coffee capsules" in leaf:
@@ -3938,6 +4495,7 @@ class _GroupBuilder:
         slug = base_slug
         name = spec.name
         group = self._lookup_slug(base_slug)
+        packaged_food = spec.category not in ("produce", "other")
         if group is not None and group.default_unit != spec.default_unit:
             non_comparable = (
                 spec.category == "other"
@@ -3945,21 +4503,38 @@ class _GroupBuilder:
             )
             if non_comparable:
                 return None
-            unit_slug = f"{base_slug}-{spec.default_unit.lower()}"
-            unit_group = self._lookup_slug(unit_slug)
-            name = f"{spec.name} ({spec.default_unit})"
-            if unit_group is not None and unit_group.default_unit == spec.default_unit:
-                group = unit_group
-                slug = unit_slug
-                name = unit_group.name
-            else:
-                group = None
-                slug = unit_slug
-                if unit_group is not None:
-                    suffix = 2
-                    while self._lookup_slug(f"{slug}-{suffix}") is not None:
-                        suffix += 1
-                    slug = f"{slug}-{suffix}"
+            # Generic "each" count packs for packaged food should not create a
+            # second "-each" family beside the real measured family. Keep them
+            # on the base group (they remain similar-only unless units match),
+            # and when the base group itself is a generic "each" group, let the
+            # first measured offer establish the family's canonical unit.
+            keep_base_group = False
+            if packaged_food:
+                if spec.default_unit == "each" and group.default_unit in ("kg", "L"):
+                    keep_base_group = True
+                elif (
+                    spec.default_unit in ("kg", "L")
+                    and group.default_unit == "each"
+                    and group.source == "auto"
+                    and group.category == spec.category
+                ):
+                    keep_base_group = True
+            if not keep_base_group:
+                unit_slug = f"{base_slug}-{spec.default_unit.lower()}"
+                unit_group = self._lookup_slug(unit_slug)
+                name = f"{spec.name} ({spec.default_unit})"
+                if unit_group is not None and unit_group.default_unit == spec.default_unit:
+                    group = unit_group
+                    slug = unit_slug
+                    name = unit_group.name
+                else:
+                    group = None
+                    slug = unit_slug
+                    if unit_group is not None:
+                        suffix = 2
+                        while self._lookup_slug(f"{slug}-{suffix}") is not None:
+                            suffix += 1
+                        slug = f"{slug}-{suffix}"
         if group is None:
             group = ProductGroup(
                 slug=slug,
@@ -3993,8 +4568,14 @@ class _GroupBuilder:
                 group.search_terms = merged
                 changed = True
         if group.default_unit != spec.default_unit:
-            group.default_unit = spec.default_unit
-            changed = True
+            downgrade_guard = (
+                packaged_food
+                and spec.default_unit == "each"
+                and group.default_unit in ("kg", "L")
+            )
+            if not downgrade_guard:
+                group.default_unit = spec.default_unit
+                changed = True
         if not group.active:
             group.active = True
             changed = True

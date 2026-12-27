@@ -2298,3 +2298,215 @@ def test_round3_token_anywhere_words_do_not_override_head_type():
         pack_unit="g",
     )
     assert sesame_peas is None or sesame_peas.slug != "sesame-snaps"
+
+
+def test_round4_expanded_families_cover_remaining_food_gaps():
+    cases = [
+        ("Eschallot Bunch", "Fruits Vegetables > Fresh Vegetables", 1, "each", "shallots", "produce"),
+        ("Snacking Radish", "Fruits Vegetables > Fresh Vegetables", 1, "each", "radishes", "produce"),
+        ("Pak Choy Each", "Fruits Vegetables > Fresh Vegetables", 1, "each", "pak-choy", "produce"),
+        ("Dragon Fruit Each", "Fruits Vegetables > Fresh Fruits", 1, "each", "dragon-fruit", "produce"),
+        ("Broccolini Bunch", "Fruits Vegetables > Fresh Vegetables", 1, "each", "broccolini", "produce"),
+        ("Snow Peas 200g", "Fruits Vegetables > Fresh Vegetables", 200, "g", "snow-peas", "produce"),
+        ("Sugar Snap Peas 200g", "Other", 200, "g", "sugar-snap-peas", "produce"),
+        ("Turkey Mince 500g", "Meat Seafood", 500, "g", "mince", "protein"),
+        ("Cocktail Frankfurts 400g", "Meat Seafood", 400, "g", "frankfurts", "protein"),
+        ("Sardines in Springwater 125g", "Pantry > Canned Food", 125, "g", "canned-seafood", "pantry"),
+        ("Sardines in Springwater 125g", "Other", 125, "g", "canned-seafood", "pantry"),
+        ("Canned Tuna 425g", "Pantry > Canned Food > Canned Tuna", 425, "g", "canned-seafood", "pantry"),
+        ("Shredded Chicken Breast Smoke Flavoured 85g", "Pantry > Canned Food", 85, "g", "canned-meat", "pantry"),
+        ("Obento Mirin Seasoning", "Pantry > Asian and Thai", 1, "each", "mirin", "pantry"),
+        ("Dragon & Phoenix Fried Shallots", "Pantry > Asian and Thai", 100, "g", "fried-shallots", "pantry"),
+        ("Pandaroo Palm Sugar", "Pantry > Asian and Thai", 500, "g", "sugar", "pantry"),
+        ("Jarritos Lime", "Drinks > Lifestyle Beverages", 370, "ml", "soft-drink", "pantry"),
+        ("Spiral Foods White Instant Miso", "Pantry > Asian and Thai", 250, "g", "miso", "pantry"),
+        ("Pandaroo Yaki Nori for Sushi", "Pantry > Asian and Thai", 28, "g", "seaweed", "pantry"),
+        ("Samyang Buldak Original Spicy Ramen", "Pantry > Asian and Thai", 140, "g", "instant-noodles", "pantry"),
+        ("Glico Pocky Strawberry Value Pack", "Pantry > Asian and Thai", 1, "each", "biscuit-sticks", "pantry"),
+        ("Knorr Chicken Powder", "Pantry > Asian and Thai", 100, "g", "seasoning-powder", "pantry"),
+        ("Shredded Coconut 375g", "Pantry", 375, "g", "desiccated-coconut", "pantry"),
+        ("Waffle Cones 12 Pack 170g", "Pantry", 170, "g", "waffle-cones", "pantry"),
+        ("Tomato Herb Risotto 170g", "Pantry", 170, "g", "ready-meals", "pantry"),
+        ("Vegemite 370g", "Pantry", 370, "g", "yeast-spread", "pantry"),
+        ("Power Grain 560g", "Pantry", 560, "g", "breakfast-cereal", "pantry"),
+        ("Luxe Reserve Guatemala 500g", "Pantry", 500, "g", "coffee", "pantry"),
+        ("Sweet Crepes 8 Pack 480g", "Pantry", 480, "g", "crepes", "bakery"),
+        ("Birds Eye Golden Crunch Lattice 750g", "Frozen > Frozen Potato", 750, "g", "fries", "pantry"),
+        ("Birds Eye Golden Crunch Lattice 750g", "Frozen", 750, "g", "fries", "pantry"),
+        ("Pizza Shredded Cheese 500g", "Dairy, Eggs & Fridge > Cheese > Shredded Cheese", 500, "g", "cheese", "dairy"),
+        ("Perform Mixed Berry 175g", "Dairy, Eggs & Fridge", 175, "g", "flavoured-yoghurt", "dairy"),
+        ("Elite Protein Roasted Banana 175g", "Drinks > Lifestyle Beverages", 175, "g", "protein-powder", "pantry"),
+        ("Elite Protein Roasted Banana 175g", "Other", 175, "g", "protein-powder", "pantry"),
+        ("Perkii Priobiotic Strawberry And Watermelon", "Drinks > Lifestyle Beverages", 330, "ml", "probiotic-drink", "pantry"),
+        ("Remedy Shots Immune+", "Drinks > Lifestyle Beverages", 60, "ml", "health-shot", "pantry"),
+        ("Ryde Shot Relax", "Drinks > Lifestyle Beverages", 60, "ml", "health-shot", "pantry"),
+    ]
+    for name, path, qty, unit, expected_slug, expected_category in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec.slug)
+        assert spec.category == expected_category, (name, spec.category)
+        assert spec.confidence >= Decimal("0.75"), (name, spec.confidence)
+
+
+def test_round4_produce_aliases_and_count_units():
+    bunch = semantic_spec(
+        name="Eschallot Bunch",
+        category_path="Fruits Vegetables > Fresh Vegetables",
+        pack_quantity=1,
+        pack_unit="bunch",
+    )
+    dragon = semantic_spec(
+        name="Dragon Fruit Each",
+        category_path="Other",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    pak_choy = semantic_spec(
+        name="Pak Choy Each",
+        category_path="Other",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    eps = semantic_spec(
+        name="Eshallot Bunch",
+        category_path="Fruits Vegetables > Fresh Vegetables",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    assert bunch and bunch.slug == "shallots" and bunch.category == "produce"
+    assert bunch.default_unit == "each"
+    assert eps and eps.slug == "shallots"
+    assert dragon and dragon.slug == "dragon-fruit" and dragon.category == "produce"
+    assert pak_choy and pak_choy.slug == "pak-choy" and pak_choy.category == "produce"
+
+
+def test_round4_mislabeled_non_food_products_are_not_comparable_food():
+    frother = semantic_spec(
+        name="Milk Frother",
+        category_path="Pantry",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    cleaner = semantic_spec(
+        name="Power Active Toilet Cleaner",
+        category_path="Pantry",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    assert frother and frother.slug == "kitchen-appliance"
+    assert frother.category == "other"
+    assert frother.confidence < Decimal("0.75")
+    assert cleaner and cleaner.slug == "toilet-cleaner"
+    assert cleaner.category == "other"
+    assert cleaner.confidence < Decimal("0.75")
+
+
+def test_round4_guardrails_avoid_false_merges_from_new_aliases():
+    cases = [
+        ("Coconut Rough 200g", "Pantry > Confectionery > Chocolate", 200, "g", "chocolate", "pantry"),
+        ("Coconut Oil 500ml", "Pantry > Oils & Vinegars", 500, "ml", "cooking-oil", "pantry"),
+        ("Coconut Milk 1L", "Dairy, Eggs & Fridge > Milk", 1, "L", "coconut-milk", "dairy"),
+        ("Coconut Sugar 250g", "Pantry > Baking", 250, "g", "sugar", "pantry"),
+        ("Vegemite Shapes 175g", "Pantry > Snacks > Crackers", 175, "g", "crackers", "pantry"),
+        ("Miso Glazed Salmon 350g", "Meat & Seafood > Seafood", 350, "g", "salmon", "protein"),
+        ("Mirin Chicken 350g", "Pantry > Ready Meals", 350, "g", "ready-meals", "pantry"),
+        ("Power Grain Bread 650g", "Bakery", 650, "g", "bread", "bakery"),
+        ("Crepe Cake 500g", "Bakery", 500, "g", "cake", "bakery"),
+        ("Luxe Reserve Tea 100g", "Pantry > Tea", 100, "g", "tea", "pantry"),
+        ("Canned Chicken Soup 420g", "Pantry > Canned Food", 420, "g", "soup", "pantry"),
+    ]
+    for name, path, qty, unit, expected_slug, expected_category in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec.slug)
+        assert spec.category == expected_category, (name, spec.category)
+
+    perform_brand = semantic_spec(
+        name="Perform Mixed Berry 175g",
+        brand="YoPRO",
+        category_path="Other",
+        pack_quantity=175,
+        pack_unit="g",
+    )
+    lattice_brand = semantic_spec(
+        name="Golden Crunch Lattice 750g",
+        brand="Birds Eye",
+        category_path="Other",
+        pack_quantity=750,
+        pack_unit="g",
+    )
+    assert perform_brand and perform_brand.slug == "flavoured-yoghurt"
+    assert perform_brand.category == "dairy"
+    assert lattice_brand and lattice_brand.slug == "fries"
+    assert lattice_brand.category == "pantry"
+
+
+def test_round4_packaged_each_packs_do_not_create_unit_suffix_variants(session):
+    from sqlalchemy import select
+
+    from cheapchop.models import ProductGroup
+
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="pocky-each",
+        name="Glico Pocky Strawberry Value Pack",
+        price_cents=350,
+        pack_quantity=1,
+        pack_unit="each",
+        category_path="Pantry > Asian and Thai",
+    )
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="pocky-g",
+        name="Glico Pocky Strawberry 47g",
+        price_cents=300,
+        pack_quantity=47,
+        pack_unit="g",
+        category_path="Pantry > Asian and Thai",
+    )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="coconut-g",
+        name="Shredded Coconut 375g",
+        price_cents=450,
+        pack_quantity=375,
+        pack_unit="g",
+        category_path="Pantry",
+    )
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="coconut-each",
+        name="Shredded Coconut",
+        price_cents=400,
+        pack_quantity=1,
+        pack_unit="each",
+        category_path="Pantry",
+    )
+    rebuild_groups(session)
+    session.commit()
+    for family in ("biscuit-sticks", "desiccated-coconut"):
+        groups = session.scalars(
+            select(ProductGroup)
+            .where(
+                ProductGroup.active.is_(True),
+                ProductGroup.slug.like(f"{family}%"),
+            )
+            .order_by(ProductGroup.slug)
+        ).all()
+        assert [group.slug for group in groups] == [family], family
+        assert groups[0].default_unit == "kg", family
