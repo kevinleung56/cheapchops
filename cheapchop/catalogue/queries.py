@@ -1280,82 +1280,6 @@ def _group_prices_for(
     )[group.id]
 
 
-def _group_member_match(pattern: str) -> Any:
-    return (
-        select(ProductGroupMembership.id)
-        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
-        .where(
-            ProductGroupMembership.group_id == ProductGroup.id,
-            ProductGroupMembership.active.is_(True),
-            RetailerSku.active.is_(True),
-            or_(
-                RetailerSku.name.ilike(pattern),
-                RetailerSku.brand.ilike(pattern),
-                RetailerSku.size_text.ilike(pattern),
-            ),
-        )
-        .correlate(ProductGroup)
-        .exists()
-    )
-
-
-def _group_member_match_count(pattern: str) -> Any:
-    return (
-        select(func.count())
-        .select_from(ProductGroupMembership)
-        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
-        .where(
-            ProductGroupMembership.group_id == ProductGroup.id,
-            ProductGroupMembership.active.is_(True),
-            RetailerSku.active.is_(True),
-            or_(
-                RetailerSku.name.ilike(pattern),
-                RetailerSku.brand.ilike(pattern),
-                RetailerSku.size_text.ilike(pattern),
-            ),
-        )
-        .correlate(ProductGroup)
-        .scalar_subquery()
-    )
-
-
-def _group_member_count() -> Any:
-    return (
-        select(func.count())
-        .select_from(ProductGroupMembership)
-        .where(
-            ProductGroupMembership.group_id == ProductGroup.id,
-            ProductGroupMembership.active.is_(True),
-            ProductGroupMembership.base_quantity.is_not(None),
-        )
-        .correlate(ProductGroup)
-        .scalar_subquery()
-    )
-
-
-def _group_comparable_count() -> Any:
-    return (
-        select(func.count())
-        .select_from(ProductGroupMembership)
-        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
-        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
-        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
-        .join(Location, Location.id == CurrentPrice.location_id)
-        .where(
-            ProductGroupMembership.group_id == ProductGroup.id,
-            ProductGroupMembership.active.is_(True),
-            ProductGroupMembership.base_quantity.is_not(None),
-            ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
-            ProductGroupMembership.base_unit == ProductGroup.default_unit,
-            RetailerSku.active.is_(True),
-            Retailer.active.is_(True),
-            Location.is_default.is_(True),
-        )
-        .correlate(ProductGroup)
-        .scalar_subquery()
-    )
-
-
 def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalogueScope:
     """Load visible/searchable active groups once for a catalogue request.
 
@@ -1366,78 +1290,133 @@ def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalog
     included, ranked after comparable groups.
     """
     needle = q.strip() if q else ""
-    inner_columns = [
-        ProductGroup.id.label("id"),
-        ProductGroup.slug.label("slug"),
-        ProductGroup.name.label("name"),
-        ProductGroup.category.label("category"),
-        ProductGroup.default_unit.label("default_unit"),
-        ProductGroup.search_terms.label("search_terms"),
-        ProductGroup.source.label("source"),
-        ProductGroup.active.label("active"),
-        ProductGroup.attributes.label("attributes"),
-        _group_member_count().label("member_count"),
-        _group_comparable_count().label("comparable_offer_count"),
-    ]
-    if needle:
-        pattern = f"%{needle}%"
-        member_match = _group_member_match(pattern)
-        inner_columns.extend(
-            [
-                _group_member_match_count(pattern).label("member_match_count"),
-                case(
-                    (
-                        or_(
-                            ProductGroup.name.ilike(f"{needle}%"),
-                            ProductGroup.slug.ilike(f"{needle}%"),
-                        ),
-                        0,
-                    ),
-                    (ProductGroup.name.ilike(pattern), 1),
-                    (ProductGroup.slug.ilike(pattern), 2),
-                    (cast(ProductGroup.search_terms, Text).ilike(pattern), 3),
-                    (member_match, 4),
-                    else_=5,
-                ).label("match_tier"),
-            ]
+    member_counts = (
+        select(
+            ProductGroupMembership.group_id.label("group_id"),
+            func.count().label("member_count"),
         )
-    inner = (
-        select(*inner_columns)
-        .where(ProductGroup.active.is_(True))
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+        )
+        .group_by(ProductGroupMembership.group_id)
         .subquery()
     )
-    conditions = []
-    if needle:
-        conditions.extend(
-            [
-                or_(
-                    inner.c.source == "curated",
-                    inner.c.member_count >= 2,
-                ),
-                inner.c.match_tier <= 4,
-            ]
+    comparable_counts = (
+        select(
+            ProductGroupMembership.group_id.label("group_id"),
+            func.count().label("comparable_offer_count"),
         )
-    else:
-        conditions.append(
-            or_(
-                inner.c.source == "curated",
-                and_(
-                    inner.c.member_count >= 2,
-                    inner.c.comparable_offer_count >= 1,
+        .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
+        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+        .join(Location, Location.id == CurrentPrice.location_id)
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+            ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
+            ProductGroupMembership.base_unit == ProductGroup.default_unit,
+            ProductGroup.active.is_(True),
+            RetailerSku.active.is_(True),
+            Retailer.active.is_(True),
+            Location.is_default.is_(True),
+        )
+        .group_by(ProductGroupMembership.group_id)
+        .subquery()
+    )
+    columns = [
+        *_GROUP_COLUMNS,
+        func.coalesce(member_counts.c.member_count, 0).label("member_count"),
+        func.coalesce(
+            comparable_counts.c.comparable_offer_count, 0
+        ).label("comparable_offer_count"),
+    ]
+    stmt = (
+        select(*columns)
+        .outerjoin(member_counts, member_counts.c.group_id == ProductGroup.id)
+        .outerjoin(comparable_counts, comparable_counts.c.group_id == ProductGroup.id)
+        .where(ProductGroup.active.is_(True))
+    )
+    if needle:
+        pattern = f"%{needle}%"
+        member_match_counts = (
+            select(
+                ProductGroupMembership.group_id.label("group_id"),
+                func.count().label("member_match_count"),
+            )
+            .join(
+                RetailerSku,
+                ProductGroupMembership.retailer_sku_id == RetailerSku.id,
+            )
+            .where(
+                ProductGroupMembership.active.is_(True),
+                RetailerSku.active.is_(True),
+                or_(
+                    RetailerSku.name.ilike(pattern),
+                    RetailerSku.brand.ilike(pattern),
+                    RetailerSku.size_text.ilike(pattern),
                 ),
             )
+            .group_by(ProductGroupMembership.group_id)
+            .subquery()
         )
-    rows_raw = session.execute(select(inner).where(*conditions)).all()
+        stmt = stmt.add_columns(
+            func.coalesce(
+                member_match_counts.c.member_match_count, 0
+            ).label("member_match_count")
+        ).outerjoin(
+            member_match_counts,
+            member_match_counts.c.group_id == ProductGroup.id,
+        )
+
+    rows_raw = session.execute(stmt).all()
+    needle_lower = needle.lower()
     scope_rows: list[GroupScopeRow] = []
     for row in rows_raw:
         base = row[: len(_GROUP_COLUMNS)]
         member_count = int(row[len(_GROUP_COLUMNS)] or 0)
         comparable_count = int(row[len(_GROUP_COLUMNS) + 1] or 0)
-        member_match_count = int(row[len(_GROUP_COLUMNS) + 2] or 0) if needle else 0
-        match_tier = int(row[len(_GROUP_COLUMNS) + 3] or 0) if needle else 0
+        member_match_count = (
+            int(row[len(_GROUP_COLUMNS) + 2] or 0) if needle else 0
+        )
+        group = _group_row(base)
+        if needle:
+            if not (group.source == "curated" or member_count >= 2):
+                continue
+            name_lower = (group.name or "").lower()
+            slug_lower = (group.slug or "").lower()
+            search_text = " ".join(
+                [
+                    name_lower,
+                    slug_lower,
+                    *(str(term).lower() for term in (group.search_terms or [])),
+                ]
+            )
+            if name_lower.startswith(needle_lower) or slug_lower.startswith(
+                needle_lower
+            ):
+                match_tier = 0
+            elif needle_lower in name_lower:
+                match_tier = 1
+            elif needle_lower in slug_lower:
+                match_tier = 2
+            elif needle_lower in search_text:
+                match_tier = 3
+            elif member_match_count > 0:
+                match_tier = 4
+            else:
+                continue
+        else:
+            if not (
+                group.source == "curated"
+                or (member_count >= 2 and comparable_count >= 1)
+            ):
+                continue
+            match_tier = 0
         scope_rows.append(
             GroupScopeRow(
-                group=_group_row(base),
+                group=group,
                 member_count=member_count,
                 comparable_offer_count=comparable_count,
                 member_match_count=member_match_count,
