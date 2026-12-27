@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Sequence
+from typing import Any, Sequence
 from uuid import UUID
 
 from sqlalchemy import and_, case, func, or_, select, tuple_
@@ -122,6 +122,7 @@ class GroupView:
     similar_count: int = 0
     comparable: bool = False
     cheapest: OfferView | None = None
+    unit_variants: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -961,6 +962,7 @@ class GroupScopeRow:
     comparable_offer_count: int
     member_match_count: int = 0
     match_tier: int = 0
+    unit_variants: tuple["GroupScopeRow", ...] = ()
 
     @property
     def is_default_listed(self) -> bool:
@@ -975,6 +977,91 @@ class GroupCatalogueScope:
 
     needle: str
     rows: tuple[GroupScopeRow, ...]
+    collapse_units: bool = False
+
+
+_UNIT_SUFFIX_RE = re.compile(r"^(.+) \((kg|L|each)\)$")
+_UNIT_ORDER = {"kg": 0, "L": 1, "each": 2}
+
+
+def _unit_suffix(name: str) -> str | None:
+    match = _UNIT_SUFFIX_RE.match(name or "")
+    return match.group(2) if match else None
+
+
+def unit_family_base_name(name: str) -> str:
+    """Return the unit-agnostic family name for a group name."""
+    match = _UNIT_SUFFIX_RE.match(name or "")
+    if match:
+        return match.group(1).strip()
+    return name or ""
+
+
+def unit_family_key(category: str, name: str) -> tuple[str, str]:
+    """Family identity: same category and unit-agnostic base name."""
+    return (category, unit_family_base_name(name).lower())
+
+
+def _unit_variant_dict(row: GroupScopeRow) -> dict[str, Any]:
+    return {
+        "slug": row.group.slug,
+        "name": row.group.name,
+        "default_unit": row.group.default_unit,
+        "comparable_offer_count": row.comparable_offer_count,
+        "member_count": row.member_count,
+    }
+
+
+def _unit_representative_sort_key(row: GroupScopeRow) -> tuple:
+    return (
+        0 if _unit_suffix(row.group.name) is None else 1,
+        -row.comparable_offer_count,
+        -row.member_count,
+        row.group.slug,
+    )
+
+
+def _unit_variant_sort_key(row: GroupScopeRow, representative_id: UUID) -> tuple:
+    suffix = _unit_suffix(row.group.name)
+    unit_rank = _UNIT_ORDER.get(suffix or row.group.default_unit, 99)
+    return (
+        0 if row.group.id == representative_id else 1,
+        -row.comparable_offer_count,
+        unit_rank,
+        row.group.slug,
+    )
+
+
+def _collapse_unit_families(rows: list[GroupScopeRow]) -> list[GroupScopeRow]:
+    families: dict[tuple[str, str], list[GroupScopeRow]] = {}
+    family_order: list[tuple[str, str]] = []
+    for row in rows:
+        key = unit_family_key(row.group.category, row.group.name)
+        if key not in families:
+            families[key] = []
+            family_order.append(key)
+        families[key].append(row)
+    collapsed: list[GroupScopeRow] = []
+    for key in family_order:
+        members = families[key]
+        representative = min(members, key=_unit_representative_sort_key)
+        variants = tuple(
+            sorted(
+                members,
+                key=lambda row: _unit_variant_sort_key(row, representative.group.id),
+            )
+        )
+        collapsed.append(
+            GroupScopeRow(
+                group=representative.group,
+                member_count=representative.member_count,
+                comparable_offer_count=representative.comparable_offer_count,
+                member_match_count=representative.member_match_count,
+                match_tier=representative.match_tier,
+                unit_variants=variants,
+            )
+        )
+    return collapsed
 
 
 _GROUP_COLUMNS = (
@@ -992,6 +1079,144 @@ _GROUP_COLUMNS = (
 
 def _group_row(row) -> _GroupRow:
     return _GroupRow(*row)
+
+
+def _member_counts_subquery():
+    return (
+        select(
+            ProductGroupMembership.group_id.label("group_id"),
+            func.count().label("member_count"),
+        )
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+        )
+        .group_by(ProductGroupMembership.group_id)
+        .subquery()
+    )
+
+
+def _comparable_counts_subquery():
+    return (
+        select(
+            ProductGroupMembership.group_id.label("group_id"),
+            func.count().label("comparable_offer_count"),
+        )
+        .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
+        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+        .join(Location, Location.id == CurrentPrice.location_id)
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+            ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
+            ProductGroupMembership.base_unit == ProductGroup.default_unit,
+            ProductGroup.active.is_(True),
+            RetailerSku.active.is_(True),
+            Retailer.active.is_(True),
+            Location.is_default.is_(True),
+        )
+        .group_by(ProductGroupMembership.group_id)
+        .subquery()
+    )
+
+
+def _resolve_group_row(session: Session, group: Any) -> _GroupRow | None:
+    if isinstance(group, _GroupRow):
+        return group
+    if isinstance(group, str):
+        row = session.execute(
+            select(*_GROUP_COLUMNS).where(
+                ProductGroup.slug == group, ProductGroup.active.is_(True)
+            )
+        ).first()
+        return _group_row(row) if row is not None else None
+    if isinstance(group, GroupView):
+        return _GroupRow(
+            id=group.id,
+            slug=group.slug,
+            name=group.name,
+            category=group.category,
+            default_unit=group.default_unit,
+            search_terms=list(group.search_terms or []),
+            source=group.source,
+            active=group.active,
+            attributes=dict(group.attributes or {}),
+        )
+    if isinstance(group, ProductGroup):
+        return _GroupRow(
+            id=group.id,
+            slug=group.slug,
+            name=group.name,
+            category=group.category,
+            default_unit=group.default_unit,
+            search_terms=group.search_terms,
+            source=group.source,
+            active=group.active,
+            attributes=group.attributes,
+        )
+    return None
+
+
+def group_unit_variants(session: Session, group: Any) -> list[dict[str, Any]]:
+    """Return active measured unit siblings for a group, representative first."""
+    base_group = _resolve_group_row(session, group)
+    if base_group is None:
+        return []
+    family_key = unit_family_key(base_group.category, base_group.name)
+    member_counts = _member_counts_subquery()
+    comparable_counts = _comparable_counts_subquery()
+    rows = session.execute(
+        select(
+            *_GROUP_COLUMNS,
+            func.coalesce(member_counts.c.member_count, 0).label("member_count"),
+            func.coalesce(
+                comparable_counts.c.comparable_offer_count, 0
+            ).label("comparable_offer_count"),
+        )
+        .outerjoin(member_counts, member_counts.c.group_id == ProductGroup.id)
+        .outerjoin(comparable_counts, comparable_counts.c.group_id == ProductGroup.id)
+        .where(
+            ProductGroup.active.is_(True),
+            ProductGroup.category == base_group.category,
+        )
+    ).all()
+    candidates: list[GroupScopeRow] = []
+    included_base = False
+    for row in rows:
+        candidate = _group_row(row[: len(_GROUP_COLUMNS)])
+        if unit_family_key(candidate.category, candidate.name) != family_key:
+            continue
+        member_count = int(row[len(_GROUP_COLUMNS)] or 0)
+        comparable_count = int(row[len(_GROUP_COLUMNS) + 1] or 0)
+        if candidate.id != base_group.id and member_count < 1:
+            continue
+        if candidate.id == base_group.id:
+            included_base = True
+        candidates.append(
+            GroupScopeRow(
+                group=candidate,
+                member_count=member_count,
+                comparable_offer_count=comparable_count,
+            )
+        )
+    if not included_base:
+        candidates.append(
+            GroupScopeRow(
+                group=base_group,
+                member_count=0,
+                comparable_offer_count=0,
+            )
+        )
+    if not candidates:
+        return []
+    representative = min(candidates, key=_unit_representative_sort_key)
+    ordered = sorted(
+        candidates,
+        key=lambda row: _unit_variant_sort_key(row, representative.group.id),
+    )
+    return [_unit_variant_dict(row) for row in ordered]
 
 
 def _unpack_offer_row(row) -> tuple[
@@ -1293,7 +1518,12 @@ def _member_match_is_meaningful(match_count: int, member_count: int) -> bool:
     return match_count >= 2 or match_count * 2 >= member_count
 
 
-def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalogueScope:
+def build_group_scope(
+    session: Session,
+    *,
+    q: str | None = None,
+    collapse_units: bool = False,
+) -> GroupCatalogueScope:
     """Load visible/searchable active groups once for a catalogue request.
 
     Default listing visibility is preserved: curated groups stay listed, while
@@ -1314,41 +1544,8 @@ def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalog
     intentionally weaker than direct/search-term/meaningful member matches.
     """
     needle = q.strip() if q else ""
-    member_counts = (
-        select(
-            ProductGroupMembership.group_id.label("group_id"),
-            func.count().label("member_count"),
-        )
-        .where(
-            ProductGroupMembership.active.is_(True),
-            ProductGroupMembership.base_quantity.is_not(None),
-        )
-        .group_by(ProductGroupMembership.group_id)
-        .subquery()
-    )
-    comparable_counts = (
-        select(
-            ProductGroupMembership.group_id.label("group_id"),
-            func.count().label("comparable_offer_count"),
-        )
-        .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
-        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
-        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
-        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
-        .join(Location, Location.id == CurrentPrice.location_id)
-        .where(
-            ProductGroupMembership.active.is_(True),
-            ProductGroupMembership.base_quantity.is_not(None),
-            ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
-            ProductGroupMembership.base_unit == ProductGroup.default_unit,
-            ProductGroup.active.is_(True),
-            RetailerSku.active.is_(True),
-            Retailer.active.is_(True),
-            Location.is_default.is_(True),
-        )
-        .group_by(ProductGroupMembership.group_id)
-        .subquery()
-    )
+    member_counts = _member_counts_subquery()
+    comparable_counts = _comparable_counts_subquery()
     columns = [
         *_GROUP_COLUMNS,
         func.coalesce(member_counts.c.member_count, 0).label("member_count"),
@@ -1470,7 +1667,13 @@ def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalog
         )
     else:
         scope_rows.sort(key=lambda row: (row.group.category, row.group.name))
-    return GroupCatalogueScope(needle=needle, rows=tuple(scope_rows))
+    if collapse_units:
+        scope_rows = _collapse_unit_families(scope_rows)
+    return GroupCatalogueScope(
+        needle=needle,
+        rows=tuple(scope_rows),
+        collapse_units=collapse_units,
+    )
 
 
 def group_category_counts(
@@ -1506,11 +1709,32 @@ def catalogue_summary(
     freshness/``now`` is intentionally not evaluated for this static summary.
     """
     if scope is None or scope.needle:
-        scope = build_group_scope(session, q=None)
+        scope = build_group_scope(
+            session,
+            q=None,
+            collapse_units=scope.collapse_units if scope is not None else False,
+        )
     listed_groups = 0
     comparable_groups = 0
     comparable_offers = 0
     for row in scope.rows:
+        if scope.collapse_units and row.unit_variants:
+            variants = row.unit_variants
+            if not any(variant.is_default_listed for variant in variants):
+                continue
+            listed_groups += 1
+            comparable_variants = [
+                variant
+                for variant in variants
+                if variant.comparable_offer_count >= 1
+            ]
+            if comparable_variants:
+                comparable_groups += 1
+                comparable_offers += sum(
+                    variant.comparable_offer_count
+                    for variant in comparable_variants
+                )
+            continue
         if not row.is_default_listed:
             continue
         listed_groups += 1
@@ -1713,12 +1937,19 @@ def list_groups_page(
     settings: Settings | None = None,
     now: datetime | None = None,
     scope: GroupCatalogueScope | None = None,
+    collapse_units: bool = False,
 ) -> tuple[list[GroupView], int]:
     settings = settings or Settings()
     now = _aware(now or datetime.now(timezone.utc))
     needle = q.strip() if q else ""
-    if scope is None or scope.needle != needle:
-        scope = build_group_scope(session, q=q)
+    if (
+        scope is None
+        or scope.needle != needle
+        or scope.collapse_units != collapse_units
+    ):
+        scope = build_group_scope(
+            session, q=q, collapse_units=collapse_units
+        )
     rows = [
         row
         for row in scope.rows
@@ -1731,7 +1962,17 @@ def list_groups_page(
         rows = rows[offset:]
     groups = [row.group for row in rows]
     summaries = _group_summaries_map(session, groups, settings=settings, now=now)
-    return [summaries[group.id] for group in groups], int(total)
+    views: list[GroupView] = []
+    for row in rows:
+        view = summaries[row.group.id]
+        if collapse_units:
+            variants = row.unit_variants or (row,)
+            view = replace(
+                view,
+                unit_variants=[_unit_variant_dict(variant) for variant in variants],
+            )
+        views.append(view)
+    return views, int(total)
 
 
 def list_specials_page(
@@ -2074,12 +2315,18 @@ def get_group_prices(
     ).first()
     if row is None:
         return None
-    return _group_prices_for(
+    group = _group_row(row)
+    result = _group_prices_for(
         session,
-        _group_row(row),
+        group,
         location_id=_as_uuid(location_id),
         settings=settings,
         now=now,
+    )
+    variants = group_unit_variants(session, group)
+    return replace(
+        result,
+        group=replace(result.group, unit_variants=variants),
     )
 
 

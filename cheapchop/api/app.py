@@ -135,6 +135,7 @@ def _group_json(group: GroupView) -> dict[str, Any]:
         "similar_count": group.similar_count,
         "comparable": group.comparable,
         "cheapest": _offer_json(group.cheapest) if group.cheapest else None,
+        "unit_variants": group.unit_variants,
     }
 
 
@@ -461,11 +462,19 @@ def create_app(
             read_cache[key] = (now_mono + cache_ttl_seconds, value)
         return value
 
-    def cached_group_scope(session: Session, needle: str):
-        key = ("group_scope", needle)
+    def cached_group_scope(
+        session: Session, needle: str, collapse_units: bool = False
+    ):
+        key = ("group_scope", needle, collapse_units)
         scope = cache_get(key)
         if scope is None:
-            scope = cache_set(key, build_group_scope(session, q=needle or None))
+            if collapse_units:
+                built = build_group_scope(
+                    session, q=needle or None, collapse_units=True
+                )
+            else:
+                built = build_group_scope(session, q=needle or None)
+            scope = cache_set(key, built)
         return scope
 
     if settings.api_token:
@@ -711,16 +720,24 @@ def create_app(
         request: Request,
         category: str | None = None,
         q: str | None = None,
+        collapse_units: bool = False,
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
         needle = q.strip() if q else ""
-        cache_key = ("groups", category, needle, limit, offset)
+        cache_key = (
+            "groups",
+            category,
+            needle,
+            limit,
+            offset,
+            collapse_units,
+        )
         cached = cache_get(cache_key)
         if cached is not None:
             return cached
-        scope = cached_group_scope(session, needle)
+        scope = cached_group_scope(session, needle, collapse_units)
         page, total = list_groups_page(
             session,
             q=needle or None,
@@ -729,19 +746,25 @@ def create_app(
             offset=offset,
             settings=request.app.state.settings,
             scope=scope,
+            collapse_units=collapse_units,
         )
-        category_cache_key = ("group_categories", needle)
+        category_cache_key = ("group_categories", needle, collapse_units)
         categories = cache_get(category_cache_key)
         if categories is None:
             categories = cache_set(
                 category_cache_key,
                 group_category_counts(session, q=needle or None, scope=scope),
             )
-        summary = cache_get(("groups", "summary"))
+        summary_cache_key = ("groups", "summary", collapse_units)
+        summary = cache_get(summary_cache_key)
         if summary is None:
-            summary_scope = scope if not needle else cached_group_scope(session, "")
+            summary_scope = (
+                scope
+                if not needle
+                else cached_group_scope(session, "", collapse_units)
+            )
             summary = cache_set(
-                ("groups", "summary"),
+                summary_cache_key,
                 catalogue_summary(session, scope=summary_scope),
             )
         payload = {

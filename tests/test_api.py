@@ -545,3 +545,102 @@ def test_product_history_and_freshness_tiering(seeded_client, session_factory):
     assert missing.json()["error"]["code"] == "not_found"
     groups = seeded_client.get("/v1/groups").json()
     assert groups["categories"] and groups["categories"][0]["count"] >= 1
+
+
+def test_groups_collapse_units_api_and_detail_variants(client, session_factory):
+    from .helpers import ensure_group, link_group
+
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        for slug, name, category, count, source in (
+            ("bread", "Bread", "bakery", 1, "curated"),
+            ("bread-kg", "Bread (kg)", "bakery", 2, "auto"),
+            ("bread-each", "Bread (each)", "bakery", 2, "auto"),
+            ("milk", "Milk", "dairy", 1, "curated"),
+        ):
+            group = ensure_group(session, slug, name=name, category=category)
+            group.source = source
+            session.commit()
+            for index in range(count):
+                sku, _ = add_offer(
+                    session,
+                    retailer_id="coles" if index % 2 == 0 else "aldi",
+                    external_sku=f"{slug}-{index}",
+                    name=f"{name} Offer {index}",
+                    price_cents=300 + index * 10,
+                    observed_at=now,
+                    last_checked_at=now,
+                )
+                link_group(session, group, sku, confidence=Decimal("0.80"))
+        session.commit()
+
+    default = client.get("/v1/groups").json()
+    assert default["total"] == 4
+    assert {g["slug"] for g in default["groups"]} == {
+        "bread",
+        "bread-kg",
+        "bread-each",
+        "milk",
+    }
+    assert default["summary"]["listed_groups"] == 4
+    assert default["groups"][0]["unit_variants"] == []
+
+    collapsed = client.get("/v1/groups", params={"collapse_units": "true"}).json()
+    assert collapsed["total"] == 2
+    assert [g["slug"] for g in collapsed["groups"]] == ["bread", "milk"]
+    assert collapsed["count"] == 2
+    assert collapsed["summary"] == {
+        "listed_groups": 2,
+        "comparable_groups": 2,
+        "comparable_offers": 6,
+    }
+    assert collapsed["categories"] == [
+        {"category": "bakery", "count": 1},
+        {"category": "dairy", "count": 1},
+    ]
+    bread = collapsed["groups"][0]
+    assert [v["slug"] for v in bread["unit_variants"]] == [
+        "bread",
+        "bread-kg",
+        "bread-each",
+    ]
+    assert set(bread["unit_variants"][0]) == {
+        "slug",
+        "name",
+        "default_unit",
+        "comparable_offer_count",
+        "member_count",
+    }
+
+    filtered = client.get(
+        "/v1/groups",
+        params={"collapse_units": "true", "category": "bakery"},
+    ).json()
+    assert filtered["total"] == 1
+    assert [g["slug"] for g in filtered["groups"]] == ["bread"]
+
+    searched = client.get(
+        "/v1/groups", params={"collapse_units": "true", "q": "bread"}
+    ).json()
+    assert searched["total"] == 1
+    assert [g["slug"] for g in searched["groups"]] == ["bread"]
+    assert len(searched["groups"][0]["unit_variants"]) == 3
+    assert searched["summary"] == collapsed["summary"]
+
+    # Cache entries are separate from the uncollapsed default view.
+    again_default = client.get("/v1/groups").json()
+    assert again_default["total"] == 4
+
+    base_prices = client.get("/v1/groups/bread/prices").json()
+    assert [v["slug"] for v in base_prices["group"]["unit_variants"]] == [
+        "bread",
+        "bread-kg",
+        "bread-each",
+    ]
+    suffix_prices = client.get("/v1/groups/bread-each/prices").json()
+    assert suffix_prices["group"]["slug"] == "bread-each"
+    assert [v["slug"] for v in suffix_prices["group"]["unit_variants"]] == [
+        "bread",
+        "bread-kg",
+        "bread-each",
+    ]

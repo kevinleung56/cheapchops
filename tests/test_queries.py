@@ -806,3 +806,155 @@ def test_group_search_demotes_substring_terms_and_weak_single_member_matches(ses
         {"category": "other", "count": 1},
         {"category": "pantry", "count": 2},
     ]
+
+
+def _add_group_offers(session, slug, name, category, offer_count, *, source="auto"):
+    group = ensure_group(session, slug, name=name, category=category)
+    group.source = source
+    session.commit()
+    for index in range(offer_count):
+        sku, _ = add_offer(
+            session,
+            retailer_id="coles" if index % 2 == 0 else "aldi",
+            external_sku=f"{slug}-offer-{index}",
+            name=f"{name} Offer {index}",
+            price_cents=300 + index * 10,
+        )
+        link_group(session, group, sku, confidence=Decimal("0.80"))
+    return group
+
+
+def test_collapse_units_lists_one_family_card_with_variants_and_collapsed_summary(session):
+    from cheapchop.catalogue.queries import build_group_scope, get_group_prices
+
+    _add_group_offers(session, "bread", "Bread", "bakery", 1, source="curated")
+    _add_group_offers(session, "bread-kg", "Bread (kg)", "bakery", 2)
+    _add_group_offers(session, "bread-each", "Bread (each)", "bakery", 2)
+    _add_group_offers(session, "milk", "Milk", "dairy", 1, source="curated")
+    # Active but unmeasured sibling should not appear in detail variants.
+    ensure_group(session, "bread-l", name="Bread (L)", category="bakery")
+    session.commit()
+
+    default_groups, default_total = list_groups_page(session, now=NOW)
+    assert default_total == 4
+    assert {group.slug for group in default_groups} == {
+        "bread",
+        "bread-kg",
+        "bread-each",
+        "milk",
+    }
+
+    collapsed_scope = build_group_scope(session, collapse_units=True)
+    collapsed_groups, collapsed_total = list_groups_page(
+        session,
+        now=NOW,
+        scope=collapsed_scope,
+        collapse_units=True,
+    )
+    assert collapsed_total == 2
+    assert [group.slug for group in collapsed_groups] == ["bread", "milk"]
+    bread = collapsed_groups[0]
+    assert bread.name == "Bread"
+    assert [variant["slug"] for variant in bread.unit_variants] == [
+        "bread",
+        "bread-kg",
+        "bread-each",
+    ]
+    assert bread.unit_variants[0] == {
+        "slug": "bread",
+        "name": "Bread",
+        "default_unit": "each",
+        "comparable_offer_count": 1,
+        "member_count": 1,
+    }
+    assert collapsed_groups[1].unit_variants == [
+        {
+            "slug": "milk",
+            "name": "Milk",
+            "default_unit": "each",
+            "comparable_offer_count": 1,
+            "member_count": 1,
+        }
+    ]
+
+    assert group_category_counts(session, scope=collapsed_scope) == [
+        {"category": "bakery", "count": 1},
+        {"category": "dairy", "count": 1},
+    ]
+    assert catalogue_summary(session, scope=collapsed_scope) == {
+        "listed_groups": 2,
+        "comparable_groups": 2,
+        "comparable_offers": 6,
+    }
+    # Default uncollapsed summary remains unchanged.
+    assert catalogue_summary(session) == {
+        "listed_groups": 4,
+        "comparable_groups": 4,
+        "comparable_offers": 6,
+    }
+
+    # Search collapses matched variants; a suffix-only match can represent itself.
+    searched, searched_total = list_groups_page(
+        session, q="bread", now=NOW, collapse_units=True
+    )
+    assert searched_total == 1
+    assert searched[0].slug == "bread"
+    assert [v["slug"] for v in searched[0].unit_variants] == [
+        "bread",
+        "bread-kg",
+        "bread-each",
+    ]
+    suffix_only, suffix_total = list_groups_page(
+        session, q="each", now=NOW, collapse_units=True
+    )
+    assert suffix_total == 1
+    assert suffix_only[0].slug == "bread-each"
+    assert suffix_only[0].name == "Bread (each)"
+    assert [v["slug"] for v in suffix_only[0].unit_variants] == ["bread-each"]
+
+    # Group detail returns family variants for both the base and suffix slugs.
+    base_prices = get_group_prices(session, "bread", now=NOW)
+    assert base_prices is not None
+    assert [v["slug"] for v in base_prices.group.unit_variants] == [
+        "bread",
+        "bread-kg",
+        "bread-each",
+    ]
+    suffix_prices = get_group_prices(session, "bread-each", now=NOW)
+    assert suffix_prices is not None
+    assert suffix_prices.group.slug == "bread-each"
+    assert [v["slug"] for v in suffix_prices.group.unit_variants] == [
+        "bread",
+        "bread-kg",
+        "bread-each",
+    ]
+
+
+def test_collapse_units_all_suffix_family_picks_highest_count_representative(session):
+    _add_group_offers(session, "lime-kg", "Limes (kg)", "produce", 2)
+    _add_group_offers(session, "lime-each", "Limes (each)", "produce", 3)
+
+    groups, total = list_groups_page(session, now=NOW, collapse_units=True)
+    assert total == 1
+    assert groups[0].slug == "lime-each"
+    assert [v["slug"] for v in groups[0].unit_variants] == [
+        "lime-each",
+        "lime-kg",
+    ]
+
+
+def test_group_search_similar_only_unit_family_remains_findable_when_collapsed(session):
+    _link_similar_group(
+        session,
+        "toilet-paper",
+        "household",
+        ["Toilet Paper Soft 4pk", "Toilet Paper Strong 4pk"],
+        Decimal("0.65"),
+    )
+    groups, total = list_groups_page(
+        session, q="toilet paper", now=NOW, collapse_units=True
+    )
+    assert total == 1
+    assert groups[0].slug == "toilet-paper"
+    assert groups[0].comparable is False
+    assert groups[0].unit_variants[0]["slug"] == "toilet-paper"
