@@ -1067,6 +1067,22 @@ code {
   color: var(--muted);
 }
 
+.item-card__watch {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  margin-top: 6px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
 .item-card__price {
   display: flex;
   flex-direction: column;
@@ -1822,6 +1838,14 @@ label {
   box-shadow: inset 3px 0 0 rgba(28, 26, 22, 0.16);
 }
 
+.offer-row.is-focused {
+  border-color: var(--accent);
+  outline: 2px solid rgba(181, 74, 45, 0.35);
+  outline-offset: 1px;
+  background: #fff8ef;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
 .offer-row.is-muted .offer-row__price,
 .offer-row.is-muted .offer-row__name {
   opacity: 0.68;
@@ -2327,6 +2351,13 @@ label {
   line-height: 1.4;
 }
 
+.store-item__side {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 8px;
+}
+
 .store-item__price {
   flex: 0 0 auto;
   font-size: 15px;
@@ -2675,6 +2706,10 @@ label {
   flex-wrap: wrap;
   gap: 8px;
   margin: 14px 0;
+}
+
+.list-watches {
+  margin-top: 22px;
 }
 
 .watch-list {
@@ -3316,10 +3351,28 @@ label {
 }
 
 /* ── Specials and recipes ────────────────────────────────────────────── */
+.specials-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 18px 0 4px;
+}
+
+.specials-search {
+  flex: 1 1 260px;
+  width: auto;
+  max-width: 440px;
+}
+
+.specials-sort {
+  margin-left: auto;
+}
+
 .specials-filters {
   display: grid;
   gap: 10px;
-  margin: 18px 0 12px;
+  margin: 10px 0 12px;
 }
 
 .specials-filter-row {
@@ -3497,6 +3550,13 @@ label {
   flex: 1 1 150px;
 }
 
+.special-card__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .recipes-grid {
   display: grid;
   gap: 18px;
@@ -3555,6 +3615,12 @@ label {
   font-weight: 600;
   letter-spacing: 0.03em;
   text-transform: uppercase;
+}
+
+.recipe-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .recipe-featured {
@@ -3835,9 +3901,20 @@ label {
 
 /* ── Product search results and similar-offer badges ─────────────────── */
 .product-results-section {
-  margin-top: 28px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
+  margin: 0 0 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: rgba(255, 250, 240, 0.62);
+}
+
+.product-results-section .offers-head {
+  margin: 0 0 10px;
+}
+
+.product-results__toggle {
+  justify-self: center;
+  margin-top: 2px;
 }
 
 .offers-head--similar {

@@ -39,6 +39,7 @@ from cheapchop.catalogue.queries import (
     list_items,
     list_products,
     list_specials_page,
+    normalize_specials_sort,
 )
 from cheapchop.catalogue.recipes import (
     RecipeFeaturedView,
@@ -670,11 +671,23 @@ def create_app(
         request: Request,
         retailer: str | None = None,
         category: str | None = None,
+        q: str | None = None,
+        sort: str = "discount",
         limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
-        page_cache_key = ("specials:page", retailer, category, limit, offset)
+        needle = q.strip() if q else ""
+        sort_name = normalize_specials_sort(sort)
+        page_cache_key = (
+            "specials:page",
+            retailer,
+            category,
+            needle,
+            sort_name,
+            limit,
+            offset,
+        )
         cached_page = cache_get(page_cache_key)
         if cached_page is not None:
             return cached_page
@@ -682,6 +695,8 @@ def create_app(
             session,
             retailer_id=retailer,
             category=category,
+            q=needle or None,
+            sort=sort_name,
             limit=limit,
             offset=offset,
             settings=request.app.state.settings,

@@ -17,6 +17,7 @@
     other: "Other"
   };
   const CATEGORY_ORDER = ["produce", "protein", "dairy", "bakery", "pantry"];
+  const PRODUCT_RESULTS_INITIAL = 4;
 
   const EMOJI = {
     mangoes: "🥭",
@@ -574,6 +575,61 @@
     };
   }
 
+  function focusWindowLimit(offers, limit, focusOfferId) {
+    const requested = Number(limit);
+    const base = Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : OFFER_INITIAL_LIMIT;
+    if (!focusOfferId) return base;
+    const index = (offers || []).findIndex((offer) => offer?.public_id === focusOfferId);
+    return index >= base ? index + 1 : base;
+  }
+
+  function shouldAutoOpenSimilar({ hasActiveFilters = false, comparableCount = 0, similarCount = 0, dismissed = false } = {}) {
+    return Boolean(hasActiveFilters && Number(comparableCount) === 0 && Number(similarCount) > 0 && !dismissed);
+  }
+
+  // ── Specials and recipe helpers ─────────────────────────────────────────
+  const SPECIALS_SORT_LABELS = {
+    discount: "Biggest discount",
+    unit: "Lowest unit price",
+    ending: "Ending soon"
+  };
+
+  function buildSpecialsParams({
+    q = "",
+    sort = "discount",
+    retailer = "all",
+    category = "all",
+    offset = 0,
+    limit = 60
+  } = {}) {
+    const params = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+      sort: SPECIALS_SORT_LABELS[sort] ? sort : "discount"
+    });
+    const query = String(q || "").trim();
+    if (query) params.set("q", query);
+    if (retailer && retailer !== "all") params.set("retailer", retailer);
+    if (category && category !== "all") params.set("category", category);
+    return params.toString();
+  }
+
+  function recipeIngredientSlugs(recipe) {
+    const ingredients = Array.isArray(recipe?.ingredients) ? recipe.ingredients : [];
+    return [
+      ...new Set(
+        ingredients
+          .map((item) => item?.group_slug)
+          .filter((slug) => typeof slug === "string" && slug.trim())
+      )
+    ];
+  }
+
+  function missingRecipeSlugs(recipe, list) {
+    const saved = new Set(Array.isArray(list) ? list : []);
+    return recipeIngredientSlugs(recipe).filter((slug) => !saved.has(slug));
+  }
+
   // ── Storage and state ───────────────────────────────────────────────────
   const storage = {
     get(key) {
@@ -630,10 +686,40 @@
 
   function saveWatch() {
     storage.set(WATCH_KEY, JSON.stringify(state.watch));
+    updateWatchBadges();
+    updateWatchCardMarkers();
   }
 
   function watchFor(slug) {
     return state.watch.find((entry) => entry.slug === slug) || null;
+  }
+
+  function updateWatchBadges() {
+    const count = Array.isArray(state.watch) ? state.watch.length : 0;
+    $$(".js-watch-count").forEach((node) => {
+      node.textContent = String(count);
+      node.hidden = count === 0;
+    });
+  }
+
+  function watchBadgeText(slug) {
+    const watching = watchFor(slug);
+    return watching ? `Watching ≤ ${money(watching.targetCents)}` : "";
+  }
+
+  function updateWatchCardMarkers() {
+    $$("[data-watch-badge]").forEach((node) => {
+      const slug = node.getAttribute("data-watch-badge");
+      const text = watchBadgeText(slug);
+      node.textContent = text;
+      node.hidden = !text;
+    });
+  }
+
+  function watchNowSuffix(entry) {
+    const item = getItem(entry.slug);
+    const cheapest = item?.cheapest;
+    return cheapest && isFreshOffer(cheapest) ? ` · now ${money(cheapest.price_cents)}` : "";
   }
 
   function showWatchError(message) {
@@ -657,7 +743,7 @@
           (entry) => `<li class="watch-item">
             <div class="watch-item__text">
               <strong>${esc(entry.name)}</strong>
-              <span class="micro">Alert at or below ${money(entry.targetCents)}</span>
+              <span class="micro">Alert at or below ${money(entry.targetCents)}${watchNowSuffix(entry)}</span>
             </div>
             <div class="watch-actions">
               <button type="button" class="btn btn-outline btn-compact" data-action="watch-item" data-slug="${esc(entry.slug)}" data-name="${esc(entry.name)}">Edit</button>
@@ -679,6 +765,10 @@
     }
     const list = $("#watch-list");
     if (list) list.innerHTML = watchesMarkup();
+    const listWatch = $("#list-watch-list");
+    if (listWatch) listWatch.innerHTML = watchesMarkup();
+    updateWatchBadges();
+    updateWatchCardMarkers();
   }
 
   function openWatchDialog(slug, name) {
@@ -879,9 +969,13 @@
     specialsCategories: [],
     specialsRetailer: "all",
     specialsCategory: "all",
+    specialsQuery: "",
+    specialsSort: "discount",
     specialsLoading: false,
     specialsError: null,
     specialsSeq: 0,
+    specialsSearchSeq: 0,
+    specialsSearchTimer: null,
     recipes: null,
     recipesLoading: false,
     recipesError: null,
@@ -894,8 +988,10 @@
     query: "",
     category: "all",
     productResults: [],
+    productResultsExpanded: false,
     productSearchStatus: "idle",
     productSearchError: null,
+    productSearchQuery: "",
     productSearchSeq: 0,
     productSearchTimer: null,
     priceCache: new Map(),
@@ -911,6 +1007,10 @@
     offerLimit: OFFER_INITIAL_LIMIT,
     similarLimit: OFFER_INITIAL_LIMIT,
     similarOpen: false,
+    similarAutoDismissed: false,
+    focusOfferId: null,
+    focusOfferScrolled: false,
+    pendingSheetContext: null,
     compare: { key: null, status: "idle", data: null, error: null },
     planMode: "smart",
     lastListModel: null,
@@ -1358,6 +1458,7 @@
     const similar = Number(item.similar_count) || 0;
     const variantCount = unitVariantCount(item);
     const emoji = EMOJI[item.slug] || "🛒";
+    const watchText = watchBadgeText(item.slug);
     const badge = comparable ? `${comparable} comparable` : similar ? `${similar} similar` : "No prices";
     const label = comparable
       ? `${item.name} — view ${plural(comparable, "comparable offer")}${similar ? ` and ${plural(similar, "similar product")}` : ""}`
@@ -1377,6 +1478,7 @@
       ${art}
       <span class="item-card__name">${esc(item.name)}</span>
       <span class="item-card__unit">per ${esc(item.default_unit)} · ${variantCount > 1 ? `${variantCount} units` : item.source === "curated" ? "curated group" : "auto group"}</span>
+      <span class="item-card__watch" data-watch-badge="${esc(item.slug)}" ${watchText ? "" : "hidden"}>${esc(watchText)}</span>
       <span class="item-card__price" data-price-slug="${esc(item.slug)}">${priceSlotMarkup(item.slug, mapped)}</span>
     </button>`;
   }
@@ -1463,15 +1565,15 @@
             </div>
           </aside>
           <div class="catalogue-main">
-            <div class="catalogue-meta" id="catalogue-meta" aria-live="polite"></div>
-            <div class="item-grid" id="item-grid"></div>
             <section class="product-results-section" id="product-results-section" aria-label="Matching retailer products" hidden>
               <div class="offers-head">
                 <h3>Matching retailer products</h3>
-                <span class="micro" id="product-results-meta"></span>
+                <span class="micro" id="product-results-meta" aria-live="polite"></span>
               </div>
               <div class="product-results" id="product-results"></div>
             </section>
+            <div class="catalogue-meta" id="catalogue-meta" aria-live="polite"></div>
+            <div class="item-grid" id="item-grid"></div>
           </div>
         </div>
       </section>`;
@@ -1498,6 +1600,7 @@
       button.setAttribute("aria-pressed", String(button.getAttribute("data-filter-category") === state.category));
     });
 
+    renderProductResults();
     if (!filtered.length) {
       grid.innerHTML = `<div class="inline-empty">
         <span class="inline-empty__art" aria-hidden="true">🔎</span>
@@ -1509,7 +1612,6 @@
     }
 
     grid.innerHTML = filtered.map(itemCardMarkup).join("");
-    renderProductResults();
   }
 
   function productCardMarkup(product) {
@@ -1530,7 +1632,7 @@
       .join(" · ");
     const url = safeExternalUrl(product.product_url);
     const action = group
-      ? `<button type="button" class="product-result__link" data-action="open-item" data-slug="${esc(group.slug)}">Compare ${icon("arrow")}</button>`
+      ? `<button type="button" class="product-result__link" data-action="open-item" data-slug="${esc(group.slug)}" data-store="${esc(product.retailer_id)}" data-offer-id="${esc(product.public_id)}">Compare ${icon("arrow")}</button>`
       : url
         ? `<a class="product-result__link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">View product ${icon("external")}</a>`
         : "";
@@ -1575,15 +1677,25 @@
       return;
     }
     const results = Array.isArray(state.productResults) ? state.productResults : [];
-    meta.textContent = `${results.length} matching retailer product${results.length === 1 ? "" : "s"}`;
+    const expanded = Boolean(state.productResultsExpanded);
+    const visible = expanded ? results : results.slice(0, PRODUCT_RESULTS_INITIAL);
+    const toggle =
+      results.length > PRODUCT_RESULTS_INITIAL
+        ? `<button type="button" class="btn btn-ghost btn-compact product-results__toggle" data-action="toggle-product-results" aria-expanded="${expanded}">${expanded ? "Show fewer" : `Show all ${results.length}`}</button>`
+        : "";
+    meta.textContent = `${results.length} matching retailer product${results.length === 1 ? "" : "s"}${results.length > PRODUCT_RESULTS_INITIAL ? ` · showing ${visible.length}` : ""}`;
     container.innerHTML = results.length
-      ? results.map(productCardMarkup).join("")
+      ? `${visible.map(productCardMarkup).join("")}${toggle}`
       : '<p class="micro">No retailer products matched that search.</p>';
   }
 
   function scheduleProductSearch(query) {
     if (state.productSearchTimer) clearTimeout(state.productSearchTimer);
     const trimmed = String(query || "").trim();
+    if (trimmed !== state.productSearchQuery) {
+      state.productSearchQuery = trimmed;
+      state.productResultsExpanded = false;
+    }
     const seq = ++state.productSearchSeq;
     if (trimmed.length < 2) {
       state.productResults = [];
@@ -1722,7 +1834,8 @@
       offer.regular_price_cents && offer.regular_price_cents > offer.price_cents
         ? `<span class="offer-was">was ${money(offer.regular_price_cents)}</span>`
         : "";
-    return `<li class="offer-row ${fresh ? "" : "is-muted"} ${best ? "is-best" : ""}" style="--store-color:${color}">
+    const focused = Boolean(state.focusOfferId && offer.public_id === state.focusOfferId);
+    return `<li class="offer-row ${fresh ? "" : "is-muted"} ${best ? "is-best" : ""} ${focused ? "is-focused" : ""}" data-offer-id="${esc(offer.public_id)}" style="--store-color:${color}">
       <div class="offer-row__main">
         <div class="offer-row__meta">
           <span class="store-name"><i class="store-dot" aria-hidden="true"></i>${esc(store)}</span>
@@ -1765,7 +1878,9 @@
     const hasActiveFilters = Boolean(query.trim()) || store !== "all" || activeVariantFilters.length > 0;
     const facetBase = offers.length ? offers : similar;
     const storeCounts = sheetStoreCounts(facetBase, { query, variantFilters });
-    const storeIds = [...new Set(facetBase.map((offer) => offer?.retailer_id).filter(Boolean))].sort(
+    const storeIdSet = new Set(facetBase.map((offer) => offer?.retailer_id).filter(Boolean));
+    if (store !== "all") storeIdSet.add(store);
+    const storeIds = [...storeIdSet].sort(
       (a, b) => retailerRank(a) - retailerRank(b) || a.localeCompare(b)
     );
     const totalMatches = [...storeCounts.values()].reduce((sum, count) => sum + count, 0);
@@ -1858,7 +1973,8 @@
     const sorted = sortSheetOffers(filteredOffers, sortMode);
     const cheapest = filteredOffers.filter(isComparableOffer).sort(compareOffers)[0] || null;
     const cheapestId = cheapest ? cheapest.public_id : null;
-    const windowed = windowOffers(sorted, state.offerLimit || OFFER_INITIAL_LIMIT);
+    const effectiveLimit = focusWindowLimit(sorted, state.offerLimit || OFFER_INITIAL_LIMIT, state.focusOfferId);
+    const windowed = windowOffers(sorted, effectiveLimit);
     const sortNote =
       sortMode === "pack" ? "ranked by pack price" : sortMode === "store" ? "grouped by store" : "ranked by unit price";
     let comparableMarkup = "";
@@ -1871,7 +1987,7 @@
         : "";
       comparableMarkup = `<div class="offers-head offers-head--all">
           <h3>All offers</h3>
-          <span class="micro">Showing ${windowed.showing} of ${windowed.total}${hasActiveFilters ? " matching" : ""} · ${sortNote}</span>
+          <span class="micro" aria-live="polite">Showing ${windowed.showing} of ${windowed.total}${hasActiveFilters ? " matching" : ""} · ${sortNote}</span>
         </div>
         <ul class="offers-list offers-list--compact">
           ${windowed.visible.map((offer) => offerCardMarkup(offer, cheapestId)).join("")}
@@ -1879,12 +1995,22 @@
     } else {
       comparableMarkup = `<div class="inline-empty inline-empty--compact">
           <span class="inline-empty__art" aria-hidden="true">🧪</span>
-          <h3>No high-confidence equivalents yet.</h3>
+          <h3>${hasActiveFilters ? "No comparable offers match these filters." : "No high-confidence equivalents yet."}</h3>
           <p>Products below are similar, but not confirmed as the same item, so they are left out of price comparisons.</p>
         </div>`;
     }
 
     const similarSorted = sortSheetOffers(filteredSimilar, "unit");
+    const similarAutoCondition = shouldAutoOpenSimilar({
+      hasActiveFilters,
+      comparableCount: sorted.length,
+      similarCount: similarSorted.length,
+      dismissed: false
+    });
+    const similarExpanded = similarAutoCondition ? !state.similarAutoDismissed : state.similarOpen;
+    const similarHeading = hasActiveFilters
+      ? "Similar products matching your filters"
+      : "Similar products";
     const similarWindow = windowOffers(similarSorted, state.similarLimit || OFFER_INITIAL_LIMIT);
     const similarMore = similarWindow.hasMore
       ? `<div class="offers-more">
@@ -1894,12 +2020,12 @@
       : "";
     const similarMarkup = similarSorted.length
       ? `<div class="similar-block">
-          <button type="button" class="similar-toggle" data-action="toggle-similar" aria-expanded="${state.similarOpen ? "true" : "false"}">
-            <span>${state.similarOpen ? "▾" : "▸"} Similar products (${similarSorted.length})</span>
+          <button type="button" class="similar-toggle" data-action="toggle-similar" data-auto-open="${similarAutoCondition ? "true" : "false"}" aria-expanded="${similarExpanded ? "true" : "false"}">
+            <span aria-live="polite">${similarExpanded ? "▾" : "▸"} ${similarHeading} (${similarSorted.length})</span>
             <span class="micro">Lower confidence · not compared as equivalent</span>
           </button>
           ${
-            state.similarOpen
+            similarExpanded
               ? `<ul class="offers-list offers-list--compact offers-list--similar">
                   ${similarWindow.visible.map((offer) => offerCardMarkup(offer, null)).join("")}
                 </ul>${similarMore}`
@@ -1919,6 +2045,36 @@
     state.offerLimit = OFFER_INITIAL_LIMIT;
     state.similarLimit = OFFER_INITIAL_LIMIT;
     state.similarOpen = false;
+    state.similarAutoDismissed = false;
+    state.focusOfferId = null;
+    state.focusOfferScrolled = false;
+  }
+
+  function focusSheetControl(selector, match = null) {
+    if (!els.itemDialogContent) return false;
+    const nodes = $$(selector, els.itemDialogContent);
+    const target = match
+      ? nodes.find((node) =>
+          Object.entries(match).every(([key, value]) => node.getAttribute(key) === value)
+        )
+      : nodes[0];
+    if (!target) return false;
+    target.focus();
+    return true;
+  }
+
+  function scrollFocusedOfferIntoView() {
+    if (!state.focusOfferId || state.focusOfferScrolled || !els.itemDialogContent) return;
+    if (!els.itemDialogContent.querySelector(".offer-row.is-focused")) return;
+    state.focusOfferScrolled = true;
+    const scroll = () => {
+      const node = els.itemDialogContent?.querySelector(".offer-row.is-focused");
+      if (node && typeof node.scrollIntoView === "function") {
+        node.scrollIntoView({ block: "center" });
+      }
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(scroll);
+    else scroll();
   }
 
   function renderItemDialogBody(slug) {
@@ -2002,12 +2158,21 @@
       ${body}`;
     els.itemDialogContent.dataset.renderedSlug = slug;
     if (sheetInner) sheetInner.scrollTop = keepScroll;
+    scrollFocusedOfferIntoView();
   }
 
   async function openItemDialog(slug) {
+    const pending = state.pendingSheetContext;
+    state.pendingSheetContext = null;
     const reopening = els.itemDialog && !els.itemDialog.open;
     if (reopening || (state.currentItemSlug && state.currentItemSlug !== slug)) {
       resetOfferSheetState();
+    }
+    if (pending && pending.slug === slug) {
+      resetOfferSheetState();
+      state.offerStore = pending.store || "all";
+      state.focusOfferId = pending.offerId || null;
+      state.focusOfferScrolled = false;
     }
     state.currentItemSlug = slug;
     if (!els.itemDialog.open) {
@@ -2155,7 +2320,7 @@
         </div>`
       : `<p class="micro">No current price recorded.</p>`;
     const groupActions = detail.group_slug
-      ? `${getItem(detail.group_slug) ? `<button type="button" class="btn btn-outline" data-action="open-item" data-slug="${esc(detail.group_slug)}">View group</button>` : ""}
+      ? `${getItem(detail.group_slug) ? `<button type="button" class="btn btn-outline" data-action="open-item" data-slug="${esc(detail.group_slug)}" data-store="${esc(detail.retailer_id)}" data-offer-id="${esc(detail.public_id)}">View group</button>` : ""}
          <button type="button" class="btn btn-outline" data-action="watch-item" data-slug="${esc(detail.group_slug)}" data-name="${esc(detail.group_name || detail.name)}">${watching ? `Watching ≤ ${money(watching.targetCents)}` : "Watch price"}</button>`
       : "";
     const packSize = formatPackSize(detail, detail.name);
@@ -2417,10 +2582,13 @@
               const packSize = formatPackSize(offer, offer.name);
               return `<li class="store-item">
               <div class="store-item__main">
-                <button type="button" class="store-item__name" data-action="open-item" data-slug="${esc(item.slug)}">${esc(item.name)}</button>
+                <button type="button" class="store-item__name" data-action="open-item" data-slug="${esc(item.slug)}" data-store="${esc(group.retailerId)}" data-offer-id="${esc(offer.public_id)}">${esc(item.name)}</button>
                 <span class="store-item__meta">${esc(offer.name)}${packSize ? ` · ${esc(packSize)}` : ""} · ${money(offer.unit_price_cents)}/${esc(offer.base_unit)}${offer.offer_kind === "promotion" ? ' · <span class="mini-tag">Special</span>' : ""}</span>
               </div>
-              <span class="store-item__price">${money(offer.price_cents)}</span>
+              <div class="store-item__side">
+                <span class="store-item__price">${money(offer.price_cents)}</span>
+                <button type="button" class="icon-button icon-button--small" data-action="remove-from-list" data-slug="${esc(item.slug)}" aria-label="Remove ${esc(item.name)} from my list">${icon("close")}</button>
+              </div>
             </li>`;
             }).join("")}
           </ul>
@@ -2514,6 +2682,16 @@
         </div>
       </div>
       ${listResultsMarkup()}
+      <section class="info-card list-watches" aria-labelledby="list-watches-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Price watches</p>
+            <h2 id="list-watches-title">Watches in this browser</h2>
+          </div>
+        </div>
+        <div id="list-watch-list">${watchesMarkup()}</div>
+        <p class="micro">Targets stay in local storage. Open a watched group to edit its target.</p>
+      </section>
     </section>`;
   }
 
@@ -2817,16 +2995,38 @@
 
   // ── Weekly specials ────────────────────────────────────────────────────
   function specialsQueryString(offset = 0) {
-    const params = new URLSearchParams({
-      limit: "60",
-      offset: String(offset)
+    return buildSpecialsParams({
+      q: state.specialsQuery,
+      sort: state.specialsSort,
+      retailer: state.specialsRetailer,
+      category: state.specialsCategory,
+      offset
     });
-    if (state.specialsRetailer !== "all") params.set("retailer", state.specialsRetailer);
-    if (state.specialsCategory !== "all") params.set("category", state.specialsCategory);
-    return params.toString();
+  }
+
+  function clearSpecialsSearch({ focus = true } = {}) {
+    if (state.specialsSearchTimer) {
+      clearTimeout(state.specialsSearchTimer);
+      state.specialsSearchTimer = null;
+    }
+    state.specialsSearchSeq += 1;
+    state.specialsQuery = "";
+    const input = $("#specials-search");
+    if (input) {
+      input.value = "";
+      if (focus) input.focus();
+    }
+    const clear = $("#specials-search-clear");
+    if (clear) clear.hidden = true;
+    fetchSpecials({ append: false });
   }
 
   async function fetchSpecials({ append = false } = {}) {
+    if (state.specialsSearchTimer) {
+      clearTimeout(state.specialsSearchTimer);
+      state.specialsSearchTimer = null;
+    }
+    state.specialsSearchSeq += 1;
     const seq = ++state.specialsSeq;
     const offset = append ? (state.specials || []).length : 0;
     if (!append) state.specials = null;
@@ -2863,6 +3063,39 @@
     }
   }
 
+  function bindSpecialsControls() {
+    if (state.currentView !== "specials") return;
+    const input = $("#specials-search");
+    if (input) {
+      input.addEventListener("input", () => {
+        state.specialsQuery = input.value;
+        state.specialsSeq += 1;
+        const clear = $("#specials-search-clear");
+        if (clear) clear.hidden = !state.specialsQuery;
+        if (state.specialsSearchTimer) clearTimeout(state.specialsSearchTimer);
+        const searchSeq = ++state.specialsSearchSeq;
+        state.specialsSearchTimer = setTimeout(() => {
+          state.specialsSearchTimer = null;
+          if (searchSeq !== state.specialsSearchSeq) return;
+          fetchSpecials({ append: false });
+        }, 250);
+      });
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && state.specialsQuery) {
+          event.stopPropagation();
+          clearSpecialsSearch();
+        }
+      });
+    }
+    const select = $("#specials-sort");
+    if (select) {
+      select.addEventListener("change", () => {
+        state.specialsSort = SPECIALS_SORT_LABELS[select.value] ? select.value : "discount";
+        fetchSpecials({ append: false });
+      });
+    }
+  }
+
   function specialsViewMarkup() {
     return `<section class="page-view specials-view" aria-labelledby="specials-heading">
       <div class="page-heading">
@@ -2874,6 +3107,25 @@
         <div class="page-actions">
           <button type="button" class="btn btn-outline" data-action="refresh-specials">${icon("refresh")} Refresh specials</button>
         </div>
+      </div>
+      <div class="specials-controls">
+        <label class="search-field specials-search" for="specials-search">
+          ${icon("search")}
+          <span class="sr-only">Search specials</span>
+          <input id="specials-search" type="search" placeholder="Search specials, e.g. mango or pasta…" value="${esc(state.specialsQuery)}" autocomplete="off" enterkeyhint="search">
+          <button type="button" class="search-clear" id="specials-search-clear" data-action="clear-specials-search" aria-label="Clear specials search" ${state.specialsQuery ? "" : "hidden"}>${icon("close")}</button>
+        </label>
+        <label class="offer-sort specials-sort">
+          <span class="sr-only">Sort specials</span>
+          <select id="specials-sort" aria-label="Sort specials">
+            ${Object.entries(SPECIALS_SORT_LABELS)
+              .map(
+                ([value, label]) =>
+                  `<option value="${value}" ${state.specialsSort === value ? "selected" : ""}>${esc(label)}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
       </div>
       <div id="specials-filters" class="specials-filters"></div>
       <div id="specials-meta" class="catalogue-meta" aria-live="polite"></div>
@@ -2898,8 +3150,12 @@
       : "";
     const packSize = formatPackSize(item, item.name);
     const specialMeta = [item.brand, packSize].filter(Boolean).join(" · ");
+    const url = safeExternalUrl(item.product_url);
+    const storeLink = url
+      ? `<a class="btn btn-ghost btn-compact" href="${esc(url)}" target="_blank" rel="noopener noreferrer">View at ${esc(store)} ${icon("external")}</a>`
+      : "";
     const groupButton = item.group_slug
-      ? `<button type="button" class="btn btn-outline btn-compact" data-action="open-item" data-slug="${esc(item.group_slug)}">View group ${icon("arrow")}</button>`
+      ? `<button type="button" class="btn btn-outline btn-compact" data-action="open-item" data-slug="${esc(item.group_slug)}" data-store="${esc(item.retailer_id)}" data-offer-id="${esc(item.public_id)}">View group ${icon("arrow")}</button>`
       : "";
     return `<article class="special-card" style="--store-color:${color}">
       <div class="special-card__top">
@@ -2928,7 +3184,10 @@
       </div>
       <div class="special-card__foot">
         <span class="micro">Checked ${timeAgoEl(checked)} · ${esc(item.location_name || "Catalogue")}</span>
-        ${groupButton}
+        <div class="special-card__actions">
+          ${storeLink}
+          ${groupButton}
+        </div>
       </div>
     </article>`;
   }
@@ -2959,21 +3218,43 @@
     const specials = state.specials;
     const totalAllRetailers = state.specialsRetailers.reduce((sum, row) => sum + (Number(row.count) || 0), 0);
     const totalAllCategories = state.specialsCategories.reduce((sum, row) => sum + (Number(row.count) || 0), 0);
+    const retailerRows = state.specialsRetailers.map((row) => ({
+      id: row.retailer_id,
+      name: retailerName(row.retailer_id, row.retailer_name),
+      count: row.count
+    }));
+    if (
+      state.specialsRetailer !== "all" &&
+      !retailerRows.some((row) => row.id === state.specialsRetailer)
+    ) {
+      retailerRows.push({
+        id: state.specialsRetailer,
+        name: retailerName(state.specialsRetailer),
+        count: 0
+      });
+    }
+    const categoryRows = state.specialsCategories.map((row) => ({
+      id: row.category,
+      name: categoryLabel(row.category),
+      count: row.count
+    }));
+    if (
+      state.specialsCategory !== "all" &&
+      !categoryRows.some((row) => row.id === state.specialsCategory)
+    ) {
+      categoryRows.push({
+        id: state.specialsCategory,
+        name: categoryLabel(state.specialsCategory),
+        count: 0
+      });
+    }
     const retailerButtons = [
       { id: "all", name: "All stores", count: totalAllRetailers || state.specialsTotal },
-      ...state.specialsRetailers.map((row) => ({
-        id: row.retailer_id,
-        name: retailerName(row.retailer_id, row.retailer_name),
-        count: row.count
-      }))
+      ...retailerRows
     ];
     const categoryButtons = [
       { id: "all", name: "All aisles", count: totalAllCategories || state.specialsTotal },
-      ...state.specialsCategories.map((row) => ({
-        id: row.category,
-        name: categoryLabel(row.category),
-        count: row.count
-      }))
+      ...categoryRows
     ];
     filters.innerHTML = `<div class="specials-filter-row">
         <span class="rail-label">Store</span>
@@ -2990,14 +3271,19 @@
     const loadMore = specials.length < state.specialsTotal
       ? `<button type="button" class="btn btn-outline" data-action="load-more-specials" ${state.specialsLoading ? "disabled" : ""}>${state.specialsLoading ? "Loading…" : `Load more specials (${specials.length} of ${state.specialsTotal})`}</button>`
       : "";
+    const sortLabel = SPECIALS_SORT_LABELS[state.specialsSort] || SPECIALS_SORT_LABELS.discount;
     meta.innerHTML = `<span><strong>${specials.length}</strong> of ${state.specialsTotal} specials${state.specialsError ? ` · ${esc(state.specialsError)}` : ""}</span>
-      <span class="meta-sort">${loadMore || "Biggest discounts first"}</span>`;
+      <span class="meta-sort">${loadMore || esc(sortLabel)}</span>`;
     if (!specials.length) {
+      const hasFilters =
+        Boolean(String(state.specialsQuery || "").trim()) ||
+        state.specialsRetailer !== "all" ||
+        state.specialsCategory !== "all";
       grid.innerHTML = `<div class="inline-empty">
         <span class="inline-empty__art" aria-hidden="true">🏷️</span>
-        <h3>No fresh specials match those filters.</h3>
-        <p>Try another store or aisle. Older catalogue snapshots are excluded from comparisons.</p>
-        <button type="button" class="btn btn-outline" data-action="clear-specials-filters">Show all specials</button>
+        <h3>${hasFilters ? "No fresh specials match your search and filters." : "No fresh specials match those filters."}</h3>
+        <p>Try another search, store or aisle. Older catalogue snapshots are excluded from comparisons.</p>
+        <button type="button" class="btn btn-outline" data-action="clear-specials-filters">Clear search &amp; filters</button>
       </div>`;
       return;
     }
@@ -3067,9 +3353,22 @@
       portionCents != null ? `Recipe portion ≈ ${money(portionCents)}` : null,
       recipe.estimated_total_cents != null ? `Pack cost ≈ ${money(recipe.estimated_total_cents)}` : null
     ].filter(Boolean);
+    const ingredientSlugs = recipeIngredientSlugs(recipe);
+    const missingSlugs = missingRecipeSlugs(recipe, state.list);
+    const addToListLabel =
+      missingSlugs.length === 0
+        ? `${icon("check")} All ingredients in my list`
+        : missingSlugs.length === ingredientSlugs.length
+          ? `${icon("plus")} Add ingredients to my list`
+          : `${icon("plus")} Add ${missingSlugs.length} missing ingredient${missingSlugs.length === 1 ? "" : "s"}`;
+    const addToListButton = ingredientSlugs.length
+      ? `<div class="recipe-card__actions">
+          <button type="button" class="btn btn-outline btn-compact" data-action="add-recipe-to-list" data-slugs="${esc(ingredientSlugs.join(","))}" ${missingSlugs.length ? "" : "disabled"}>${addToListLabel}</button>
+        </div>`
+      : "";
     const featured = (recipe.featured_items || []).map((item) => {
       const price = item.offer ? `<strong>${money(item.offer.price_cents)}</strong>` : "";
-      return `<button type="button" class="recipe-feature" data-action="open-item" data-slug="${esc(item.group_slug)}">
+      return `<button type="button" class="recipe-feature" data-action="open-item" data-slug="${esc(item.group_slug)}" data-store="${esc(recipe.retailer_id)}"${item.offer ? ` data-offer-id="${esc(item.offer.public_id)}"` : ""}>
         <span>${esc(item.group_name || item.group_slug)}</span>
         ${item.reason ? `<em>${esc(item.reason)}</em>` : ""}
         ${price}
@@ -3096,7 +3395,7 @@
           fallback: "🥄"
         })}
         <div class="recipe-ingredient__text">
-          <button type="button" class="recipe-link" data-action="open-item" data-slug="${esc(item.group_slug)}">${esc(item.group_name || item.group_slug)}</button>
+          <button type="button" class="recipe-link" data-action="open-item" data-slug="${esc(item.group_slug)}" data-store="${esc(recipe.retailer_id)}"${offer ? ` data-offer-id="${esc(offer.public_id)}"` : ""}>${esc(item.group_name || item.group_slug)}</button>
           ${detailLine ? `<span>${esc(detailLine)}</span>` : ""}
         </div>
         <div class="recipe-ingredient__price">${price}</div>
@@ -3119,6 +3418,7 @@
         <p class="recipe-card__description">${esc(recipe.description)}</p>
         <div class="recipe-card__meta">${metaBits.map((bit) => `<span>${esc(bit)}</span>`).join("")}</div>
       </header>
+      ${addToListButton}
       ${featured ? `<div class="recipe-featured" aria-label="Featured ingredients">${featured}</div>` : ""}
       <div class="recipe-card__body">
         <section class="recipe-panel" aria-label="Ingredients">
@@ -3214,6 +3514,7 @@
     updateInstallButtons();
 
     if (name === "specials" && !state.unauthorized) {
+      bindSpecialsControls();
       updateSpecialsView();
       ensureSpecialsLoaded();
     }
@@ -3328,6 +3629,11 @@
     state.pricePromises.clear();
     state.dialogItems.clear();
     state.specialsSeq += 1;
+    state.specialsSearchSeq += 1;
+    if (state.specialsSearchTimer) {
+      clearTimeout(state.specialsSearchTimer);
+      state.specialsSearchTimer = null;
+    }
     state.specials = null;
     state.specialsTotal = 0;
     state.specialsLoading = false;
@@ -3537,6 +3843,14 @@
         if (!state.groupsLoading) fetchGroupsPage({ append: true });
         break;
       }
+      case "toggle-product-results": {
+        event.preventDefault();
+        state.productResultsExpanded = !state.productResultsExpanded;
+        renderProductResults();
+        const toggle = $('#product-results [data-action="toggle-product-results"]');
+        if (toggle) toggle.focus();
+        break;
+      }
       case "refresh-data": {
         event.preventDefault();
         refreshData();
@@ -3565,10 +3879,28 @@
         fetchSpecials({ append: false });
         break;
       }
+      case "clear-specials-search": {
+        event.preventDefault();
+        clearSpecialsSearch();
+        break;
+      }
       case "clear-specials-filters": {
         event.preventDefault();
+        if (state.specialsSearchTimer) {
+          clearTimeout(state.specialsSearchTimer);
+          state.specialsSearchTimer = null;
+        }
+        state.specialsSearchSeq += 1;
+        state.specialsQuery = "";
         state.specialsRetailer = "all";
         state.specialsCategory = "all";
+        state.specialsSort = "discount";
+        const input = $("#specials-search");
+        if (input) input.value = "";
+        const clear = $("#specials-search-clear");
+        if (clear) clear.hidden = true;
+        const select = $("#specials-sort");
+        if (select) select.value = "discount";
         fetchSpecials({ append: false });
         break;
       }
@@ -3600,7 +3932,13 @@
         state.variantFilters = next;
         state.offerLimit = OFFER_INITIAL_LIMIT;
         state.similarLimit = OFFER_INITIAL_LIMIT;
-        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        state.similarAutoDismissed = false;
+        if (state.currentItemSlug) {
+          renderItemDialogBody(state.currentItemSlug);
+          if (!focusSheetControl('[data-action="filter-variant"]', { "data-key": key, "data-value": value })) {
+            focusSheetControl("[data-offer-search]");
+          }
+        }
         break;
       }
       case "clear-variants": {
@@ -3608,15 +3946,24 @@
         state.variantFilters = {};
         state.offerLimit = OFFER_INITIAL_LIMIT;
         state.similarLimit = OFFER_INITIAL_LIMIT;
-        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        state.similarAutoDismissed = false;
+        if (state.currentItemSlug) {
+          renderItemDialogBody(state.currentItemSlug);
+          focusSheetControl("[data-offer-search]");
+        }
         break;
       }
       case "filter-offer-store": {
         event.preventDefault();
-        state.offerStore = actionEl.getAttribute("data-value") || "all";
+        const storeValue = actionEl.getAttribute("data-value") || "all";
+        state.offerStore = storeValue;
         state.offerLimit = OFFER_INITIAL_LIMIT;
         state.similarLimit = OFFER_INITIAL_LIMIT;
-        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        state.similarAutoDismissed = false;
+        if (state.currentItemSlug) {
+          renderItemDialogBody(state.currentItemSlug);
+          focusSheetControl('[data-action="filter-offer-store"]', { "data-value": storeValue });
+        }
         break;
       }
       case "clear-offer-filters": {
@@ -3626,7 +3973,11 @@
         state.variantFilters = {};
         state.offerLimit = OFFER_INITIAL_LIMIT;
         state.similarLimit = OFFER_INITIAL_LIMIT;
-        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        state.similarAutoDismissed = false;
+        if (state.currentItemSlug) {
+          renderItemDialogBody(state.currentItemSlug);
+          focusSheetControl("[data-offer-search]");
+        }
         break;
       }
       case "show-more-offers": {
@@ -3637,8 +3988,13 @@
       }
       case "toggle-similar": {
         event.preventDefault();
-        state.similarOpen = !state.similarOpen;
-        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        const autoOpen = actionEl.getAttribute("data-auto-open") === "true";
+        if (autoOpen) state.similarAutoDismissed = !state.similarAutoDismissed;
+        else state.similarOpen = !state.similarOpen;
+        if (state.currentItemSlug) {
+          renderItemDialogBody(state.currentItemSlug);
+          focusSheetControl(".similar-toggle");
+        }
         break;
       }
       case "show-more-similar": {
@@ -3656,6 +4012,17 @@
         event.preventDefault();
         const slug = actionEl.getAttribute("data-slug");
         if (!slug) break;
+        const store = actionEl.getAttribute("data-store");
+        const offerId = actionEl.getAttribute("data-offer-id");
+        if (store || offerId) {
+          state.pendingSheetContext = {
+            slug,
+            store: store || "all",
+            offerId: offerId || null
+          };
+        } else {
+          state.pendingSheetContext = null;
+        }
         if (location.hash === `#/item/${encodeURIComponent(slug)}`) {
           handleHashChange();
         } else {
@@ -3720,6 +4087,24 @@
         event.preventDefault();
         const key = currentListKey();
         if (key) fetchCompare(key);
+        break;
+      }
+      case "add-recipe-to-list": {
+        event.preventDefault();
+        const slugs = String(actionEl.getAttribute("data-slugs") || "")
+          .split(",")
+          .map((slug) => slug.trim())
+          .filter(Boolean);
+        const missing = [...new Set(slugs)].filter((slug) => !state.list.includes(slug));
+        if (!missing.length) {
+          toast("All ingredients are already in your list");
+          break;
+        }
+        state.list = [...state.list, ...missing];
+        saveList();
+        updateListBadges();
+        toast(`${missing.length} ingredient${missing.length === 1 ? "" : "s"} added to your list`);
+        updateRecipesView();
         break;
       }
       case "install-app": {
@@ -3861,6 +4246,7 @@
         state.offerSearch = input.value;
         state.offerLimit = OFFER_INITIAL_LIMIT;
         state.similarLimit = OFFER_INITIAL_LIMIT;
+        state.similarAutoDismissed = false;
         renderItemDialogBody(state.currentItemSlug);
         const next = els.itemDialogContent.querySelector("[data-offer-search]");
         if (next) {
@@ -3940,6 +4326,8 @@
   function init() {
     updateTokenButton();
     updateListBadges();
+    updateWatchBadges();
+    updateWatchCardMarkers();
     updateOfflineUi();
     updateInstallButtons();
     bindEvents();

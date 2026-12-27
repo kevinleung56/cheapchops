@@ -37,7 +37,9 @@
         <a href="#/list" class="nav-link" data-nav-link="list">
           My list <span class="count-badge js-list-count" hidden>0</span>
         </a>
-        <a href="#/data" class="nav-link" data-nav-link="data">Data</a>
+        <a href="#/data" class="nav-link" data-nav-link="data">
+          Data <span class="count-badge js-watch-count" hidden>0</span>
+        </a>
       </nav>
 
       <div class="header-tools">
@@ -90,7 +92,10 @@
       <span>My list</span>
     </a>
     <a href="#/data" class="tab-link" data-nav-link="data">
-      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m7 10V5m7 14v-7"/></svg>
+      <span class="tab-icon-wrap">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m7 10V5m7 14v-7"/></svg>
+        <span class="count-badge js-watch-count" hidden>0</span>
+      </span>
       <span>Data</span>
     </a>
   </nav>

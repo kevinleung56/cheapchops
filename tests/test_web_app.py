@@ -82,7 +82,8 @@ def test_pwa_assets_manifest_icons_and_service_worker(session_factory, tmp_path)
             assert icon_response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         sw = test_client.get("/sw.js").text
-        assert "cheapchop-shell-v5" in sw
+        assert "cheapchop-shell-v6" in sw
+        assert "cheapchop-shell-v5" not in sw
         assert "cheapchop-shell-v4" not in sw
         assert "cheapchop-api-v1" in sw
         assert "X-Cheapchop-Cache" in sw
@@ -459,7 +460,8 @@ def test_pwa_group_sheet_ux_contract():
     styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
     sw = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
 
-    assert "cheapchop-shell-v5" in sw
+    assert "cheapchop-shell-v6" in sw
+    assert "cheapchop-shell-v5" not in sw
     assert "cheapchop-shell-v4" not in sw
 
     for marker in [
@@ -692,6 +694,362 @@ process.stdout.write(JSON.stringify({{
     assert result["winAll"] == {"visible": 3, "total": 3, "showing": 3, "hasMore": False}
     assert result["constants"] == [12, 25]
 
+
+
+def test_pwa_catalogue_product_search_order_toggle_and_watch_badge_contract():
+    index = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    catalogue = app_js.split("function catalogueMarkup", 1)[1].split("function updateCatalogueResults", 1)[0]
+    assert 'id="product-results-section"' in catalogue
+    assert 'id="item-grid"' in catalogue
+    assert catalogue.index('id="product-results-section"') < catalogue.index('id="catalogue-meta"')
+    assert catalogue.index('id="product-results-section"') < catalogue.index('id="item-grid"')
+    assert ".product-results-section" in styles
+
+    assert "PRODUCT_RESULTS_INITIAL = 4" in app_js
+    assert "productResultsExpanded: false" in app_js
+    assert "toggle-product-results" in app_js
+    assert "Show all ${results.length}" in app_js
+    assert "Show fewer" in app_js
+    render_products = app_js.split("function renderProductResults", 1)[1].split("function scheduleProductSearch", 1)[0]
+    assert "productResultsExpanded" in render_products
+    assert "toggle-product-results" in render_products
+    assert "PRODUCT_RESULTS_INITIAL" in render_products
+
+    product_card = app_js.split("function productCardMarkup", 1)[1].split("function renderProductResults", 1)[0]
+    assert 'data-store="${esc(product.retailer_id)}"' in product_card
+    assert 'data-offer-id="${esc(product.public_id)}"' in product_card
+
+    item_card = app_js.split("function itemCardMarkup", 1)[1].split("function heroMarkup", 1)[0]
+    assert 'data-watch-badge="${esc(item.slug)}"' in item_card
+    assert "Watching ≤" in app_js
+    assert "function updateWatchBadges" in app_js
+    assert "function updateWatchCardMarkers" in app_js
+    assert index.count("js-watch-count") >= 2
+    assert ".item-card__watch" in styles
+
+
+def test_pwa_group_sheet_deep_link_context_and_focus_offer_contract():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    for marker in [
+        "pendingSheetContext: null",
+        "focusOfferId: null",
+        "focusOfferScrolled: false",
+        "similarAutoDismissed: false",
+    ]:
+        assert marker in app_js, marker
+
+    open_item = app_js.split('case "open-item": {', 1)[1].split('case "open-product": {', 1)[0]
+    assert 'getAttribute("data-store")' in open_item
+    assert 'getAttribute("data-offer-id")' in open_item
+    assert "state.pendingSheetContext = {" in open_item
+    assert "slug" in open_item and "store" in open_item and "offerId" in open_item
+
+    open_dialog = app_js.split("async function openItemDialog", 1)[1].split("function selectUnitVariant", 1)[0]
+    assert "state.pendingSheetContext" in open_dialog
+    assert 'state.offerStore = pending.store || "all"' in open_dialog
+    assert "state.focusOfferId = pending.offerId || null" in open_dialog
+    assert "state.focusOfferScrolled = false" in open_dialog
+    assert "state.pendingSheetContext = null" in open_dialog
+
+    reset = app_js.split("function resetOfferSheetState", 1)[1].split("function renderItemDialogBody", 1)[0]
+    assert "state.focusOfferId = null" in reset
+    assert "state.focusOfferScrolled = false" in reset
+    assert "state.similarAutoDismissed = false" in reset
+
+    offers = app_js.split("function offersMarkup", 1)[1].split("function resetOfferSheetState", 1)[0]
+    assert "state.focusOfferId" in offers
+    assert "focusWindowLimit" in offers
+    row = app_js.split("function offerCardMarkup", 1)[1].split("function offersMarkup", 1)[0]
+    assert 'data-offer-id="${esc(offer.public_id)}"' in row
+    assert "is-focused" in row
+    assert 'state.focusOfferId === offer.public_id' in row or "state.focusOfferId" in row
+    assert "scrollIntoView({ block: \"center\" })" in app_js
+    assert "requestAnimationFrame" in app_js
+    assert ".offer-row.is-focused" in styles
+
+    specials = app_js.split("function specialCardMarkup", 1)[1].split("function updateSpecialsView", 1)[0]
+    assert 'data-store="${esc(item.retailer_id)}"' in specials
+    assert 'data-offer-id="${esc(item.public_id)}"' in specials
+
+    recipes = app_js.split("function recipeCardMarkup", 1)[1].split("function updateRecipesView", 1)[0]
+    assert 'data-store="${esc(recipe.retailer_id)}"' in recipes
+    assert 'data-offer-id="${esc(offer.public_id)}"' in recipes
+    assert 'data-offer-id="${esc(item.offer.public_id)}"' in recipes
+
+    plan = app_js.split("function planMarkup", 1)[1].split("function missingMarkup", 1)[0]
+    assert 'data-store="${esc(group.retailerId)}"' in plan
+    assert 'data-offer-id="${esc(offer.public_id)}"' in plan
+
+
+def test_pwa_my_list_remove_and_recipe_add_contract():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    plan = app_js.split("function planMarkup", 1)[1].split("function missingMarkup", 1)[0]
+    assert 'data-action="remove-from-list"' in plan
+    assert 'aria-label="Remove ${esc(item.name)} from my list"' in plan
+    assert "store-item__side" in plan
+    assert ".store-item__side" in styles
+
+    recipes = app_js.split("function recipeCardMarkup", 1)[1].split("function updateRecipesView", 1)[0]
+    assert 'data-action="add-recipe-to-list"' in recipes
+    assert 'data-slugs="${esc(ingredientSlugs.join(","))}"' in recipes
+    assert "All ingredients in my list" in recipes
+    assert "Add ingredients to my list" in recipes
+    assert "missing ingredient" in recipes
+    assert "recipeIngredientSlugs(recipe)" in recipes
+    assert "missingRecipeSlugs(recipe, state.list)" in recipes
+    assert ".recipe-card__actions" in styles
+
+    handler = app_js.split('case "add-recipe-to-list": {', 1)[1].split('case "install-app": {', 1)[0]
+    assert "saveList()" in handler
+    assert "updateListBadges()" in handler
+    assert "updateRecipesView()" in handler
+    assert "toast(" in handler
+    assert "data-slugs" in handler
+
+
+def test_pwa_watchlist_surfacing_contract():
+    index = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    assert index.count('class="count-badge js-watch-count"') >= 2
+    assert index.count("js-watch-count") >= 2
+
+    assert "function updateWatchBadges" in app_js
+    assert "$$(\".js-watch-count\")" in app_js
+    init_js = app_js.split("function init()", 1)[1].split("init();", 1)[0]
+    assert "updateWatchBadges()" in init_js
+    assert "updateWatchCardMarkers()" in init_js
+
+    refresh = app_js.split("function refreshWatchUi", 1)[1].split("function openWatchDialog", 1)[0]
+    assert 'const list = $("#watch-list")' in refresh
+    assert '$("#list-watch-list")' in refresh
+    assert "updateWatchBadges()" in refresh
+    assert "updateWatchCardMarkers()" in refresh
+
+    list_view = app_js.split("function listViewMarkup", 1)[1].split("function removeListItem", 1)[0]
+    assert 'id="list-watch-list"' in list_view
+    assert "watchesMarkup()" in list_view
+
+    watches = app_js.split("function watchesMarkup", 1)[1].split("function refreshWatchUi", 1)[0]
+    assert "watchNowSuffix(entry)" in watches
+    assert "now ${money(cheapest.price_cents)}" in app_js
+    assert ".list-watches" in styles
+
+
+def test_pwa_specials_search_sort_and_store_link_contract():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    for marker in [
+        'specialsQuery: ""',
+        'specialsSort: "discount"',
+        "specialsSearchSeq: 0",
+        "specialsSearchTimer: null",
+    ]:
+        assert marker in app_js, marker
+
+    view = app_js.split("function specialsViewMarkup", 1)[1].split("function specialCardMarkup", 1)[0]
+    assert 'id="specials-search"' in view
+    assert 'id="specials-sort"' in view
+    assert 'data-action="clear-specials-search"' in view
+    assert "SPECIALS_SORT_LABELS" in view
+
+    query = app_js.split("function specialsQueryString", 1)[1].split("async function fetchSpecials", 1)[0]
+    assert "buildSpecialsParams" in query
+    assert "q: state.specialsQuery" in query
+    assert "sort: state.specialsSort" in query
+    assert "retailer: state.specialsRetailer" in query
+    assert "category: state.specialsCategory" in query
+
+    fetch = app_js.split("async function fetchSpecials", 1)[1].split("function ensureSpecialsLoaded", 1)[0]
+    assert "specialsQueryString(offset)" in fetch
+    assert "append ? (state.specials || []).length : 0" in fetch
+    assert "if (!append) state.specials = null" in fetch
+
+    assert "function bindSpecialsControls" in app_js
+    bind = app_js.split("function bindSpecialsControls", 1)[1].split("function specialCardMarkup", 1)[0]
+    assert "specialsQuery" in bind
+    assert "specialsSearchTimer" in bind
+    assert "250" in bind
+    assert 'getElementById' not in bind  # uses $(id) helper
+    assert "$(\"#specials-search\")" in bind
+    assert "$(\"#specials-sort\")" in bind
+
+    specials = app_js.split("function specialCardMarkup", 1)[1].split("function updateSpecialsView", 1)[0]
+    assert "safeExternalUrl(item.product_url)" in specials
+    assert "View at ${esc(store)}" in specials
+    assert 'class="special-card__actions"' in specials
+    assert ".special-card__actions" in styles
+
+    handlers = app_js.split("function handleAction", 1)[1].split("function bindEvents", 1)[0]
+    assert 'case "clear-specials-search"' in handlers
+    assert 'case "clear-specials-filters"' in handlers
+    clear_filters = handlers.split('case "clear-specials-filters": {', 1)[1].split('case "load-more-specials": {', 1)[0]
+    assert "state.specialsQuery = \"\"" in clear_filters
+    assert "state.specialsRetailer = \"all\"" in clear_filters
+    assert "state.specialsCategory = \"all\"" in clear_filters
+    assert "state.specialsSort = \"discount\"" in clear_filters
+    assert "state.specialsQuery" in handlers
+
+
+def test_pwa_group_sheet_similar_auto_focus_and_aria_contract():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    offers = app_js.split("function offersMarkup", 1)[1].split("function resetOfferSheetState", 1)[0]
+    assert "shouldAutoOpenSimilar" in offers
+    assert "similarAutoDismissed" in offers
+    assert 'data-auto-open="${similarAuto ? "true" : "false"}"' in offers or "data-auto-open" in offers
+    assert "Similar products matching your filters" in offers
+    assert 'aria-live="polite"' in offers
+    assert "aria-expanded" in offers
+
+    toggle = app_js.split('case "toggle-similar": {', 1)[1].split('case "show-more-similar": {', 1)[0]
+    assert "data-auto-open" in toggle
+    assert "state.similarAutoDismissed" in toggle
+    assert "state.similarOpen" in toggle
+
+    assert app_js.count("state.similarAutoDismissed = false") >= 4
+    assert "function focusSheetControl" in app_js
+    for action, next_action, expected in [
+        ("filter-variant", "clear-variants", "focusSheetControl"),
+        ("filter-offer-store", "clear-offer-filters", "focusSheetControl"),
+        ("clear-offer-filters", "show-more-offers", "[data-offer-search]"),
+    ]:
+        block = app_js.split(f'case "{action}": {{', 1)[1].split(f'case "{next_action}": {{', 1)[0]
+        assert expected in block, action
+        assert "state.similarAutoDismissed = false" in block, action
+    assert "state.similarAutoDismissed = false" in app_js.split('const input = event.target?.closest?.("[data-offer-search]")', 1)[1].split("});", 1)[0]
+    assert ".similar-block" in styles and ".similar-toggle" in styles
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is needed to run the JS specials and recipe helpers")
+def test_pwa_specials_and_recipe_helpers():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    helpers = _unit_variant_helper_source(app_js)
+    script = f"""
+const source = {json.dumps(helpers)};
+const api = new Function(source + "\\nreturn {{ buildSpecialsParams, recipeIngredientSlugs, missingRecipeSlugs, SPECIALS_SORT_LABELS }};")();
+const recipe = {{
+  ingredients: [
+    {{ group_slug: "pasta" }},
+    {{ group_slug: "tomato" }},
+    {{ group_slug: "pasta" }},
+    {{ group_slug: null }},
+    {{}}
+  ]
+}};
+process.stdout.write(JSON.stringify({{
+  defaultParams: Object.fromEntries(new URLSearchParams(api.buildSpecialsParams({{}}))),
+  searchParams: Object.fromEntries(new URLSearchParams(api.buildSpecialsParams({{
+    q: "  mango ",
+    sort: "unit",
+    retailer: "coles",
+    category: "produce",
+    offset: 60
+  }}))),
+  endingParams: Object.fromEntries(new URLSearchParams(api.buildSpecialsParams({{
+    q: "milk",
+    sort: "ending",
+    retailer: "all",
+    category: "all",
+    offset: 0
+  }}))),
+  badSortParams: Object.fromEntries(new URLSearchParams(api.buildSpecialsParams({{ sort: "nonsense" }}))),
+  labels: api.SPECIALS_SORT_LABELS,
+  slugs: api.recipeIngredientSlugs(recipe),
+  missingAll: api.missingRecipeSlugs(recipe, []),
+  missingSome: api.missingRecipeSlugs(recipe, ["pasta"]),
+  missingNone: api.missingRecipeSlugs(recipe, ["pasta", "tomato"]),
+  missingEmpty: api.missingRecipeSlugs({{}}, ["pasta"])
+}}));
+"""
+    completed = subprocess.run(
+        ["node", "-e", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    result = json.loads(completed.stdout)
+    assert result["defaultParams"] == {"limit": "60", "offset": "0", "sort": "discount"}
+    assert result["searchParams"] == {
+        "limit": "60",
+        "offset": "60",
+        "q": "mango",
+        "sort": "unit",
+        "retailer": "coles",
+        "category": "produce",
+    }
+    assert result["endingParams"] == {
+        "limit": "60",
+        "offset": "0",
+        "q": "milk",
+        "sort": "ending",
+    }
+    assert result["badSortParams"]["sort"] == "discount"
+    assert result["labels"] == {
+        "discount": "Biggest discount",
+        "unit": "Lowest unit price",
+        "ending": "Ending soon",
+    }
+    assert result["slugs"] == ["pasta", "tomato"]
+    assert result["missingAll"] == ["pasta", "tomato"]
+    assert result["missingSome"] == ["tomato"]
+    assert result["missingNone"] == []
+    assert result["missingEmpty"] == []
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is needed to run the JS sheet focus-window helpers")
+def test_pwa_sheet_focus_window_and_similar_auto_helpers():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    helpers = _unit_variant_helper_source(app_js)
+    script = f"""
+const source = {json.dumps(helpers)};
+const api = new Function(source + "\\nreturn {{ focusWindowLimit, shouldAutoOpenSimilar }};")();
+const offers = [
+  {{ public_id: "a" }},
+  {{ public_id: "b" }},
+  {{ public_id: "c" }},
+  {{ public_id: "d" }}
+];
+process.stdout.write(JSON.stringify({{
+  base: api.focusWindowLimit(offers, 2, null),
+  within: api.focusWindowLimit(offers, 2, "b"),
+  beyond: api.focusWindowLimit(offers, 2, "d"),
+  missing: api.focusWindowLimit(offers, 2, "zzz"),
+  autoTrue: api.shouldAutoOpenSimilar({{ hasActiveFilters: true, comparableCount: 0, similarCount: 2, dismissed: false }}),
+  autoNoFilters: api.shouldAutoOpenSimilar({{ hasActiveFilters: false, comparableCount: 0, similarCount: 2, dismissed: false }}),
+  autoComparable: api.shouldAutoOpenSimilar({{ hasActiveFilters: true, comparableCount: 1, similarCount: 2, dismissed: false }}),
+  autoNoSimilar: api.shouldAutoOpenSimilar({{ hasActiveFilters: true, comparableCount: 0, similarCount: 0, dismissed: false }}),
+  autoDismissed: api.shouldAutoOpenSimilar({{ hasActiveFilters: true, comparableCount: 0, similarCount: 2, dismissed: true }})
+}}));
+"""
+    completed = subprocess.run(
+        ["node", "-e", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    result = json.loads(completed.stdout)
+    assert result == {
+        "base": 2,
+        "within": 2,
+        "beyond": 4,
+        "missing": 2,
+        "autoTrue": True,
+        "autoNoFilters": False,
+        "autoComparable": False,
+        "autoNoSimilar": False,
+        "autoDismissed": False,
+    }
 
 def test_resolve_web_dir_works_from_foreign_cwd(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)

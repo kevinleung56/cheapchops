@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from cheapchop.api.app import create_app
+from cheapchop.catalogue.queries import list_specials_page
 from cheapchop.catalogue.recipes import load_recipes_seed
 from cheapchop.catalogue.seed import load_seed
 from cheapchop.models import Recipe
@@ -124,7 +125,12 @@ def test_specials_endpoint_returns_fresh_discounts_and_facets(session_factory, t
         assert filtered.status_code == 200
         assert [i["group_slug"] for i in filtered.json()["specials"]] == ["mangoes"]
         assert filtered.json()["total"] == 1
-        assert filtered.json()["retailers"] == body["retailers"]
+        assert filtered.json()["retailers"] == [
+            {"retailer_id": "coles", "retailer_name": "Coles", "count": 1}
+        ]
+        assert filtered.json()["categories"] == [
+            {"category": "produce", "count": 1}
+        ]
 
 
 def test_specials_collapse_variants_and_paginate_collapsed_counts(
@@ -213,6 +219,390 @@ def test_specials_collapse_variants_and_paginate_collapsed_counts(
         assert second_page["count"] == 1
         assert second_page["specials"][0]["price_cents"] == 600
         assert second_page["specials"][0]["variant_count"] == 1
+
+
+def test_specials_search_matches_tokens_fields_and_collapsed_variants(session_factory):
+    with session_factory() as session:
+        mango_sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="mango-1",
+            name="Mangoes 1kg",
+            price_cents=250,
+            regular_price_cents=400,
+            offer_kind="promotion",
+            promotion_label="Half Price",
+            size_text="1kg",
+            valid_until=(NOW + timedelta(days=3)).date(),
+        )
+        mango_sku.brand = "Sunny Farm"
+        link_group(
+            session,
+            ensure_group(session, "mangoes", name="Mangoes", category="produce"),
+            mango_sku,
+        )
+
+        brie_sku, _ = add_offer(
+            session,
+            retailer_id="iga",
+            external_sku="brie-1",
+            name="Brie Cheese 200g",
+            price_cents=600,
+            regular_price_cents=1000,
+            offer_kind="promotion",
+            promotion_label="40% Off",
+            size_text="200g",
+            valid_until=(NOW + timedelta(days=3)).date(),
+        )
+        brie_sku.brand = "Meadow"
+        link_group(
+            session,
+            ensure_group(session, "brie-cheese", name="Brie Cheese", category="dairy"),
+            brie_sku,
+        )
+
+        toilet_group = ensure_group(
+            session, "toilet-paper", name="Toilet Paper", category="household"
+        )
+        for sku_name, external_sku in [
+            ("Toilet Paper 4 Pack", "tp-4"),
+            ("Toilet Paper Quilted 8 Pack", "tp-8"),
+        ]:
+            toilet_sku, _ = add_offer(
+                session,
+                retailer_id="coles",
+                external_sku=external_sku,
+                name=sku_name,
+                price_cents=500,
+                regular_price_cents=800,
+                offer_kind="promotion",
+                promotion_label="Save 38%",
+                valid_until=(NOW + timedelta(days=3)).date(),
+            )
+            link_group(session, toilet_group, toilet_sku)
+        session.commit()
+
+        def results(q=None, **kwargs):
+            page = list_specials_page(session, q=q, now=NOW, **kwargs)
+            return [(item.group_slug, item.variant_count) for item in page.specials]
+
+        assert results("  MANGOES   half ") == [("mangoes", 1)]
+        assert results("sunny 1kg") == [("mangoes", 1)]
+        assert results("meadow") == [("brie-cheese", 1)]
+        assert results("200g") == [("brie-cheese", 1)]
+        assert results("40% off") == [("brie-cheese", 1)]
+        assert results("household") == [("toilet-paper", 2)]
+        assert results("iga") == [("brie-cheese", 1)]
+        assert results("brie-cheese") == [("brie-cheese", 1)]
+        assert results("quilted") == [("toilet-paper", 2)]
+        assert results("quilted 4 pack") == []
+        assert results("zzz") == []
+        assert results("   ") == [
+            ("brie-cheese", 1),
+            ("toilet-paper", 2),
+            ("mangoes", 1),
+        ]
+        assert results("half price", retailer_id="coles", category="produce") == [
+            ("mangoes", 1)
+        ]
+        assert results("half price", retailer_id="iga") == []
+        assert results("pack", retailer_id="coles", category="household") == [
+            ("toilet-paper", 2)
+        ]
+
+
+def test_specials_sort_unit_discount_ending_and_unknown_fallback(session_factory):
+    with session_factory() as session:
+        coffee = ensure_group(
+            session, "coffee", name="Coffee", category="pantry", default_unit="kg"
+        )
+        specs = [
+            ("coles", "coffee-a", "Coles Coffee 1kg", 1200, 2400, Decimal("1"), None),
+            ("iga", "coffee-b", "IGA Coffee 2kg", 1800, 2000, Decimal("2"), 2),
+            ("aldi", "coffee-c", "ALDI Coffee 500g", 700, 1000, Decimal("0.5"), 1),
+            ("coles", "coffee-d", "Coles Coffee Value 1kg", 800, 1000, Decimal("1"), 1),
+        ]
+        for retailer_id, external_sku, name, price, regular, base_quantity, end_days in specs:
+            sku, _ = add_offer(
+                session,
+                retailer_id=retailer_id,
+                external_sku=external_sku,
+                name=name,
+                price_cents=price,
+                regular_price_cents=regular,
+                offer_kind="promotion",
+                promotion_label="Special",
+                valid_until=(
+                    (NOW + timedelta(days=end_days)).date()
+                    if end_days is not None
+                    else None
+                ),
+            )
+            link_group(
+                session,
+                coffee,
+                sku,
+                base_quantity=base_quantity,
+                base_unit="kg",
+            )
+        session.commit()
+
+        def public_ids(sort, **kwargs):
+            page = list_specials_page(session, sort=sort, now=NOW, **kwargs)
+            return [item.offer.public_id for item in page.specials], page
+
+        ids, _ = public_ids("discount")
+        assert ids == [
+            "coles_coffee-a",
+            "aldi_coffee-c",
+            "coles_coffee-d",
+            "iga_coffee-b",
+        ]
+        ids, _ = public_ids("unit")
+        assert ids == [
+            "coles_coffee-d",
+            "iga_coffee-b",
+            "coles_coffee-a",
+            "aldi_coffee-c",
+        ]
+        ids, _ = public_ids("ending")
+        assert ids == [
+            "aldi_coffee-c",
+            "coles_coffee-d",
+            "iga_coffee-b",
+            "coles_coffee-a",
+        ]
+        ids, _ = public_ids("recent")
+        assert ids == [
+            "coles_coffee-a",
+            "aldi_coffee-c",
+            "coles_coffee-d",
+            "iga_coffee-b",
+        ]
+
+        ids, page = public_ids("unit", limit=2, offset=2)
+        assert ids == ["coles_coffee-a", "aldi_coffee-c"]
+        assert page.total == 4
+
+        ids, page = public_ids("unit", q="1kg", limit=1, offset=1)
+        assert ids == ["coles_coffee-a"]
+        assert page.total == 2
+
+
+def test_specials_scoped_facets_for_query_retailer_and_category(session_factory):
+    with session_factory() as session:
+        specs = [
+            (
+                "mangoes",
+                "Mangoes",
+                "produce",
+                "coles",
+                "mango-1",
+                "Mangoes 1kg",
+                250,
+                400,
+                "Half Price",
+            ),
+            (
+                "toilet-paper",
+                "Toilet Paper",
+                "household",
+                "coles",
+                "tp-1",
+                "Toilet Paper 4 Pack",
+                500,
+                800,
+                "Save 38%",
+            ),
+            (
+                "brie-cheese",
+                "Brie Cheese",
+                "dairy",
+                "iga",
+                "brie-1",
+                "Brie Cheese 200g",
+                600,
+                1000,
+                "40% Off",
+            ),
+            (
+                "bananas",
+                "Bananas",
+                "produce",
+                "aldi",
+                "banana-1",
+                "Bananas 1kg",
+                300,
+                500,
+                "Weekend Special",
+            ),
+        ]
+        for slug, name, category, retailer, external_sku, sku_name, price, regular, label in specs:
+            sku, _ = add_offer(
+                session,
+                retailer_id=retailer,
+                external_sku=external_sku,
+                name=sku_name,
+                price_cents=price,
+                regular_price_cents=regular,
+                offer_kind="promotion",
+                promotion_label=label,
+                valid_until=(NOW + timedelta(days=3)).date(),
+            )
+            link_group(
+                session,
+                ensure_group(session, slug, name=name, category=category),
+                sku,
+            )
+        session.commit()
+
+        all_page = list_specials_page(session, now=NOW)
+        assert all_page.total == 4
+        assert all_page.retailer_counts == {
+            "coles": ("Coles", 2),
+            "iga": ("Iga", 1),
+            "aldi": ("Aldi", 1),
+        }
+        assert all_page.category_counts == {
+            "produce": 2,
+            "household": 1,
+            "dairy": 1,
+        }
+
+        coles_page = list_specials_page(session, retailer_id="coles", now=NOW)
+        assert coles_page.total == 2
+        assert coles_page.retailer_counts == all_page.retailer_counts
+        assert coles_page.category_counts == {"produce": 1, "household": 1}
+
+        produce_page = list_specials_page(session, category="produce", now=NOW)
+        assert produce_page.total == 2
+        assert produce_page.retailer_counts == {
+            "coles": ("Coles", 1),
+            "aldi": ("Aldi", 1),
+        }
+        assert produce_page.category_counts == all_page.category_counts
+
+        combined_page = list_specials_page(
+            session, retailer_id="coles", category="produce", now=NOW
+        )
+        assert combined_page.total == 1
+        assert [item.group_slug for item in combined_page.specials] == ["mangoes"]
+        assert combined_page.retailer_counts == {
+            "coles": ("Coles", 1),
+            "aldi": ("Aldi", 1),
+        }
+        assert combined_page.category_counts == {"produce": 1, "household": 1}
+
+        q_page = list_specials_page(session, q="half", now=NOW)
+        assert q_page.total == 1
+        assert [item.group_slug for item in q_page.specials] == ["mangoes"]
+        assert q_page.retailer_counts == {"coles": ("Coles", 1)}
+        assert q_page.category_counts == {"produce": 1}
+
+        q_combined = list_specials_page(
+            session,
+            q="half",
+            retailer_id="coles",
+            category="produce",
+            now=NOW,
+        )
+        assert q_combined.total == 1
+        assert q_combined.retailer_counts == {"coles": ("Coles", 1)}
+        assert q_combined.category_counts == {"produce": 1}
+
+        q_other_retailer = list_specials_page(
+            session, q="half", retailer_id="iga", now=NOW
+        )
+        assert q_other_retailer.total == 0
+        assert q_other_retailer.specials == []
+        assert q_other_retailer.retailer_counts == {"coles": ("Coles", 1)}
+        assert q_other_retailer.category_counts == {}
+
+
+def test_specials_api_q_sort_params_and_cache_separation(session_factory, tmp_path):
+    with session_factory() as session:
+        coffee = ensure_group(
+            session, "coffee", name="Coffee", category="pantry", default_unit="kg"
+        )
+        coles_sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="coffee-1kg",
+            name="Coles Coffee 1kg",
+            price_cents=1200,
+            regular_price_cents=2400,
+            offer_kind="promotion",
+            promotion_label="Half Price",
+            valid_until=(NOW + timedelta(days=3)).date(),
+            product_url="https://example.test/coles-coffee",
+        )
+        link_group(session, coffee, coles_sku, base_quantity=Decimal("1"), base_unit="kg")
+        iga_sku, _ = add_offer(
+            session,
+            retailer_id="iga",
+            external_sku="coffee-2kg",
+            name="IGA Coffee 2kg",
+            price_cents=1800,
+            regular_price_cents=2000,
+            offer_kind="promotion",
+            promotion_label="10% Off",
+            valid_until=(NOW + timedelta(days=3)).date(),
+        )
+        link_group(session, coffee, iga_sku, base_quantity=Decimal("2"), base_unit="kg")
+        session.commit()
+
+    client, _ = _client(session_factory, tmp_path)
+    with client:
+        unit = client.get("/v1/specials", params={"sort": "unit"}).json()
+        assert [item["public_id"] for item in unit["specials"]] == [
+            "iga_coffee-2kg",
+            "coles_coffee-1kg",
+        ]
+
+        discount = client.get("/v1/specials").json()
+        assert [item["public_id"] for item in discount["specials"]] == [
+            "coles_coffee-1kg",
+            "iga_coffee-2kg",
+        ]
+
+        bogus = client.get("/v1/specials", params={"sort": "bogus"}).json()
+        assert [item["public_id"] for item in bogus["specials"]] == [
+            "coles_coffee-1kg",
+            "iga_coffee-2kg",
+        ]
+
+        q_iga = client.get("/v1/specials", params={"q": "iga"}).json()
+        assert [item["public_id"] for item in q_iga["specials"]] == ["iga_coffee-2kg"]
+        assert q_iga["total"] == 1
+        assert q_iga["retailers"] == [
+            {"retailer_id": "iga", "retailer_name": "Iga", "count": 1}
+        ]
+        assert q_iga["categories"] == [{"category": "pantry", "count": 1}]
+
+        q_coles_unit = client.get(
+            "/v1/specials", params={"q": " coles ", "sort": "unit"}
+        ).json()
+        assert [item["public_id"] for item in q_coles_unit["specials"]] == [
+            "coles_coffee-1kg"
+        ]
+        assert (
+            q_coles_unit["specials"][0]["product_url"]
+            == "https://example.test/coles-coffee"
+        )
+
+        page = client.get(
+            "/v1/specials",
+            params={"q": "coffee", "sort": "unit", "limit": 1, "offset": 1},
+        ).json()
+        assert [item["public_id"] for item in page["specials"]] == ["coles_coffee-1kg"]
+        assert page["count"] == 1
+        assert page["total"] == 2
+
+        missing = client.get("/v1/specials", params={"q": "nope"}).json()
+        assert missing["specials"] == []
+        assert missing["total"] == 0
+        assert missing["retailers"] == []
+        assert missing["categories"] == []
 
 
 def test_recipe_portion_costs_convert_volume_pack_and_unparseable(

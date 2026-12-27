@@ -938,10 +938,16 @@ class _SpecialCandidate:
     retailer_id: str
     retailer_name: str
     group_slug: str
+    group_name: str
     group_category: str
+    sku_name: str
+    base_quantity: Decimal
+    public_id: str
     price_cents: int
     regular_price_cents: int | None
     discount_percent: float | None
+    valid_until: date | None
+    search_blobs: list[str] = field(default_factory=list)
     variant_count: int = 1
 
     @property
@@ -2002,11 +2008,41 @@ def list_groups_page(
     return views, int(total)
 
 
+def normalize_specials_sort(sort: str | None) -> str:
+    return sort if sort in ("discount", "unit", "ending") else "discount"
+
+
+def _specials_unit_price_cents(item: _SpecialCandidate) -> float:
+    return float(
+        (Decimal(item.price_cents) / item.base_quantity).quantize(Decimal("0.0001"))
+    )
+
+
+def _specials_card_sort_key(item: _SpecialCandidate, sort_name: str) -> tuple:
+    if sort_name == "unit":
+        return (
+            _specials_unit_price_cents(item),
+            item.price_cents,
+            _retailer_rank(item.retailer_id),
+            item.sku_name,
+            item.public_id,
+        )
+    if sort_name == "ending":
+        return (
+            item.valid_until is None,
+            item.valid_until or date.max,
+            item.sort_key,
+        )
+    return item.sort_key
+
+
 def list_specials_page(
     session: Session,
     *,
     retailer_id: str | None = None,
     category: str | None = None,
+    q: str | None = None,
+    sort: str = "discount",
     limit: int | None = 200,
     offset: int = 0,
     settings: Settings | None = None,
@@ -2050,9 +2086,12 @@ def list_specials_page(
             RetailerSku.external_sku,
             RetailerSku.retailer_id,
             RetailerSku.name,
+            RetailerSku.brand,
+            RetailerSku.size_text,
             Retailer.name,
             CurrentPrice.current_price_cents,
             CurrentPrice.regular_price_cents,
+            CurrentPrice.promotion_label,
             CurrentPrice.source_type,
             CurrentPrice.availability,
             CurrentPrice.valid_until,
@@ -2101,9 +2140,12 @@ def list_specials_page(
             external_sku,
             sku_retailer_id,
             sku_name,
+            brand,
+            size_text,
             retailer_name,
             price_cents,
             regular_price_cents,
+            promotion_label,
             source_type,
             availability,
             valid_until,
@@ -2153,6 +2195,20 @@ def list_specials_page(
             discount_cents = regular_price_cents - price_cents
             discount_percent = round(discount_cents / regular_price_cents * 100, 1)
         public_id = f"{sku_retailer_id}_{external_sku}"
+        search_blob = "\n".join(
+            str(value).lower()
+            for value in (
+                sku_name,
+                brand,
+                size_text,
+                promotion_label,
+                group_name,
+                group_slug,
+                group_category,
+                retailer_name,
+            )
+            if value
+        )
         candidates.append(
             _SpecialCandidate(
                 sort_key=(
@@ -2166,10 +2222,16 @@ def list_specials_page(
                 retailer_id=sku_retailer_id,
                 retailer_name=retailer_name,
                 group_slug=group_slug,
+                group_name=group_name,
                 group_category=group_category,
+                sku_name=sku_name,
+                base_quantity=base_quantity,
+                public_id=public_id,
                 price_cents=price_cents,
                 regular_price_cents=regular_price_cents,
                 discount_percent=discount_percent,
+                valid_until=valid_until,
+                search_blobs=[search_blob],
             )
         )
 
@@ -2181,23 +2243,42 @@ def list_specials_page(
         existing = by_bucket.get(bucket)
         if existing is not None:
             existing.variant_count += 1
+            existing.search_blobs.extend(candidate.search_blobs)
             continue
         by_bucket[bucket] = candidate
         collapsed.append(candidate)
+
+    needle = q.strip() if q else ""
+    tokens = needle.lower().split()
+    sort_name = normalize_specials_sort(sort)
+
+    def matches_query(item: _SpecialCandidate) -> bool:
+        if not tokens:
+            return True
+        return any(
+            all(token in blob for token in tokens) for blob in item.search_blobs
+        )
+
+    matching = [item for item in collapsed if matches_query(item)]
     retailer_counts: dict[str, tuple[str, int]] = {}
     category_counts: dict[str, int] = {}
-    for item in collapsed:
-        name, count = retailer_counts.get(item.retailer_id, (item.retailer_name, 0))
-        retailer_counts[item.retailer_id] = (name, count + 1)
-        category_counts[item.group_category] = (
-            category_counts.get(item.group_category, 0) + 1
-        )
+    for item in matching:
+        if not category or item.group_category == category:
+            name, count = retailer_counts.get(
+                item.retailer_id, (item.retailer_name, 0)
+            )
+            retailer_counts[item.retailer_id] = (name, count + 1)
+        if not retailer_id or item.retailer_id == retailer_id:
+            category_counts[item.group_category] = (
+                category_counts.get(item.group_category, 0) + 1
+            )
     filtered = [
         item
-        for item in collapsed
+        for item in matching
         if (not retailer_id or item.retailer_id == retailer_id)
         and (not category or item.group_category == category)
     ]
+    filtered.sort(key=lambda item: _specials_card_sort_key(item, sort_name))
     total = len(filtered)
     if limit is None:
         page = filtered[offset:]
@@ -2291,6 +2372,8 @@ def list_specials(
     *,
     retailer_id: str | None = None,
     category: str | None = None,
+    q: str | None = None,
+    sort: str = "discount",
     settings: Settings | None = None,
     now: datetime | None = None,
 ) -> list[SpecialView]:
@@ -2298,6 +2381,8 @@ def list_specials(
         session,
         retailer_id=retailer_id,
         category=category,
+        q=q,
+        sort=sort,
         limit=None,
         offset=0,
         settings=settings,
