@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Sequence
 from uuid import UUID
 
-from sqlalchemy import Text, and_, case, cast, func, or_, select, tuple_
+from sqlalchemy import and_, case, func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from .grouping import COMPARABLE_CONFIDENCE, base_measure
@@ -1280,6 +1281,18 @@ def _group_prices_for(
     )[group.id]
 
 
+def _member_match_is_meaningful(match_count: int, member_count: int) -> bool:
+    """Member-only fallback needs a broad match, not one stray variant.
+
+    Two matching members are always meaningful; a single match counts when it
+    covers at least half of the group's measured members (so small groups still
+    work while large groups are not polluted by one unrelated variant).
+    """
+    if match_count <= 0:
+        return False
+    return match_count >= 2 or match_count * 2 >= member_count
+
+
 def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalogueScope:
     """Load visible/searchable active groups once for a catalogue request.
 
@@ -1288,6 +1301,17 @@ def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalog
     current offer. With an explicit search query, similar-only auto groups
     (>= 2 active measured memberships but no comparable offer) are also
     included, ranked after comparable groups.
+
+    Search ranking (within comparable-first):
+      0. group name or slug starts with the query
+      1. query appears in the group name
+      2. query appears in the group slug
+      3. a search term contains the query on a word boundary
+      4. meaningful member-name matches (>= 2 matches, or >= 50% of measured
+         members), ordered by match count then share of the group
+      5. search-term substring matches (not on a word boundary)
+    Single-member matches in large groups and stray substring terms are
+    intentionally weaker than direct/search-term/meaningful member matches.
     """
     needle = q.strip() if q else ""
     member_counts = (
@@ -1372,6 +1396,11 @@ def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalog
 
     rows_raw = session.execute(stmt).all()
     needle_lower = needle.lower()
+    token_pattern = (
+        re.compile(rf"(?<![a-z0-9]){re.escape(needle_lower)}(?![a-z0-9])")
+        if needle_lower
+        else None
+    )
     scope_rows: list[GroupScopeRow] = []
     for row in rows_raw:
         base = row[: len(_GROUP_COLUMNS)]
@@ -1386,13 +1415,9 @@ def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalog
                 continue
             name_lower = (group.name or "").lower()
             slug_lower = (group.slug or "").lower()
-            search_text = " ".join(
-                [
-                    name_lower,
-                    slug_lower,
-                    *(str(term).lower() for term in (group.search_terms or [])),
-                ]
-            )
+            search_terms_lower = [
+                str(term).lower() for term in (group.search_terms or [])
+            ]
             if name_lower.startswith(needle_lower) or slug_lower.startswith(
                 needle_lower
             ):
@@ -1401,10 +1426,14 @@ def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalog
                 match_tier = 1
             elif needle_lower in slug_lower:
                 match_tier = 2
-            elif needle_lower in search_text:
+            elif token_pattern is not None and any(
+                token_pattern.search(term) for term in search_terms_lower
+            ):
                 match_tier = 3
-            elif member_match_count > 0:
+            elif _member_match_is_meaningful(member_match_count, member_count):
                 match_tier = 4
+            elif any(needle_lower in term for term in search_terms_lower):
+                match_tier = 5
             else:
                 continue
         else:
@@ -1429,8 +1458,14 @@ def build_group_scope(session: Session, *, q: str | None = None) -> GroupCatalog
                 0 if row.comparable_offer_count >= 1 else 1,
                 row.match_tier,
                 -(row.member_match_count if row.match_tier == 4 else 0),
+                -(
+                    row.member_match_count / row.member_count
+                    if row.match_tier == 4 and row.member_count > 0
+                    else 0.0
+                ),
                 row.group.category,
                 row.group.name,
+                row.group.slug,
             )
         )
     else:

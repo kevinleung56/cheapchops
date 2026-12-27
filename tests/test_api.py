@@ -309,6 +309,47 @@ def test_groups_and_product_search_endpoints(seeded_client, session_factory):
     assert [g["slug"] for g in searched["groups"]] == ["truss-tomatoes"]
     assert searched["summary"] == groups["summary"]
 
+
+def test_groups_endpoint_caches_shared_scope_across_requests(
+    seeded_client, session_factory, monkeypatch
+):
+    from cheapchop.api import app as app_module
+    from cheapchop.catalogue.grouping import rebuild_groups
+
+    with session_factory() as session:
+        rebuild_groups(session)
+        session.commit()
+
+    calls = []
+    original = app_module.build_group_scope
+
+    def counting_build_group_scope(session, *, q=None):
+        calls.append(q)
+        return original(session, q=q)
+
+    monkeypatch.setattr(app_module, "build_group_scope", counting_build_group_scope)
+
+    default = seeded_client.get("/v1/groups").json()
+    assert calls == [None]
+
+    category = default["categories"][0]["category"]
+    filtered = seeded_client.get(
+        "/v1/groups", params={"category": category, "limit": 1}
+    ).json()
+    assert calls == [None]
+    assert filtered["summary"] == default["summary"]
+    assert filtered["categories"] == default["categories"]
+    assert filtered["total"] == default["categories"][0]["count"]
+
+    searched = seeded_client.get("/v1/groups", params={"q": "truss"}).json()
+    assert calls == [None, "truss"]
+    searched_page = seeded_client.get(
+        "/v1/groups", params={"q": " truss ", "limit": 1}
+    ).json()
+    assert calls == [None, "truss"]
+    assert searched_page["categories"] == searched["categories"]
+    assert searched_page["summary"] == default["summary"]
+
     prices = seeded_client.get("/v1/groups/truss-tomatoes/prices").json()
     assert prices["group"]["slug"] == "truss-tomatoes"
     assert len(prices["offers"]) == 3

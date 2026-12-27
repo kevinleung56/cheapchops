@@ -718,3 +718,91 @@ def test_group_search_member_fallback_orders_by_matching_member_count(session):
         "bathroom-staples",
         "cleaning-staples",
     ]
+
+
+def test_group_search_demotes_substring_terms_and_weak_single_member_matches(session):
+    def add_group(slug, name, category, member_names, search_terms=None):
+        group = ensure_group(session, slug, name=name, category=category)
+        if search_terms is not None:
+            group.search_terms = search_terms
+        for index, member_name in enumerate(member_names, start=1):
+            sku, _ = add_offer(
+                session,
+                retailer_id="coles" if index % 2 else "aldi",
+                external_sku=f"{slug}-{index}",
+                name=member_name,
+                price_cents=400 + index * 10,
+            )
+            link_group(session, group, sku, confidence=Decimal("0.80"))
+        return group
+
+    add_group("milo-drink", "Milo Drink", "drinks", ["Milo Original 500g", "Milo Light 500g"])
+    add_group(
+        "malt-drink",
+        "Malt Drink",
+        "drinks",
+        ["Malt Classic 500g", "Malt Dark 500g"],
+        search_terms=["milo"],
+    )
+    add_group(
+        "dessert-mix",
+        "Dessert Mix",
+        "pantry",
+        [
+            "Milo Gelato 1L",
+            "Milo Sorbet 1L",
+            "Vanilla Gelato 1L",
+            "Berry Sorbet 1L",
+        ],
+    )
+    add_group(
+        "snack-mix",
+        "Snack Mix",
+        "pantry",
+        [
+            "Milo Granola Bar 200g",
+            "Milo Snack Bites 150g",
+            "Oat Bar 200g",
+            "Corn Chips 150g",
+            "Rice Cakes 100g",
+            "Tortilla Chips 150g",
+        ],
+    )
+    add_group(
+        "dance-snack",
+        "Dance Snack",
+        "other",
+        ["Dance Bar A", "Dance Bar B"],
+        search_terms=["milonga"],
+    )
+    add_group(
+        "ice-cream",
+        "Ice Cream",
+        "frozen",
+        [
+            "Milo Ice Cream 1L",
+            "Vanilla Ice Cream 1L",
+            "Chocolate Ice Cream 1L",
+            "Strawberry Ice Cream 1L",
+            "Mango Sorbet 1L",
+            "Berry Frozen Yoghurt 1L",
+        ],
+    )
+    session.commit()
+
+    groups, total = list_groups_page(session, q="milo", now=NOW)
+    assert total == 5
+    assert [group.slug for group in groups] == [
+        "milo-drink",
+        "malt-drink",
+        "dessert-mix",
+        "snack-mix",
+        "dance-snack",
+    ]
+    # Ice Cream had one Milo member among six, so it is not returned for "milo".
+    assert "ice-cream" not in {group.slug for group in groups}
+    assert group_category_counts(session, q="milo") == [
+        {"category": "drinks", "count": 2},
+        {"category": "other", "count": 1},
+        {"category": "pantry", "count": 2},
+    ]

@@ -461,6 +461,13 @@ def create_app(
             read_cache[key] = (now_mono + cache_ttl_seconds, value)
         return value
 
+    def cached_group_scope(session: Session, needle: str):
+        key = ("group_scope", needle)
+        scope = cache_get(key)
+        if scope is None:
+            scope = cache_set(key, build_group_scope(session, q=needle or None))
+        return scope
+
     if settings.api_token:
         @app.middleware("http")
         async def require_bearer_token(request: Request, call_next):
@@ -708,32 +715,34 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
-        cache_key = ("groups", category, q, limit, offset)
+        needle = q.strip() if q else ""
+        cache_key = ("groups", category, needle, limit, offset)
         cached = cache_get(cache_key)
         if cached is not None:
             return cached
-        scope = build_group_scope(session, q=q)
+        scope = cached_group_scope(session, needle)
         page, total = list_groups_page(
             session,
-            q=q,
+            q=needle or None,
             category=category,
             limit=limit,
             offset=offset,
             settings=request.app.state.settings,
             scope=scope,
         )
-        category_cache_key = ("group_categories", q)
+        category_cache_key = ("group_categories", needle)
         categories = cache_get(category_cache_key)
         if categories is None:
             categories = cache_set(
                 category_cache_key,
-                group_category_counts(session, q=q, scope=scope),
+                group_category_counts(session, q=needle or None, scope=scope),
             )
         summary = cache_get(("groups", "summary"))
         if summary is None:
+            summary_scope = scope if not needle else cached_group_scope(session, "")
             summary = cache_set(
                 ("groups", "summary"),
-                catalogue_summary(session, scope=scope if not scope.needle else None),
+                catalogue_summary(session, scope=summary_scope),
             )
         payload = {
             "groups": [_group_json(g) for g in page],
