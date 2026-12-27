@@ -139,7 +139,7 @@ Run the API and web app locally (binds `127.0.0.1:8000`):
 # OpenAPI docs:  http://127.0.0.1:8000/docs
 ```
 
-The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` is set, the app shows a token gate and stores the token you enter in that browser's local storage; it is sent as `Authorization: Bearer <token>` only to `/v1/*`.
+The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` is set, the app shows a token gate and stores the token you enter in that browser's local storage; it is sent as `Authorization: Bearer <token>` only to `/v1/*`. In the production Cloudflare Tunnel deployment, Caddy injects the internal token upstream so visitors do not need to enter one.
 
 ## API (v1, read-only)
 
@@ -168,7 +168,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 
 - Money is integer cents; `unit_price_cents` is normalised per canonical base unit (`kg`, `L`, `each`).
 - Offers carry `freshness_tier`: `tracked` (normal short window, confirmed mapped SKUs), `manual`, or `catalogue` (source window, bulk-browse snapshot). Catalogue offers older than 7 days have `is_comparable: false` and cannot win cheapest/plans. The PWA labels catalogue snapshots explicitly.
-- If `CHEAPCHOP_API_TOKEN` is set, every `/v1/*` request requires `Authorization: Bearer <token>`; `/health` stays open. `cheapchop serve` refuses to bind beyond localhost without a token.
+- If `CHEAPCHOP_API_TOKEN` is set, every `/v1/*` request requires `Authorization: Bearer <token>`; `/health` stays open. `cheapchop serve` refuses to bind beyond localhost without a token. Behind the production Caddy/Cloudflare Tunnel setup, Caddy supplies the internal bearer token upstream, so browser visitors need no token and there is no Authelia layer.
 - `compare` ranks by unit price, then pack price, then fixed retailer order; multibuy offers are returned but ignored.
 - Every offer carries `freshness` (`fresh` / `stale` / `expired` / `unavailable`) and `is_stale`, plus `observed_at`, `last_checked_at`, `raw_document_id`, `run_id`, `source_type` and product URL.
 - Low-confidence group memberships (`confidence < 0.75`) are returned in `similar` and never in `offers`/`cheapest`.
@@ -246,13 +246,14 @@ It runs `cheapchop ingest tick --source all` every 15 minutes via `StartInterval
 
 ## Deploying the production stack (single VM)
 
-`docker-compose.prod.yml` runs PostgreSQL 16, the API + PWA container, and Caddy (automatic HTTPS) on one Ubuntu Docker host. Only Caddy publishes ports (80/443); Postgres stays on the internal Compose network.
+`docker-compose.prod.yml` runs PostgreSQL 16, the API + PWA container, an internal Caddy server (HTTP only, security headers, compression) and a `cloudflared` Cloudflare Tunnel connector on one Ubuntu Docker host. Nothing publishes inbound ports; Cloudflare terminates TLS at the edge and forwards `CHEAPCHOP_DOMAIN` through the tunnel to `caddy:80`. Caddy injects `CHEAPCHOP_API_TOKEN` upstream so public visitors need no token; add Authelia or Cloudflare Access separately if you want a login gate.
 
-1. Point a hostname's DNS A/AAAA record at the VM and allow inbound 80/443 (and SSH) in the firewall/security list.
+1. Create a remotely-managed Cloudflare Tunnel and configure public hostname `shop.kevinleung.me` → `http://caddy:80` (fallback `http_status:404`), plus a proxied DNS CNAME `shop.kevinleung.me` → `<tunnel-id>.cfargotunnel.com`. No inbound 80/443 needs to be open; keep SSH restricted.
 2. Clone the repo and create `.env` from `.env.example`. Set:
    - `POSTGRES_PASSWORD` — URL-safe random value, e.g. `openssl rand -hex 24`
-   - `CHEAPCHOP_API_TOKEN` — e.g. `openssl rand -hex 32` (you will enter this in the PWA)
-   - `CHEAPCHOP_DOMAIN` — the public hostname
+   - `CHEAPCHOP_API_TOKEN` — e.g. `openssl rand -hex 32` (internal only; Caddy injects it upstream)
+   - `CHEAPCHOP_DOMAIN` — the public hostname, e.g. `shop.kevinleung.me`
+   - `CLOUDFLARE_TUNNEL_TOKEN` — connector token from the Cloudflare Tunnel (secret)
    - keep `POSTGRES_USER` / `POSTGRES_DB` as `cheapchop` unless you also change the URL builder in `docker-compose.prod.yml`
 3. Start the stack and initialise the database:
    ```bash
@@ -287,7 +288,7 @@ See **`docs/hosting-options.md`** for the checked 2026 comparison, caveats and s
 - **Low-cost fallback:** Vultr Sydney 1 GB VPS at about US$5/mo running Docker Compose + Caddy.
 - **Static PWA split:** Cloudflare Pages Free is the best static host if decoupled; set `apiBase` in `web/config.js` and `CHEAPCHOP_CORS_ORIGINS` on the API.
 - **In this repo:** `Dockerfile` copies `web/` and serves API + PWA on port 8000; `docker-compose.yml` binds local Postgres to `127.0.0.1` only; `.github/workflows/ci.yml` runs tests on free public-repo runners; `fly.toml` remains an optional template (free-tier eligibility and sleeping behaviour need re-checking before relying on it).
-- **API token:** set `CHEAPCHOP_API_TOKEN` as a secret when binding off-loopback. The PWA prompts for the token and stores it in the browser; it is never baked into the public repo.
+- **API token:** set `CHEAPCHOP_API_TOKEN` as a secret when binding off-loopback. The PWA prompts for the token and stores it in the browser; it is never baked into the public repo. The production Cloudflare Tunnel stack keeps the token internal and has Caddy inject it upstream for public visitors.
 - **Raw snapshots:** if ingestion runs in a job with `/data` mounted, replay works there. Ingestion run from another machine writes `data/raw/` locally; copy that directory or add object storage before replaying elsewhere. Nothing is deployed or billed automatically by this repository.
 
 ## Original prototype
