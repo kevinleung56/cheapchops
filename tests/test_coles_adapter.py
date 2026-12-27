@@ -70,6 +70,7 @@ def test_listing_parses_products_prices_pack_sizes_urls_and_multibuy():
     assert slaw.pack_unit == "g"
     assert slaw.multibuy_quantity == 2
     assert slaw.multibuy_total_cents == 900  # 2 x $4.50 reward
+    assert slaw.promotion_label == "Pick any 2 for $9"
 
 
 def test_product_page_parses_price_was_size_and_gtin():

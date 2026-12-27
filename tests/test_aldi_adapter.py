@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -36,6 +36,81 @@ def _response(name: str, request: FetchRequest, url: str) -> RawResponse:
         body=(FIXTURES / name).read_bytes(),
         fetched_at=FETCHED,
     )
+
+
+def test_category_page_reads_active_on_sale_badge_but_skips_future_sale_dates():
+    adapter = AldiAdapter()
+    request = FetchRequest(
+        key="category:/products/fruits-vegetables/k/950000000",
+        url=f"{BASE}/products/fruits-vegetables/k/950000000",
+        kind="category",
+    )
+    raw = (FIXTURES / "category.html").read_text()
+    marker = '<div class="product-tile__badges"><!----><!----></div>'
+    assert marker in raw
+
+    def parse_html(html: str, fetched_at: datetime = FETCHED):
+        response = RawResponse(
+            request=request,
+            url=request.url,
+            status_code=200,
+            content_type="text/html; charset=utf-8",
+            body=html.encode(),
+            fetched_at=fetched_at,
+        )
+        return {o.external_sku: o for o in adapter.parse(response, request)}
+
+    def parse_with_badge(label: str, fetched_at: datetime = FETCHED):
+        html = raw.replace(
+            marker,
+            f'<div class="product-tile__badges"><div class="base-label" data-test="product-tile__on-sale-label"> {label}</div></div>',
+            1,
+        )
+        return parse_html(html, fetched_at)
+
+    by_id = parse_with_badge("While Stocks Last")
+    lemon = by_id["000000000000364043"]
+    assert lemon.offer_kind == "promotion"
+    assert lemon.promotion_type == "ON_SALE"
+    assert lemon.promotion_label == "While Stocks Last"
+    assert lemon.regular_price_cents is None
+    assert lemon.valid_from is None
+
+    future = parse_with_badge("On Sale Wed 06 Jan")
+    lemon_future = future["000000000000364043"]
+    assert lemon_future.offer_kind == "regular"
+    assert lemon_future.promotion_label is None
+    assert lemon_future.promotion_type is None
+
+    malformed = parse_with_badge("On Sale Soon 99 Xyz")
+    lemon_malformed = malformed["000000000000364043"]
+    assert lemon_malformed.offer_kind == "regular"
+    assert lemon_malformed.promotion_label is None
+
+    # A future badge does not suppress a real was-price discount.
+    raw_with_was = raw.replace(
+        '<span class="base-price__regular"><span>$1.59</span>',
+        '<span class="base-price__was"><span>$2.00</span></span>'
+        '<span class="base-price__regular"><span>$1.59</span>',
+        1,
+    ).replace(
+        marker,
+        '<div class="product-tile__badges"><div class="base-label" data-test="product-tile__on-sale-label"> On Sale Wed 06 Jan</div></div>',
+        1,
+    )
+    lemon_with_was = parse_html(raw_with_was)["000000000000364043"]
+    assert lemon_with_was.offer_kind == "promotion"
+    assert lemon_with_was.regular_price_cents == 200
+    assert lemon_with_was.promotion_label is None
+    assert lemon_with_was.promotion_type == "SPECIAL"
+
+    active = parse_with_badge(
+        "On Sale Wed 06 Jan", datetime(2027, 1, 6, 2, 0, tzinfo=timezone.utc)
+    )
+    lemon_active = active["000000000000364043"]
+    assert lemon_active.offer_kind == "promotion"
+    assert lemon_active.promotion_label == "On Sale Wed 06 Jan"
+    assert lemon_active.valid_from == date(2027, 1, 6)
 
 
 def test_category_page_parses_tiles_prices_and_pack_sizes():

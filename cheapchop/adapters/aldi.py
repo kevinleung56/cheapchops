@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import re
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
 from selectolax.lexbor import LexborHTMLParser
 
@@ -31,6 +33,50 @@ _CHALLENGE_MARKERS = (
     "bot-check",
     "just a moment",
 )
+_SALE_DATE_RE = re.compile(r"\bon sale\s+(?:[a-z]+\s+)?(\d{1,2})\s+([a-z]{3,9})\b", re.IGNORECASE)
+_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10,
+    "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+
+def _active_sale_badge(
+    text: str | None, fetched_at: datetime | None
+) -> tuple[str | None, date | None]:
+    """Return a current promotion label and start date for an ALDI tile badge.
+
+    ALDI labels upcoming date-based offers ("On Sale Wed 06 Jan") ahead of
+    time. Those should not appear as active specials until the sale date.
+    """
+    label = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not label:
+        return None, None
+    match = _SALE_DATE_RE.search(label)
+    if not match:
+        if label.lower().startswith("on sale"):
+            return None, None
+        return label, None
+    month = _MONTHS.get(match.group(2).lower())
+    if month is None:
+        return None, None
+    reference = fetched_at or datetime.now(timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    today = reference.astimezone(ZoneInfo("Australia/Sydney")).date()
+    try:
+        start = date(today.year, month, int(match.group(1)))
+    except ValueError:
+        return None, None
+    if start < today - timedelta(days=60):
+        try:
+            start = date(today.year + 1, month, int(match.group(1)))
+        except ValueError:
+            return None, None
+    if start > today:
+        return None, None
+    return label, start
 
 
 def _to_cents(text: str) -> int | None:
@@ -322,7 +368,9 @@ class AldiAdapter(SourceAdapter):
             )
             if not href or not name:
                 continue
-            price_node = tile.css_first('[data-test="product-tile__price"]')
+            price_node = tile.css_first(".base-price__regular") or tile.css_first(
+                '[data-test="product-tile__price"]'
+            )
             price_cents = _to_cents(price_node.text(strip=True) if price_node else "")
             if price_cents is None:
                 continue
@@ -336,6 +384,17 @@ class AldiAdapter(SourceAdapter):
             was_cents = _to_cents(was_node.text(strip=True) if was_node is not None else "")
             regular_price_cents = (
                 was_cents if was_cents is not None and was_cents > price_cents else None
+            )
+            badge_node = tile.css_first('[data-test="product-tile__on-sale-label"]')
+            promotion_label, promotion_valid_from = _active_sale_badge(
+                badge_node.text(strip=True) if badge_node is not None else None,
+                response.fetched_at,
+            )
+            is_promotion = regular_price_cents is not None or promotion_label is not None
+            promotion_type = (
+                "SPECIAL"
+                if regular_price_cents is not None
+                else ("ON_SALE" if promotion_label else None)
             )
             pack_quantity, pack_unit = _pack_from(str(name), unit_text)
             unit_price_cents, unit_price_measure = _comparison(comp_text)
@@ -358,8 +417,10 @@ class AldiAdapter(SourceAdapter):
                     pack_unit=pack_unit,  # type: ignore[arg-type]
                     price_cents=price_cents,
                     regular_price_cents=regular_price_cents,
-                    offer_kind="promotion" if regular_price_cents is not None else "regular",
-                    promotion_type="SPECIAL" if regular_price_cents is not None else None,
+                    offer_kind="promotion" if is_promotion else "regular",
+                    promotion_type=promotion_type,
+                    promotion_label=promotion_label,
+                    valid_from=promotion_valid_from,
                     availability=availability,  # type: ignore[arg-type]
                     retailer_store_id=str(self.store_id) if self.store_id else None,
                     store_context=self.store_context,  # type: ignore[arg-type]

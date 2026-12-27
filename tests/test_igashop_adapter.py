@@ -119,6 +119,58 @@ def test_parse_category_items_and_product_detail():
     assert detail[0].pack_unit == "g"
 
 
+def test_generic_each_unit_falls_back_to_name_size_for_consumables_only():
+    adapter = IgaShopAdapter()
+    request = FetchRequest(
+        key="browse:igashop:82212:Grocery:skip=0",
+        url=f"{BASE}/api/storefront/stores/82212/categories/Grocery/search?take=100&skip=0",
+        kind="browse",
+    )
+    payload = {
+        "items": [
+            {
+                "sku": "80050162",
+                "name": "Royal Gala Apples Prepack 1kg",
+                "priceNumeric": 5.99,
+                "unitOfSize": {"size": 1, "type": "each", "label": "Each"},
+                "sellBy": "Each",
+                "categories": [
+                    {
+                        "categoryBreadcrumb": "Grocery/Fruit and Vegetable/Apples"
+                    }
+                ],
+                "image": {},
+            },
+            {
+                "sku": "81000001",
+                "name": "Decor Bottle 1L",
+                "priceNumeric": 12.0,
+                "unitOfSize": {"size": 1, "type": "each", "label": "Each"},
+                "sellBy": "Each",
+                "categories": [
+                    {"categoryBreadcrumb": "Grocery/Home & Living/Storage"}
+                ],
+                "image": {},
+            },
+        ]
+    }
+    response = RawResponse(
+        request=request,
+        url=request.url,
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(payload).encode(),
+        fetched_at=NOW,
+    )
+    offers = {o.external_sku: o for o in adapter.parse(response, request)}
+    apples = offers["80050162"]
+    assert apples.pack_quantity == Decimal("1")
+    assert apples.pack_unit == "kg"
+    bottle = offers["81000001"]
+    assert bottle.pack_quantity == Decimal("1")
+    assert bottle.pack_unit == "each"
+
+
 def test_seed_adds_locali_default_location(session):
     summary = load_seed(session, SEED)
     assert summary.locations == 4

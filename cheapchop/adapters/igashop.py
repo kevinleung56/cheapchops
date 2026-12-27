@@ -242,18 +242,6 @@ class IgaShopAdapter(SourceAdapter):
             or item.get("promotions")
         )
 
-        pack_quantity, pack_unit = _pack_from_unit(item.get("unitsOfSize"))
-        if pack_quantity is None:
-            pack_quantity, pack_unit = _pack_from_unit(item.get("unitOfSize"))
-        if pack_quantity is None:
-            pack_quantity, pack_unit = parse_pack_size(str(name))
-        if pack_quantity is None:
-            pack_quantity, pack_unit = parse_pack_size(str(item.get("description") or ""))
-
-        unit_price_cents, unit_price_measure = _unit_price(
-            item.get("unitPrice") or item.get("pricePerUnit")
-        )
-
         categories = item.get("categories") or []
         category_path = None
         if categories and isinstance(categories, list):
@@ -267,6 +255,49 @@ class IgaShopAdapter(SourceAdapter):
                 category_path = " > ".join(
                     part.strip() for part in longest.split("/") if part.strip()
                 )
+
+        pack_quantity, pack_unit = _pack_from_unit(item.get("unitsOfSize"))
+        if pack_quantity is None:
+            pack_quantity, pack_unit = _pack_from_unit(item.get("unitOfSize"))
+        generic_each = pack_quantity == Decimal("1") and pack_unit == "each"
+        name_pack = parse_pack_size(str(name))
+        description_text = str(item.get("description") or "")
+        if generic_each:
+            # IGA returns {"size": 1, "type": "each"} for some weighted packs
+            # (e.g. "Royal Gala Apples Prepack 1kg"). Prefer explicit name/
+            # description weights or volumes for consumables, but leave
+            # household container capacities (e.g. "Decor Bottle 1L") as each.
+            if category_path and not any(
+                marker in category_path.lower()
+                for marker in (
+                    "household",
+                    "home & living",
+                    "home and living",
+                    "health & beauty",
+                    "health and beauty",
+                    "personal care",
+                    "cleaning",
+                    "laundry",
+                    "pet",
+                    "stationery",
+                    "clothing",
+                    "kitchen",
+                    "storage",
+                )
+            ):
+                for candidate in (name_pack, parse_pack_size(description_text)):
+                    if candidate[0] is not None and candidate[1] in ("g", "kg", "mL", "L"):
+                        pack_quantity, pack_unit = candidate
+                        break
+        elif pack_quantity is None:
+            if name_pack[0] is not None:
+                pack_quantity, pack_unit = name_pack
+            else:
+                pack_quantity, pack_unit = parse_pack_size(description_text)
+
+        unit_price_cents, unit_price_measure = _unit_price(
+            item.get("unitPrice") or item.get("pricePerUnit")
+        )
 
         image_url = None
         image = item.get("image") or item.get("primaryImage")

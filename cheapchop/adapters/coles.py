@@ -418,7 +418,15 @@ class ColesAdapter(SourceAdapter):
             promotion_label=(
                 str(pricing.get("priceDescription"))
                 if pricing.get("priceDescription")
-                else (str(pricing.get("saveStatement")) if pricing.get("saveStatement") else None)
+                else (
+                    str(pricing.get("saveStatement"))
+                    if pricing.get("saveStatement")
+                    else (
+                        str(pricing.get("offerDescription"))
+                        if pricing.get("offerDescription")
+                        else None
+                    )
+                )
             ),
             availability=availability,  # type: ignore[arg-type]
             multibuy_quantity=multibuy_quantity,
