@@ -635,6 +635,10 @@ _NAME_COMBO_MEASURE_RE = re.compile(
     r"\b(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(kg|g|ml|l)\b", re.IGNORECASE
 )
 _NAME_EACH_RE = re.compile(r"\beach\b", re.IGNORECASE)
+_COUNT_SIZE_RE = re.compile(
+    r"\b(?:(\d+(?:\.\d+)?)\s*)?(each|bunch|bunches|punnet|punnets|pack|packs)\b",
+    re.IGNORECASE,
+)
 _TYPE_WORD_SET = {word for phrase in _TYPE_PHRASES for word in phrase}
 
 _NON_FOOD_TYPE_WORDS = {
@@ -1165,6 +1169,8 @@ _PRODUCE_ALIASES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("zucchini",), "zucchini", "Zucchini"),
     (("eggplants",), "eggplant", "Eggplant"),
     (("eggplant",), "eggplant", "Eggplant"),
+    (("baby", "broccoli"), "broccolini", "Broccolini"),
+    (("tenderstem", "broccoli"), "broccolini", "Broccolini"),
     (("broccoli",), "broccoli", "Broccoli"),
     (("broccolini",), "broccolini", "Broccolini"),
     (("cauliflower",), "cauliflower", "Cauliflower"),
@@ -1180,8 +1186,8 @@ _PRODUCE_ALIASES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("endive",), "endive", "Endive"),
     (("carrots",), "carrots", "Carrots"),
     (("carrot",), "carrots", "Carrots"),
-    (("spring", "onions"), "onions", "Onions"),
-    (("spring", "onion"), "onions", "Onions"),
+    (("spring", "onions"), "spring-onions", "Spring Onions"),
+    (("spring", "onion"), "spring-onions", "Spring Onions"),
     (("onions",), "onions", "Onions"),
     (("onion",), "onions", "Onions"),
     (("sweet", "potatoes"), "sweet-potatoes", "Sweet Potatoes"),
@@ -1824,6 +1830,13 @@ def semantic_spec(
     if explicit_quantity is None and size_text:
         explicit_quantity, explicit_unit = _explicit_name_measure(size_text)
     base_quantity, base_unit = base_measure(pack_quantity, pack_unit)
+    if (base_quantity is None or base_unit is None) and size_text:
+        count_match = _COUNT_SIZE_RE.search(size_text)
+        if count_match:
+            count_value = (
+                Decimal(count_match.group(1)) if count_match.group(1) else Decimal("1")
+            )
+            base_quantity, base_unit = base_measure(count_value, count_match.group(2))
     if (base_quantity is None or base_unit is None) and name_measure_allowed:
         if explicit_quantity is not None and explicit_unit is not None:
             base_quantity, base_unit = explicit_quantity, explicit_unit

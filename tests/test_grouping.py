@@ -1941,7 +1941,7 @@ def test_round3_expanded_families_cover_remaining_food_gaps():
         ("Obap Seaweed Roasted 5g", "Pantry", 5, "g", "seaweed", "pantry"),
         ("Apricots 500g", "Other", 500, "g", "apricots", "produce"),
         ("Red Papaya Each", "Other", 1, "each", "papaya", "produce"),
-        ("Baby Broccoli", "Other", 250, "g", "broccoli", "produce"),
+        ("Baby Broccoli", "Other", 250, "g", "broccolini", "produce"),
         ("Baby Leaf Blend 300g", "Other", 300, "g", "lettuce", "produce"),
         ("Baby Octopus 280g", "Other", 280, "g", "seafood", "protein"),
         ("Creamy Garlic Mini Kyivs 400g", "Other", 400, "g", "chicken-kyivs", "protein"),
@@ -2303,6 +2303,8 @@ def test_round3_token_anywhere_words_do_not_override_head_type():
 def test_round4_expanded_families_cover_remaining_food_gaps():
     cases = [
         ("Eschallot Bunch", "Fruits Vegetables > Fresh Vegetables", 1, "each", "shallots", "produce"),
+        ("Spring Onions", "Fruit & Vegetables > Vegetables > Onion & Leeks", 1, "each", "spring-onions", "produce"),
+        ("Baby Broccoli", "Fruit & Vegetables > Vegetables > Broccoli & Cauliflower", 1, "each", "broccolini", "produce"),
         ("Snacking Radish", "Fruits Vegetables > Fresh Vegetables", 1, "each", "radishes", "produce"),
         ("Pak Choy Each", "Fruits Vegetables > Fresh Vegetables", 1, "each", "pak-choy", "produce"),
         ("Dragon Fruit Each", "Fruits Vegetables > Fresh Fruits", 1, "each", "dragon-fruit", "produce"),
@@ -2384,6 +2386,28 @@ def test_round4_produce_aliases_and_count_units():
     assert eps and eps.slug == "shallots"
     assert dragon and dragon.slug == "dragon-fruit" and dragon.category == "produce"
     assert pak_choy and pak_choy.slug == "pak-choy" and pak_choy.category == "produce"
+
+    # Coles leaves pack_quantity/pack_unit empty and only sets size_text.
+    coles_onions = semantic_spec(
+        name="Spring Onions",
+        category_path="Fruit & Vegetables > Vegetables > Onion & Leeks",
+        size_text="1 Bunch",
+    )
+    coles_baby_broccoli = semantic_spec(
+        name="Baby Broccoli",
+        category_path="Fruit & Vegetables > Vegetables > Broccoli & Cauliflower",
+        size_text="1 Bunch",
+    )
+    assert (
+        coles_onions
+        and coles_onions.slug == "spring-onions"
+        and coles_onions.default_unit == "each"
+    )
+    assert (
+        coles_baby_broccoli
+        and coles_baby_broccoli.slug == "broccolini"
+        and coles_baby_broccoli.default_unit == "each"
+    )
 
 
 def test_round4_mislabeled_non_food_products_are_not_comparable_food():
