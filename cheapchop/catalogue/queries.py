@@ -1592,6 +1592,18 @@ def build_group_scope(
         )
 
     rows_raw = session.execute(stmt).all()
+    family_member_totals: dict[tuple[str, str], int] = {}
+    family_comparable_totals: dict[tuple[str, str], int] = {}
+    if collapse_units:
+        for row in rows_raw:
+            group = _group_row(row[: len(_GROUP_COLUMNS)])
+            family_key = unit_family_key(group.category, group.name)
+            family_member_totals[family_key] = family_member_totals.get(
+                family_key, 0
+            ) + int(row[len(_GROUP_COLUMNS)] or 0)
+            family_comparable_totals[family_key] = family_comparable_totals.get(
+                family_key, 0
+            ) + int(row[len(_GROUP_COLUMNS) + 1] or 0)
     needle_lower = needle.lower()
     token_pattern = (
         re.compile(rf"(?<![a-z0-9]){re.escape(needle_lower)}(?![a-z0-9])")
@@ -1607,8 +1619,20 @@ def build_group_scope(
             int(row[len(_GROUP_COLUMNS) + 2] or 0) if needle else 0
         )
         group = _group_row(base)
+        if group.source != "curated" and member_count < 1:
+            continue
+        visible_member_count = member_count
+        visible_comparable_count = comparable_count
+        if collapse_units:
+            family_key = unit_family_key(group.category, group.name)
+            visible_member_count = family_member_totals.get(
+                family_key, member_count
+            )
+            visible_comparable_count = family_comparable_totals.get(
+                family_key, comparable_count
+            )
         if needle:
-            if not (group.source == "curated" or member_count >= 2):
+            if not (group.source == "curated" or visible_member_count >= 2):
                 continue
             name_lower = (group.name or "").lower()
             slug_lower = (group.slug or "").lower()
@@ -1627,7 +1651,9 @@ def build_group_scope(
                 token_pattern.search(term) for term in search_terms_lower
             ):
                 match_tier = 3
-            elif _member_match_is_meaningful(member_match_count, member_count):
+            elif _member_match_is_meaningful(
+                member_match_count, visible_member_count
+            ):
                 match_tier = 4
             elif any(needle_lower in term for term in search_terms_lower):
                 match_tier = 5
@@ -1636,7 +1662,10 @@ def build_group_scope(
         else:
             if not (
                 group.source == "curated"
-                or (member_count >= 2 and comparable_count >= 1)
+                or (
+                    visible_member_count >= 2
+                    and visible_comparable_count >= 1
+                )
             ):
                 continue
             match_tier = 0
@@ -1718,10 +1747,8 @@ def catalogue_summary(
     comparable_groups = 0
     comparable_offers = 0
     for row in scope.rows:
-        if scope.collapse_units and row.unit_variants:
-            variants = row.unit_variants
-            if not any(variant.is_default_listed for variant in variants):
-                continue
+        if scope.collapse_units:
+            variants = row.unit_variants or (row,)
             listed_groups += 1
             comparable_variants = [
                 variant

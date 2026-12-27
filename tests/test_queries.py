@@ -7,6 +7,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from cheapchop.catalogue.queries import (
+    build_group_scope,
     catalogue_summary,
     compare_items,
     get_item_prices,
@@ -927,6 +928,81 @@ def test_collapse_units_lists_one_family_card_with_variants_and_collapsed_summar
         "bread",
         "bread-kg",
         "bread-each",
+    ]
+
+
+def test_collapse_units_family_visibility_combines_single_variant_members(session):
+    kg_group = ensure_group(
+        session,
+        "shallots",
+        name="Shallots",
+        category="produce",
+        default_unit="kg",
+    )
+    kg_sku, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="shallots-kg",
+        name="French Shallots",
+        price_cents=600,
+    )
+    link_group(session, kg_group, kg_sku, base_quantity=0.25, base_unit="kg")
+
+    each_group = ensure_group(
+        session,
+        "shallots-each",
+        name="Shallots (each)",
+        category="produce",
+        default_unit="each",
+    )
+    each_sku, _ = add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="shallots-each",
+        name="Eshallot Bunch",
+        price_cents=499,
+    )
+    link_group(session, each_group, each_sku, base_quantity=1, base_unit="each")
+    session.commit()
+
+    # Individually each auto group has only one member, so uncollapsed views stay hidden.
+    assert build_group_scope(session).rows == ()
+    uncollapsed, uncollapsed_total = list_groups_page(
+        session, q="shallots", now=NOW, collapse_units=False
+    )
+    assert uncollapsed_total == 0 and uncollapsed == []
+
+    collapsed_scope = build_group_scope(session, collapse_units=True)
+    assert len(collapsed_scope.rows) == 1
+    collapsed, total = list_groups_page(
+        session,
+        now=NOW,
+        scope=collapsed_scope,
+        collapse_units=True,
+    )
+    assert total == 1
+    assert collapsed[0].slug == "shallots"
+    assert [v["slug"] for v in collapsed[0].unit_variants] == [
+        "shallots",
+        "shallots-each",
+    ]
+    assert group_category_counts(session, scope=collapsed_scope) == [
+        {"category": "produce", "count": 1}
+    ]
+    assert catalogue_summary(session, scope=collapsed_scope) == {
+        "listed_groups": 1,
+        "comparable_groups": 1,
+        "comparable_offers": 2,
+    }
+
+    searched, searched_total = list_groups_page(
+        session, q="shallots", now=NOW, collapse_units=True
+    )
+    assert searched_total == 1
+    assert searched[0].slug == "shallots"
+    assert [v["slug"] for v in searched[0].unit_variants] == [
+        "shallots",
+        "shallots-each",
     ]
 
 
