@@ -271,6 +271,123 @@
     }
   }
 
+  // ── Pack size formatting ──────────────────────────────────────────────
+  const GENERIC_SIZE_VALUES = new Set([
+    "",
+    "each",
+    "ea",
+    "1 each",
+    "1 ea",
+    "per each",
+    "per ea",
+    "unit",
+    "1 unit"
+  ]);
+
+  function isGenericSizeText(value) {
+    const normalized = String(value ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/\./g, "")
+      .replace(/\s+/g, " ");
+    return GENERIC_SIZE_VALUES.has(normalized);
+  }
+
+  function formatSizeQuantity(value) {
+    const quantity = Number(value);
+    if (!Number.isFinite(quantity) || quantity <= 0) return "";
+    return String(Math.round(quantity * 1000) / 1000);
+  }
+
+  function canonicalSizeUnit(unit) {
+    const normalized = String(unit ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/\./g, "")
+      .replace(/\s+/g, "");
+    switch (normalized) {
+      case "g":
+      case "gm":
+      case "gms":
+      case "gram":
+      case "grams":
+        return "g";
+      case "kg":
+      case "kgs":
+      case "kilogram":
+      case "kilograms":
+        return "kg";
+      case "ml":
+      case "millilitre":
+      case "millilitres":
+      case "milliliter":
+      case "milliliters":
+        return "mL";
+      case "l":
+      case "litre":
+      case "litres":
+      case "liter":
+      case "liters":
+        return "L";
+      case "each":
+      case "ea":
+      case "unit":
+      case "units":
+        return "each";
+      case "pack":
+      case "packs":
+      case "pk":
+        return "pack";
+      default:
+        return String(unit ?? "").trim();
+    }
+  }
+
+  function formatPackQuantity(packQuantity, packUnit) {
+    const unit = canonicalSizeUnit(packUnit);
+    if (!unit) return "";
+    const quantity = Number(packQuantity);
+    const display = formatSizeQuantity(quantity);
+    if (!display) return "";
+    if (unit === "each") {
+      if (quantity === 1) return "";
+      if (Number.isInteger(quantity)) return `${display} pack`;
+      return `${display} each`;
+    }
+    if (unit === "pack") {
+      return quantity === 1 ? "1 pack" : `${display} pack`;
+    }
+    if (unit === "g" && quantity >= 1000) {
+      return `${formatSizeQuantity(quantity / 1000)} kg`;
+    }
+    if (unit === "mL" && quantity >= 1000) {
+      return `${formatSizeQuantity(quantity / 1000)} L`;
+    }
+    return `${display} ${unit}`;
+  }
+
+  function compactSizeText(value) {
+    return String(value ?? "")
+      .toLowerCase()
+      .replace(/×/g, "x")
+      .replace(/[^a-z0-9.]+/g, "");
+  }
+
+  function nameIncludesSize(name, sizeLabel) {
+    const compactName = compactSizeText(name);
+    const compactSize = compactSizeText(sizeLabel);
+    return compactSize.length >= 2 && compactName.endsWith(compactSize);
+  }
+
+  function formatPackSize(item, name = "") {
+    if (!item) return "";
+    const rawSize = String(item.size_text ?? "").trim();
+    const readableSize = rawSize && !isGenericSizeText(rawSize) ? rawSize : "";
+    const label = readableSize || formatPackQuantity(item.pack_quantity, item.pack_unit);
+    if (!label) return "";
+    return nameIncludesSize(name, label) ? "" : label;
+  }
+
   // ── Storage and state ───────────────────────────────────────────────────
   const storage = {
     get(key) {
@@ -1181,7 +1298,7 @@
     const meta = [
       store,
       product.brand,
-      product.size_text,
+      formatPackSize(product, product.name),
       product.group_name ? `Group: ${product.group_name}` : null
     ]
       .filter(Boolean)
@@ -1357,7 +1474,8 @@
       : "unavailable";
     const packBits = [];
     if (offer.brand) packBits.push(offer.brand);
-    if (offer.size_text) packBits.push(offer.size_text);
+    const packSize = formatPackSize(offer, offer.name);
+    if (packSize) packBits.push(packSize);
 
     const chips = [];
     if (offer.offer_kind === "promotion") {
@@ -1738,12 +1856,14 @@
       ? `${getItem(detail.group_slug) ? `<button type="button" class="btn btn-outline" data-action="open-item" data-slug="${esc(detail.group_slug)}">View group</button>` : ""}
          <button type="button" class="btn btn-outline" data-action="watch-item" data-slug="${esc(detail.group_slug)}" data-name="${esc(detail.group_name || detail.name)}">${watching ? `Watching ≤ ${money(watching.targetCents)}` : "Watch price"}</button>`
       : "";
+    const packSize = formatPackSize(detail, detail.name);
+    const detailMeta = [detail.brand, packSize].filter(Boolean).join(" · ");
     els.itemDialogContent.innerHTML = `<div class="item-sheet-head">
         ${detailArt}
         <div class="item-sheet-intro">
           <p class="eyebrow">${esc(store)} · ${esc(detail.external_sku)}</p>
           <h2 id="item-dialog-title">${esc(detail.name)}</h2>
-          <p class="sheet-lead">${detail.brand ? `${esc(detail.brand)} · ` : ""}${detail.size_text ? `${esc(detail.size_text)} · ` : ""}${detail.group_name ? `Group: ${esc(detail.group_name)}` : "Not yet grouped"} ${lifecycleBadge}</p>
+          <p class="sheet-lead">${detailMeta ? `${esc(detailMeta)} · ` : ""}${detail.group_name ? `Group: ${esc(detail.group_name)}` : "Not yet grouped"} ${lifecycleBadge}</p>
           <div class="item-sheet-actions">
             ${external ? `<a class="btn btn-ink" href="${esc(external)}" target="_blank" rel="noopener noreferrer">View at ${esc(store)} ${icon("external")}</a>` : ""}
             ${groupActions}
@@ -1991,13 +2111,16 @@
             <span class="store-group__sum">${plural(group.items.length, "item")} · <strong>${money(group.subtotal)}</strong></span>
           </header>
           <ul class="store-items">
-            ${group.items.map(({ item, offer }) => `<li class="store-item">
+            ${group.items.map(({ item, offer }) => {
+              const packSize = formatPackSize(offer, offer.name);
+              return `<li class="store-item">
               <div class="store-item__main">
                 <button type="button" class="store-item__name" data-action="open-item" data-slug="${esc(item.slug)}">${esc(item.name)}</button>
-                <span class="store-item__meta">${esc(offer.name)}${offer.size_text ? ` · ${esc(offer.size_text)}` : ""} · ${money(offer.unit_price_cents)}/${esc(offer.base_unit)}${offer.offer_kind === "promotion" ? ' · <span class="mini-tag">Special</span>' : ""}</span>
+                <span class="store-item__meta">${esc(offer.name)}${packSize ? ` · ${esc(packSize)}` : ""} · ${money(offer.unit_price_cents)}/${esc(offer.base_unit)}${offer.offer_kind === "promotion" ? ' · <span class="mini-tag">Special</span>' : ""}</span>
               </div>
               <span class="store-item__price">${money(offer.price_cents)}</span>
-            </li>`).join("")}
+            </li>`;
+            }).join("")}
           </ul>
         </section>`).join("")}
       </div>`;
@@ -2141,7 +2264,8 @@
       for (const group of plan.groups) {
         lines.push("", `${group.name} — ${money(group.subtotal)}`);
         for (const { item, offer } of group.items) {
-          lines.push(`- ${item.name}: ${offer.name}${offer.size_text ? ` (${offer.size_text})` : ""} — ${money(offer.price_cents)} (${money(offer.unit_price_cents)}/${offer.base_unit})`);
+          const packSize = formatPackSize(offer, offer.name);
+          lines.push(`- ${item.name}: ${offer.name}${packSize ? ` (${packSize})` : ""} — ${money(offer.price_cents)} (${money(offer.unit_price_cents)}/${offer.base_unit})`);
         }
       }
       if (model.missing.length) {
@@ -2470,6 +2594,8 @@
     const variantBadge = variantCount > 1
       ? `<span class="badge badge--variants">${esc(variantCount)} options at this price</span>`
       : "";
+    const packSize = formatPackSize(item, item.name);
+    const specialMeta = [item.brand, packSize].filter(Boolean).join(" · ");
     const groupButton = item.group_slug
       ? `<button type="button" class="btn btn-outline btn-compact" data-action="open-item" data-slug="${esc(item.group_slug)}">View group ${icon("arrow")}</button>`
       : "";
@@ -2484,7 +2610,7 @@
           <span class="special-card__store"><i class="store-dot" aria-hidden="true"></i>${esc(store)}</span>
           <span class="special-card__group">${esc(item.group_name || categoryLabel(item.group_category))}</span>
           <h2 class="special-card__name">${esc(item.name)}</h2>
-          <span class="special-card__meta">${esc(item.brand || "")}${item.brand && item.size_text ? " · " : ""}${esc(item.size_text || "")}</span>
+          <span class="special-card__meta">${esc(specialMeta)}</span>
         </div>
       </div>
       <div class="special-card__price">
@@ -2650,6 +2776,8 @@
     const ingredients = ingredientList.map((item) => {
       const offer = item.offer;
       const qty = [item.quantity, item.note].filter(Boolean).join(" · ");
+      const packSize = offer ? formatPackSize(offer, offer.name) : "";
+      const detailLine = [qty, packSize].filter(Boolean).join(" · ");
       const ingredientPortion = nullableCents(item.portion_cost_cents);
       const portionLine = ingredientPortion != null
         ? `<span class="recipe-ingredient__portion">Portion ≈ ${money(ingredientPortion)}</span>`
@@ -2667,7 +2795,7 @@
         })}
         <div class="recipe-ingredient__text">
           <button type="button" class="recipe-link" data-action="open-item" data-slug="${esc(item.group_slug)}">${esc(item.group_name || item.group_slug)}</button>
-          ${qty ? `<span>${esc(qty)}</span>` : ""}
+          ${detailLine ? `<span>${esc(detailLine)}</span>` : ""}
         </div>
         <div class="recipe-ingredient__price">${price}</div>
       </li>`;

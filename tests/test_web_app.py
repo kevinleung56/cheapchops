@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from cheapchop.api.app import create_app, resolve_web_dir
@@ -191,6 +194,143 @@ def test_pwa_specials_variants_and_recipe_portion_contracts():
     assert "share of each pack used" in recipes
     assert "you pay for full packs in store" in recipes
     assert "not the cost of the recipe portion" in recipes
+
+
+def _pack_size_helper_source(app_js: str) -> str:
+    start = app_js.index("// ── Pack size formatting")
+    end = app_js.index("// ── Storage and state", start)
+    return app_js[start:end]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is needed to run the JS pack-size helper")
+def test_pwa_pack_size_helper_formats_fallback_and_avoids_duplicate_names():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    helpers = _pack_size_helper_source(app_js)
+    cases = [
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 250, "pack_unit": "mL"}, "Pepsi Cola Soft Drink"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 2, "pack_unit": "L"}, "Pepsi Cola Soft Drink"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 2000, "pack_unit": "mL"}, "Pepsi Cola Soft Drink"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 30, "pack_unit": "each"}, "Paper Towel"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 1, "pack_unit": "each"}, "Cucumber"],
+        ["formatPackSize", {"size_text": "1 Each", "pack_quantity": 375, "pack_unit": "g"}, "Greek Yoghurt"],
+        ["formatPackSize", {"size_text": "ea", "pack_quantity": 750, "pack_unit": "g"}, "Muesli"],
+        ["formatPackSize", {"size_text": "per each", "pack_quantity": 1, "pack_unit": "kg"}, "Apples"],
+        ["formatPackSize", {"size_text": "750g"}, "Muesli"],
+        ["formatPackSize", {"size_text": "Family Size", "pack_quantity": 250, "pack_unit": "mL"}, "Mangoes"],
+        ["formatPackSize", {"size_text": "Each"}, "Cucumber"],
+        ["formatPackSize", {}, "Cucumber"],
+        ["formatPackSize", None, "Cucumber"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 0, "pack_unit": "g"}, "Cucumber"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 250, "pack_unit": "ml"}, "Pepsi Cola Soft Drink"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 1500, "pack_unit": "g"}, "Flour"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 1, "pack_unit": "bunch"}, "Herbs"],
+        ["formatPackSize", {"size_text": "150g"}, "Milo Pouch 150g"],
+        ["formatPackSize", {"size_text": "150 g"}, "MILO POUCH 150G"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 250, "pack_unit": "mL"}, "Pepsi Cola 250mL"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 2, "pack_unit": "each"}, "Eggs 2 Pack"],
+        ["formatPackSize", {"size_text": "Each", "pack_quantity": 250, "pack_unit": "mL"}, "Pepsi 250 mL"],
+        ["formatPackQuantity", 500, "G"],
+        ["formatPackQuantity", 1000, "ml"],
+        ["formatPackQuantity", 2, "each"],
+        ["formatPackQuantity", 1.5, "each"],
+        ["formatPackQuantity", 1, "each"],
+        ["formatPackQuantity", None, "g"],
+        ["isGenericSizeText", "Each"],
+        ["isGenericSizeText", "EA."],
+        ["isGenericSizeText", "250 g"],
+        ["isGenericSizeText", ""],
+    ]
+    expected = [
+        "250 mL",
+        "2 L",
+        "2 L",
+        "30 pack",
+        "",
+        "375 g",
+        "750 g",
+        "1 kg",
+        "750g",
+        "Family Size",
+        "",
+        "",
+        "",
+        "",
+        "250 mL",
+        "1.5 kg",
+        "1 bunch",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "500 g",
+        "1 L",
+        "2 pack",
+        "1.5 each",
+        "",
+        "",
+        True,
+        True,
+        False,
+        True,
+    ]
+    script = f"""
+const source = {json.dumps(helpers)};
+const api = new Function(source + "\\nreturn {{ formatPackSize, formatPackQuantity, isGenericSizeText }};")();
+const cases = {json.dumps(cases)};
+const results = cases.map(([method, ...args]) => api[method](...args));
+process.stdout.write(JSON.stringify(results));
+"""
+    completed = subprocess.run(
+        ["node", "-e", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(completed.stdout) == expected
+
+
+def test_pwa_pack_size_fallback_wiring():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    assert "function formatPackSize" in app_js
+    assert "function formatPackQuantity" in app_js
+    assert "function isGenericSizeText" in app_js
+    for generic in ['"each"', '"ea"', '"per each"', '"1 each"']:
+        assert generic in app_js, generic
+
+    product_card = app_js.split("function productCardMarkup", 1)[1].split("function renderProductResults", 1)[0]
+    assert "formatPackSize(product, product.name)" in product_card
+    assert "product.size_text" not in product_card
+
+    offer_card = app_js.split("function offerCardMarkup", 1)[1].split("function offersMarkup", 1)[0]
+    assert "formatPackSize(offer, offer.name)" in offer_card
+    assert "offer.size_text" not in offer_card
+
+    specials = app_js.split("function specialCardMarkup", 1)[1].split("function updateSpecialsView", 1)[0]
+    assert "formatPackSize(item, item.name)" in specials
+    assert "item.size_text" not in specials
+
+    recipes = app_js.split("function recipeCardMarkup", 1)[1].split("function updateRecipesView", 1)[0]
+    assert "formatPackSize(offer, offer.name)" in recipes
+    assert "offer.size_text" not in recipes
+
+    product_detail = app_js.split("async function renderProductDialogBody", 1)[1].split("function openProductDialog", 1)[0]
+    assert "formatPackSize(detail, detail.name)" in product_detail
+    assert "detail.size_text" not in product_detail
+
+    plan = app_js.split("function planMarkup", 1)[1].split("function missingMarkup", 1)[0]
+    assert "formatPackSize(offer, offer.name)" in plan
+    assert "offer.size_text" not in plan
+
+    copy_text = app_js.split("function buildCopyText", 1)[1].split("function fallbackCopy", 1)[0]
+    assert "formatPackSize(offer, offer.name)" in copy_text
+    assert "offer.size_text" not in copy_text
+
+    # Pack-size copy remains readable when brand/size wraps on narrow special cards.
+    assert ".special-card__meta {" in styles
+    assert "white-space: normal;" in styles
 
 
 def test_resolve_web_dir_works_from_foreign_cwd(monkeypatch, tmp_path):

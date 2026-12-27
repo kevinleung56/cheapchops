@@ -2943,11 +2943,17 @@ label {
   overflow: hidden;
   color: var(--muted);
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 10px;
+  line-height: 1.4;
   letter-spacing: 0.04em;
   text-overflow: ellipsis;
   text-transform: uppercase;
   white-space: nowrap;
+}
+
+.special-card__meta {
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .special-card__name {
