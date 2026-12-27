@@ -5,8 +5,8 @@
 //
 // Separate static hosting (for example Cloudflare Pages / Netlify / GitHub Pages):
 // set apiBase to your API origin, add that static origin to CHEAPCHOP_CORS_ORIGINS
-// on the API, and serve this directory as-is. Never put an API token here; users
-// enter a token in the app if the API requires one.
+// on the API, and serve this directory as-is. Never put an API token here; the
+// public PWA does not accept token entry (production injects it server-side).
 window.CHEAPCHOP_CONFIG = {
   apiBase: ""
 };

@@ -82,14 +82,23 @@ def test_pwa_assets_manifest_icons_and_service_worker(session_factory, tmp_path)
             assert icon_response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         sw = test_client.get("/sw.js").text
-        assert "cheapchop-shell-v6" in sw
+        assert "cheapchop-shell-v7" in sw
+        assert "cheapchop-shell-v6" not in sw
         assert "cheapchop-shell-v5" not in sw
-        assert "cheapchop-shell-v4" not in sw
         assert "cheapchop-api-v1" in sw
         assert "X-Cheapchop-Cache" in sw
         # The offline shell must pre-cache every file it advertises.
         for asset in ["index.html", "styles.css", "app.js", "manifest.webmanifest"]:
             assert f'"./{asset}"' in sw
+
+
+def test_pwa_has_no_api_token_ui():
+    index = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    for marker in ['id="token-button"', 'id="token-dialog"']:
+        assert marker not in index, marker
+    for marker in ["cheapchop.apiToken", "open-token", "updateTokenButton", "API token"]:
+        assert marker not in app_js, marker
 
 
 def test_pwa_assets_have_no_local_paths_or_secrets():
@@ -460,9 +469,9 @@ def test_pwa_group_sheet_ux_contract():
     styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
     sw = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
 
-    assert "cheapchop-shell-v6" in sw
+    assert "cheapchop-shell-v7" in sw
+    assert "cheapchop-shell-v6" not in sw
     assert "cheapchop-shell-v5" not in sw
-    assert "cheapchop-shell-v4" not in sw
 
     for marker in [
         "OFFER_INITIAL_LIMIT = 12",

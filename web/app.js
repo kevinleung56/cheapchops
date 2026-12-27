@@ -4,7 +4,6 @@
   // ── Configuration and constants ─────────────────────────────────────────
   const CONFIG = Object.assign({ apiBase: "" }, window.CHEAPCHOP_CONFIG || {});
   const API_BASE = String(CONFIG.apiBase || "").replace(/\/+$/, "");
-  const TOKEN_KEY = "cheapchop.apiToken";
   const LIST_KEY = "cheapchop.list.v1";
   const WATCH_KEY = "cheapchop.watch.v1";
 
@@ -655,10 +654,6 @@
     }
   };
 
-  function getToken() {
-    return (storage.get(TOKEN_KEY) || "").trim();
-  }
-
   function loadSavedList() {
     try {
       const raw = JSON.parse(storage.get(LIST_KEY) || "[]");
@@ -857,7 +852,7 @@
   }
 
   async function checkWatches() {
-    if (!state.watch.length || state.unauthorized) return;
+    if (!state.watch.length) return;
     for (const entry of state.watch) {
       const key = `${entry.slug}:${entry.targetCents}`;
       if (state.watchAlerted.has(key)) continue;
@@ -935,13 +930,6 @@
     }
   }
 
-  class AuthError extends ApiError {
-    constructor(message) {
-      super(message, { status: 401, code: "unauthorized" });
-      this.name = "AuthError";
-    }
-  }
-
   const state = {
     route: parseRoute(),
     currentView: null,
@@ -982,7 +970,6 @@
     recipesSeq: 0,
     catalogueSummary: null,
     dialogItems: new Map(),
-    unauthorized: false,
     offlineCopy: false,
     online: typeof navigator.onLine === "boolean" ? navigator.onLine : true,
     query: "",
@@ -1035,14 +1022,6 @@
     watchRemove: $("#watch-remove"),
     watchCancel: $("#watch-cancel"),
     watchClose: $("#watch-dialog-close"),
-    tokenDialog: $("#token-dialog"),
-    tokenForm: $("#token-form"),
-    tokenInput: $("#token-input"),
-    tokenError: $("#token-error"),
-    tokenVisibility: $("#token-visibility"),
-    tokenClear: $("#token-clear"),
-    tokenClose: $("#token-dialog-close"),
-    tokenButton: $("#token-button"),
     installButton: $("#install-button"),
     offlineBanner: $("#offline-banner"),
     offlineBannerText: $("#offline-banner-text"),
@@ -1068,8 +1047,6 @@
 
   async function api(path) {
     const headers = { Accept: "application/json" };
-    const token = getToken();
-    if (token) headers.Authorization = `Bearer ${token}`;
 
     let response;
     try {
@@ -1090,11 +1067,6 @@
     }
     updateOfflineUi();
 
-    if (response.status === 401) {
-      state.unauthorized = true;
-      throw new AuthError("This catalogue API needs a valid bearer token.");
-    }
-
     if (!response.ok) {
       let payload = null;
       try {
@@ -1108,7 +1080,6 @@
       });
     }
 
-    state.unauthorized = false;
     try {
       return await response.json();
     } catch {
@@ -1133,17 +1104,6 @@
       node.textContent = String(count);
       node.hidden = count === 0;
     });
-  }
-
-  function updateTokenButton() {
-    if (!els.tokenButton) return;
-    const hasToken = Boolean(getToken());
-    els.tokenButton.classList.toggle("is-set", hasToken);
-    els.tokenButton.title = hasToken ? "API token saved in this browser" : "API token settings";
-    els.tokenButton.setAttribute(
-      "aria-label",
-      hasToken ? "API token settings (token saved)" : "API token settings"
-    );
   }
 
   function getItem(slug) {
@@ -1241,16 +1201,11 @@
       state.loading = false;
     } catch (error) {
       if (seq !== state.groupSearchSeq) return;
-      if (error instanceof AuthError) {
-        state.unauthorized = true;
-        renderMain(state.currentView || "catalogue", { preserveScroll: true });
-        return;
-      }
       toast(errorMessage(error));
     } finally {
       if (seq === state.groupSearchSeq) {
         state.groupsLoading = false;
-        if (state.currentView === "catalogue" && !state.unauthorized) {
+        if (state.currentView === "catalogue") {
           updateCatalogueResults();
         }
       }
@@ -1388,14 +1343,10 @@
         if (epoch !== state.cacheEpoch) return;
         state.priceCache.set(slug, {
           status: "error",
-          message: errorMessage(error),
-          auth: error instanceof AuthError
+          message: errorMessage(error)
         });
         state.pricePromises.delete(slug);
         afterPriceChange(slug);
-        if (error instanceof AuthError && state.route.name !== "item" && state.currentView) {
-          renderMain(state.currentView, { preserveScroll: true });
-        }
       });
 
     state.pricePromises.set(slug, promise);
@@ -2114,11 +2065,10 @@
       body = `<div class="loading-card loading-card--inline"><span class="spinner" aria-hidden="true"></span><p>Checking fresh offers…</p></div>`;
     } else if (cached.status === "error") {
       body = `<div class="inline-empty inline-empty--compact">
-        <span class="inline-empty__art" aria-hidden="true">${cached.auth ? "🔒" : "📡"}</span>
-        <h3>${cached.auth ? "This API needs a token." : "Couldn’t load offers."}</h3>
+        <span class="inline-empty__art" aria-hidden="true">📡</span>
+        <h3>Couldn’t load offers.</h3>
         <p>${esc(cached.message)}</p>
         <div class="inline-empty__actions">
-          ${cached.auth ? `<button type="button" class="btn btn-ink" data-action="open-token">${icon("lock")} Enter API token</button>` : ""}
           <button type="button" class="btn btn-outline" data-action="retry-item-price" data-slug="${esc(slug)}">${icon("refresh")} Try again</button>
         </div>
       </div>`;
@@ -2192,11 +2142,6 @@
         mergeUnitVariantsFromPriceData(slug, data);
       } catch (error) {
         if (state.currentItemSlug !== slug) return;
-        if (error instanceof AuthError) {
-          state.unauthorized = true;
-          els.itemDialogContent.innerHTML = authGateMarkup();
-          return;
-        }
         els.itemDialogContent.innerHTML = `<div class="inline-empty">
           <span class="inline-empty__art" aria-hidden="true">🧭</span>
           <h2 id="item-dialog-title">Group unavailable</h2>
@@ -2529,14 +2474,13 @@
       .then((data) => {
         if (state.compare.key !== key) return;
         state.compare = { key, status: "ready", data, error: null };
-        if (state.currentView === "list" && state.route.name !== "item" && !state.unauthorized) {
+        if (state.currentView === "list" && state.route.name !== "item") {
           renderMain("list", { preserveScroll: true });
         }
       })
       .catch((error) => {
         if (state.compare.key !== key) return;
         state.compare = { key, status: "error", data: null, error: errorMessage(error) };
-        if (error instanceof AuthError) state.unauthorized = true;
         if (state.currentView === "list" && state.route.name !== "item") {
           renderMain("list", { preserveScroll: true });
         }
@@ -2887,7 +2831,6 @@
   }
 
   function dataViewMarkup() {
-    const hasToken = Boolean(getToken());
     return `<section class="page-view data-view" aria-labelledby="data-heading">
       <div class="page-heading">
         <div>
@@ -2928,12 +2871,8 @@
           </section>
           <section class="info-card">
             <p class="eyebrow">This app</p>
-            <h2>Access &amp; offline reading</h2>
-            <p class="micro">${hasToken
-              ? "A bearer token is saved in this browser’s local storage. It is sent only to the configured catalogue API."
-              : "No bearer token is saved. If the server sets CHEAPCHOP_API_TOKEN, enter it to unlock /v1 data."}</p>
+            <h2>Install &amp; offline reading</h2>
             <div class="info-actions">
-              <button type="button" class="btn btn-outline" data-action="open-token">${icon("lock")} ${hasToken ? "Change token" : "API token settings"}</button>
               <button type="button" class="btn btn-outline" data-action="install-app" ${state.deferredInstall ? "" : "hidden"}>${icon("download")} Install app</button>
             </div>
             <p class="micro">On iPhone or iPad use <strong>Share → Add to Home Screen</strong>. On desktop use the install control in the address bar if your browser offers it. Offline reads show the last data this device fetched and are clearly marked as saved data.</p>
@@ -2944,24 +2883,9 @@
     </section>`;
   }
 
-  // ── Error / auth / loading states ───────────────────────────────────────
+  // ── Error / loading states ──────────────────────────────────────────────
   function loadingMarkup(text = "Loading the catalogue…") {
     return `<section class="loading-state"><div class="loading-card"><span class="spinner" aria-hidden="true"></span><p>${esc(text)}</p></div></section>`;
-  }
-
-  function authGateMarkup() {
-    return `<section class="state-page">
-      <div class="state-card state-card--auth">
-        <span class="state-art" aria-hidden="true">🔒</span>
-        <p class="eyebrow">Private catalogue</p>
-        <h1>This API needs a token.</h1>
-        <p>The server answered <code>401 Unauthorized</code>. Enter its <code>CHEAPCHOP_API_TOKEN</code> to read the catalogue and prices. The token stays in this browser and is sent only to the configured API.</p>
-        <div class="state-actions">
-          <button type="button" class="btn btn-ink" data-action="open-token">${icon("lock")} Enter API token</button>
-          <button type="button" class="btn btn-outline" data-action="refresh-data">${icon("refresh")} Try again</button>
-        </div>
-      </div>
-    </section>`;
   }
 
   function errorStateMarkup() {
@@ -2973,7 +2897,6 @@
         <p>${esc(state.itemsError || "The catalogue API did not respond.")}</p>
         <div class="state-actions">
           <button type="button" class="btn btn-ink" data-action="refresh-data">${icon("refresh")} Try again</button>
-          <button type="button" class="btn btn-outline" data-action="open-token">${icon("lock")} API token settings</button>
         </div>
         <p class="micro">Running locally? Start the API with <code>cheapchop serve</code>, then reload this page.</p>
       </div>
@@ -3043,11 +2966,6 @@
       state.specialsCategories = Array.isArray(data.categories) ? data.categories : [];
     } catch (error) {
       if (seq !== state.specialsSeq) return;
-      if (error instanceof AuthError) {
-        state.unauthorized = true;
-        renderMain(state.currentView || "specials", { preserveScroll: true });
-        return;
-      }
       state.specialsError = errorMessage(error);
     } finally {
       if (seq === state.specialsSeq) {
@@ -3302,11 +3220,6 @@
       state.recipes = Array.isArray(data.recipes) ? data.recipes : [];
     } catch (error) {
       if (seq !== state.recipesSeq) return;
-      if (error instanceof AuthError) {
-        state.unauthorized = true;
-        renderMain(state.currentView || "recipes", { preserveScroll: true });
-        return;
-      }
       state.recipesError = errorMessage(error);
     } finally {
       if (seq === state.recipesSeq) {
@@ -3492,8 +3405,6 @@
     let html;
     if (state.loading && !state.items) {
       html = loadingMarkup();
-    } else if (state.unauthorized) {
-      html = authGateMarkup();
     } else if (name === "data") {
       html = dataViewMarkup();
     } else if (name === "list") {
@@ -3513,23 +3424,23 @@
     els.app.innerHTML = html;
     updateInstallButtons();
 
-    if (name === "specials" && !state.unauthorized) {
+    if (name === "specials") {
       bindSpecialsControls();
       updateSpecialsView();
       ensureSpecialsLoaded();
     }
-    if (name === "recipes" && !state.unauthorized) {
+    if (name === "recipes") {
       updateRecipesView();
       ensureRecipesLoaded();
     }
-    if (name === "catalogue" && !state.unauthorized && !(state.loading && !state.items) && Array.isArray(state.items) && state.items.length) {
+    if (name === "catalogue" && !(state.loading && !state.items) && Array.isArray(state.items) && state.items.length) {
       bindCatalogueControls();
       updateCatalogueResults();
       if (state.query.trim().length >= 2 && state.productSearchStatus === "idle") {
         scheduleProductSearch(state.query);
       }
     }
-    if (name === "list" && !state.unauthorized && state.list.length) {
+    if (name === "list" && state.list.length) {
       ensureCompare();
     }
 
@@ -3546,12 +3457,12 @@
     state.route = parseRoute();
     if (state.route.name === "item") {
       renderMain("catalogue");
-      if (!state.unauthorized) openItemDialog(state.route.slug);
+      openItemDialog(state.route.slug);
       return;
     }
     if (state.route.name === "product") {
       renderMain("catalogue");
-      if (!state.unauthorized) openProductDialog(state.route.publicId);
+      openProductDialog(state.route.publicId);
       return;
     }
     renderMain(state.route.name);
@@ -3576,10 +3487,6 @@
       }
       if (!state.currentView) {
         state.currentView = "catalogue";
-      }
-      if (state.unauthorized) {
-        renderMain(state.currentView, { preserveScroll: true });
-        return;
       }
       if (next.name === "item") {
         openItemDialog(next.slug);
@@ -3621,7 +3528,6 @@
     }
     state.refreshing = true;
     state.loading = true;
-    state.unauthorized = false;
     state.itemsError = null;
     state.sourcesError = null;
     state.cacheEpoch += 1;
@@ -3679,7 +3585,6 @@
         state.itemsError = null;
       } else {
         state.itemsError = errorMessage(itemsResult.reason);
-        if (itemsResult.reason instanceof AuthError) state.unauthorized = true;
       }
 
       if (sourcesResult.status === "fulfilled") {
@@ -3687,14 +3592,12 @@
         state.sourcesError = null;
       } else {
         state.sourcesError = errorMessage(sourcesResult.reason);
-        if (sourcesResult.reason instanceof AuthError) state.unauthorized = true;
       }
     } finally {
       state.loading = false;
       state.refreshing = false;
     }
 
-    updateTokenButton();
     updateOfflineUi();
 
     if (state.refreshQueued) {
@@ -3711,13 +3614,11 @@
     if (state.route.name === "item") {
       const underlying = state.currentView || "catalogue";
       renderMain(underlying, { preserveScroll: true });
-      if (!state.unauthorized) openItemDialog(state.route.slug);
-      else closeItemDialogSilently();
+      openItemDialog(state.route.slug);
     } else if (state.route.name === "product") {
       const underlying = state.currentView || "catalogue";
       renderMain(underlying, { preserveScroll: true });
-      if (!state.unauthorized) openProductDialog(state.route.publicId);
-      else closeItemDialogSilently();
+      openProductDialog(state.route.publicId);
     } else {
       renderMain(state.route.name, { preserveScroll: true });
     }
@@ -3725,7 +3626,7 @@
     requestAnimationFrame(() => window.scrollTo(0, scrollY));
   }
 
-  // ── Toast, install prompt, token dialog ─────────────────────────────────
+  // ── Toast, install prompt ───────────────────────────────────────────────
   function toast(message) {
     if (!els.toast) return;
     els.toast.textContent = message;
@@ -3756,54 +3657,6 @@
     } catch {
       // The browser dismissed the prompt.
     }
-  }
-
-  function clearOfflineApiCache() {
-    if (!("caches" in window)) return;
-    caches.delete("cheapchop-api-v1").catch(() => {});
-  }
-
-  function openTokenDialog() {
-    if (!els.tokenDialog || els.tokenDialog.open) return;
-    els.tokenInput.value = getToken();
-    els.tokenInput.type = "password";
-    els.tokenVisibility.textContent = "Show";
-    els.tokenVisibility.setAttribute("aria-pressed", "false");
-    els.tokenError.hidden = true;
-    els.tokenError.textContent = "";
-    els.tokenDialog.showModal();
-    requestAnimationFrame(() => els.tokenInput.focus());
-  }
-
-  function closeTokenDialog() {
-    if (els.tokenDialog && els.tokenDialog.open) els.tokenDialog.close();
-  }
-
-  function saveTokenFromForm() {
-    const value = els.tokenInput.value.trim();
-    if (!value) {
-      els.tokenError.textContent = "Enter a token, or use Clear token to remove the saved one.";
-      els.tokenError.hidden = false;
-      els.tokenInput.focus();
-      return;
-    }
-    storage.set(TOKEN_KEY, value);
-    clearOfflineApiCache();
-    updateTokenButton();
-    closeTokenDialog();
-    toast("API token saved in this browser");
-    refreshData();
-  }
-
-  function clearToken() {
-    storage.remove(TOKEN_KEY);
-    clearOfflineApiCache();
-    els.tokenInput.value = "";
-    updateTokenButton();
-    closeTokenDialog();
-    toast("API token cleared from this browser");
-    state.unauthorized = false;
-    refreshData();
   }
 
   // ── Event handlers ──────────────────────────────────────────────────────
@@ -4003,11 +3856,6 @@
         if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
         break;
       }
-      case "open-token": {
-        event.preventDefault();
-        openTokenDialog();
-        break;
-      }
       case "open-item": {
         event.preventDefault();
         const slug = actionEl.getAttribute("data-slug");
@@ -4199,40 +4047,6 @@
     if (els.retryButton) {
       els.retryButton.addEventListener("click", () => refreshData());
     }
-    if (els.tokenButton) {
-      els.tokenButton.addEventListener("click", openTokenDialog);
-    }
-    if (els.tokenClose) {
-      els.tokenClose.addEventListener("click", closeTokenDialog);
-    }
-    if (els.tokenDialog) {
-      els.tokenDialog.addEventListener("click", (event) => {
-        if (event.target === els.tokenDialog) closeTokenDialog();
-      });
-    }
-    if (els.tokenVisibility) {
-      els.tokenVisibility.addEventListener("click", () => {
-        const show = els.tokenInput.type === "password";
-        els.tokenInput.type = show ? "text" : "password";
-        els.tokenVisibility.textContent = show ? "Hide" : "Show";
-        els.tokenVisibility.setAttribute("aria-pressed", String(show));
-        els.tokenInput.focus();
-      });
-    }
-    if (els.tokenForm) {
-      els.tokenForm.addEventListener("submit", (event) => {
-        event.preventDefault();
-        saveTokenFromForm();
-      });
-    }
-    if (els.tokenClear) {
-      els.tokenClear.addEventListener("click", clearToken);
-    }
-    if (els.tokenInput) {
-      els.tokenInput.addEventListener("input", () => {
-        els.tokenError.hidden = true;
-      });
-    }
 
     if (els.itemDialog) {
       els.itemDialog.addEventListener("close", onItemDialogClose);
@@ -4324,7 +4138,6 @@
   }
 
   function init() {
-    updateTokenButton();
     updateListBadges();
     updateWatchBadges();
     updateWatchCardMarkers();

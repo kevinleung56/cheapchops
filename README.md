@@ -10,7 +10,7 @@ Retailer products are stored and searchable directly, with deterministic semanti
 
 - `AGENTS.md` — project memory: current state, invariants, deploy commands and agreed design direction.
 - `cheapchop/` — Python package: adapters, ingestion pipeline, catalogue queries, FastAPI read API and Typer CLI.
-- `web/` — responsive no-build PWA: catalogue, item price sheets, saved shopping list with plan estimates, source health, API token dialog, offline caching, manifest, service worker and icons.
+- `web/` — responsive no-build PWA: catalogue, item price sheets, saved shopping list with plan estimates, source health, offline caching, manifest, service worker and icons.
 - `migrations/` — Alembic schema migrations (PostgreSQL 16).
 - `config/` — adapter config, the 24-item seed catalogue, confirmed mappings (`config/mappings.yml`) and manual price template.
 - `tests/` — unit, adapter fixture, pipeline, replay, API, PWA asset and migration tests (all run offline).
@@ -139,7 +139,7 @@ Run the API and web app locally (binds `127.0.0.1:8000`):
 # OpenAPI docs:  http://127.0.0.1:8000/docs
 ```
 
-The PWA is served at `/` by the same FastAPI process. If `CHEAPCHOP_API_TOKEN` is set, the app shows a token gate and stores the token you enter in that browser's local storage; it is sent as `Authorization: Bearer <token>` only to `/v1/*`. In the production Cloudflare Tunnel deployment, Caddy injects the internal token upstream so visitors do not need to enter one.
+The PWA is served at `/` by the same FastAPI process. It has no token-entry UI; clients that need to call `/v1/*` directly send `Authorization: Bearer <token>` when `CHEAPCHOP_API_TOKEN` is set. In the production Cloudflare Tunnel deployment, Caddy injects the internal token upstream so visitors do not need to enter one.
 
 ## API (v1, read-only)
 
@@ -168,7 +168,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 
 - Money is integer cents; `unit_price_cents` is normalised per canonical base unit (`kg`, `L`, `each`).
 - Offers carry `freshness_tier`: `tracked` (normal short window, confirmed mapped SKUs), `manual`, or `catalogue` (source window, bulk-browse snapshot). Catalogue offers older than 7 days have `is_comparable: false` and cannot win cheapest/plans. The PWA labels catalogue snapshots explicitly.
-- If `CHEAPCHOP_API_TOKEN` is set, every `/v1/*` request requires `Authorization: Bearer <token>`; `/health` stays open. `cheapchop serve` refuses to bind beyond localhost without a token. Behind the production Caddy/Cloudflare Tunnel setup, Caddy supplies the internal bearer token upstream, so browser visitors need no token and there is no Authelia layer.
+- If `CHEAPCHOP_API_TOKEN` is set, every `/v1/*` request requires `Authorization: Bearer <token>`; `/health` stays open. `cheapchop serve` refuses to bind beyond localhost without a token. The PWA has no token-entry UI; behind the production Caddy/Cloudflare Tunnel setup Caddy supplies the internal token upstream, so public visitors need no token and there is no Authelia layer.
 - `compare` ranks by unit price, then pack price, then fixed retailer order; multibuy offers are returned but ignored.
 - Every offer carries `freshness` (`fresh` / `stale` / `expired` / `unavailable`) and `is_stale`, plus `observed_at`, `last_checked_at`, `raw_document_id`, `run_id`, `source_type` and product URL.
 - Low-confidence group memberships (`confidence < 0.75`) are returned in `similar` and never in `offers`/`cheapest`.
@@ -193,8 +193,8 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 - **Group sheets** — comparable offers with pack price, normalised unit price, freshness, promotion/multibuy notes, store context, variant labels/filter facets (flavor, variety, form, attributes), last-checked time and a link to the retailer page. Lower-confidence matches appear in a separate **Similar products** section and are never ranked as equivalent. Stale/expired offers remain visible for reference.
 - **Product detail/history** — search results open `#/product/<public_id>` with lifecycle status, current price/tier, group info, 6-month SVG price-history chart and a local watch-price target (toast/browser notification when the target is met).
 - **My list / watchlist** — saved in `localStorage` on that device. Compares fresh offers, switches between best two-stop, cheapest split and best one-stop plans, supports per-item removal and list copying, and shows a Price watches panel. Watches also appear in Data with nav count badges and catalogue-card “Watching ≤ $X” markers; targets use an accessible dialog and alert on the device (toast plus browser Notification if granted) when a fresh comparable price meets the target; scheduled server-side email/Telegram digest delivery remains to be connected to a channel.
-- **Data** — source health and latest-run stats from `/v1/sources`, plus freshness rules and token/install controls.
-- **PWA** — installable manifest and icons, standalone display, service worker app-shell precache, network-first API reads with offline fallback and a clear "saved data" banner. Offline copies live in browser Cache Storage on that device; saving or clearing a token clears the API cache.
+- **Data** — source health and latest-run stats from `/v1/sources`, plus freshness rules and install controls.
+- **PWA** — installable manifest and icons, standalone display, service worker app-shell precache, network-first API reads with offline fallback and a clear "saved data" banner. Offline copies live in browser Cache Storage on that device.
 
 **Runtime config:** `web/config.js` contains only `apiBase` (empty = same origin) and no secrets. For separate static hosting (for example Cloudflare Pages), set `apiBase` to the API origin, set `CHEAPCHOP_CORS_ORIGINS` on the API to the exact PWA origin(s), and redeploy. Never put an API token in `config.js` or any static file.
 
@@ -288,7 +288,7 @@ See **`docs/hosting-options.md`** for the checked 2026 comparison, caveats and s
 - **Low-cost fallback:** Vultr Sydney 1 GB VPS at about US$5/mo running Docker Compose + Caddy.
 - **Static PWA split:** Cloudflare Pages Free is the best static host if decoupled; set `apiBase` in `web/config.js` and `CHEAPCHOP_CORS_ORIGINS` on the API.
 - **In this repo:** `Dockerfile` copies `web/` and serves API + PWA on port 8000; `docker-compose.yml` binds local Postgres to `127.0.0.1` only; `.github/workflows/ci.yml` runs tests on free public-repo runners; `fly.toml` remains an optional template (free-tier eligibility and sleeping behaviour need re-checking before relying on it).
-- **API token:** set `CHEAPCHOP_API_TOKEN` as a secret when binding off-loopback. The PWA prompts for the token and stores it in the browser; it is never baked into the public repo. The production Cloudflare Tunnel stack keeps the token internal and has Caddy inject it upstream for public visitors.
+- **API token:** set `CHEAPCHOP_API_TOKEN` as a secret when binding off-loopback. It is never baked into the public repo or PWA; API clients send it as a bearer token. The production Cloudflare Tunnel stack keeps the token internal and has Caddy inject it upstream for public visitors.
 - **Raw snapshots:** if ingestion runs in a job with `/data` mounted, replay works there. Ingestion run from another machine writes `data/raw/` locally; copy that directory or add object storage before replaying elsewhere. Nothing is deployed or billed automatically by this repository.
 
 ## Original prototype
