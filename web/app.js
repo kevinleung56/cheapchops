@@ -57,17 +57,7 @@
     woolworths: "#16824b",
     iga: "#9b3b4c"
   };
-  const RETAILER_ORDER = ["coles", "aldi", "woolworths", "iga"];
   const FALLBACK_STORE_COLOR = "#5b625e";
-  const FRESHNESS_RANK = { fresh: 0, unavailable: 1, stale: 2, expired: 3 };
-  const VARIANT_LABELS = {
-    flavor: "Flavor",
-    variety: "Variety",
-    form: "Form",
-    claims: "Attribute",
-    style: "Style"
-  };
-  const VARIANT_FACET_ORDER = ["flavor", "variety", "form", "claims"];
 
   const ICON_PATHS = {
     search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
@@ -118,11 +108,6 @@
 
   function retailerColor(id) {
     return RETAILER_COLORS[id] || FALLBACK_STORE_COLOR;
-  }
-
-  function retailerRank(id) {
-    const index = RETAILER_ORDER.indexOf(id);
-    return index === -1 ? 99 : index;
   }
 
   function money(cents) {
@@ -228,47 +213,6 @@
     $$("[data-time-ago]").forEach((node) => {
       node.textContent = timeAgo(node.getAttribute("data-time-ago"));
     });
-  }
-
-  function isFreshOffer(offer) {
-    return Boolean(offer) && offer.freshness === "fresh" && offer.availability !== "unavailable";
-  }
-
-  function isComparableOffer(offer) {
-    return isFreshOffer(offer) && offer.is_comparable !== false;
-  }
-
-  function compareOffers(a, b) {
-    return (
-      Number(a.unit_price_cents) - Number(b.unit_price_cents) ||
-      Number(a.price_cents) - Number(b.price_cents) ||
-      retailerRank(a.retailer_id) - retailerRank(b.retailer_id) ||
-      String(a.public_id || "").localeCompare(String(b.public_id || ""))
-    );
-  }
-
-  function comparePackOffers(a, b) {
-    return (
-      Number(a.price_cents) - Number(b.price_cents) ||
-      Number(a.unit_price_cents) - Number(b.unit_price_cents) ||
-      retailerRank(a.retailer_id) - retailerRank(b.retailer_id) ||
-      String(a.public_id || "").localeCompare(String(b.public_id || ""))
-    );
-  }
-
-  function freshnessLabel(freshness) {
-    switch (freshness) {
-      case "fresh":
-        return "Fresh";
-      case "stale":
-        return "Stale — excluded";
-      case "expired":
-        return "Expired — excluded";
-      case "unavailable":
-        return "Unavailable";
-      default:
-        return titleCase(freshness || "unknown");
-    }
   }
 
   // ── Pack size formatting ──────────────────────────────────────────────
@@ -423,6 +367,211 @@
           .join("")}
       </div>
     </div>`;
+  }
+
+  // ── Group sheet offer helpers ───────────────────────────────────────────
+  const RETAILER_ORDER = ["coles", "aldi", "woolworths", "iga"];
+  const FRESHNESS_RANK = { fresh: 0, unavailable: 1, stale: 2, expired: 3 };
+  const VARIANT_LABELS = {
+    flavor: "Flavour",
+    variety: "Variety",
+    form: "Form",
+    claims: "Attribute",
+    style: "Style"
+  };
+  const VARIANT_FACET_ORDER = ["flavor", "variety", "form", "claims"];
+  const OFFER_SORT_LABELS = {
+    unit: "Unit price",
+    pack: "Pack price",
+    store: "Store"
+  };
+  const OFFER_INITIAL_LIMIT = 12;
+  const OFFER_PAGE_STEP = 25;
+  const OFFER_TOP_PICKS_MIN = 8;
+
+  function retailerRank(id) {
+    const index = RETAILER_ORDER.indexOf(id);
+    return index === -1 ? 99 : index;
+  }
+
+  function isFreshOffer(offer) {
+    return Boolean(offer) && offer.freshness === "fresh" && offer.availability !== "unavailable";
+  }
+
+  function isComparableOffer(offer) {
+    return isFreshOffer(offer) && offer.is_comparable !== false;
+  }
+
+  function compareOffers(a, b) {
+    return (
+      Number(a.unit_price_cents) - Number(b.unit_price_cents) ||
+      Number(a.price_cents) - Number(b.price_cents) ||
+      retailerRank(a.retailer_id) - retailerRank(b.retailer_id) ||
+      String(a.public_id || "").localeCompare(String(b.public_id || ""))
+    );
+  }
+
+  function comparePackOffers(a, b) {
+    return (
+      Number(a.price_cents) - Number(b.price_cents) ||
+      Number(a.unit_price_cents) - Number(b.unit_price_cents) ||
+      retailerRank(a.retailer_id) - retailerRank(b.retailer_id) ||
+      String(a.public_id || "").localeCompare(String(b.public_id || ""))
+    );
+  }
+
+  function freshnessLabel(freshness) {
+    switch (freshness) {
+      case "fresh":
+        return "Fresh";
+      case "stale":
+        return "Stale — excluded";
+      case "expired":
+        return "Expired — excluded";
+      case "unavailable":
+        return "Unavailable";
+      default:
+        return titleCase(freshness || "unknown");
+    }
+  }
+
+  function variantValues(offer, key) {
+    const raw = offer?.variant?.[key];
+    if (Array.isArray(raw)) {
+      return raw.map((value) => String(value).trim()).filter(Boolean);
+    }
+    if (typeof raw === "string" && raw.trim()) {
+      if (key === "flavor" || key === "claims") {
+        return raw.split(",").map((value) => value.trim()).filter(Boolean);
+      }
+      return [raw.trim()];
+    }
+    return [];
+  }
+
+  function offerMatchesQuery(offer, query) {
+    const tokens = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return true;
+    const haystack = [
+      offer?.name,
+      offer?.brand,
+      offer?.size_text,
+      offer?.promotion_label,
+      formatPackSize(offer || {}, offer?.name || ""),
+      ...VARIANT_FACET_ORDER.flatMap((key) => variantValues(offer, key))
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  }
+
+  function offerMatchesVariantFilters(offer, variantFilters = {}) {
+    return Object.entries(variantFilters || {}).every(
+      ([key, value]) => !value || variantValues(offer, key).includes(value)
+    );
+  }
+
+  function offerMatchesSheetFilters(offer, filters = {}) {
+    const store = filters.store || "all";
+    if (store !== "all" && offer?.retailer_id !== store) return false;
+    if (!offerMatchesQuery(offer, filters.query || "")) return false;
+    return offerMatchesVariantFilters(offer, filters.variantFilters || {});
+  }
+
+  function sheetStoreCounts(offers, filters = {}) {
+    const counts = new Map();
+    for (const offer of offers || []) {
+      if (!offerMatchesQuery(offer, filters.query || "")) continue;
+      if (!offerMatchesVariantFilters(offer, filters.variantFilters || {})) continue;
+      const id = offer?.retailer_id;
+      if (id) counts.set(id, (counts.get(id) || 0) + 1);
+    }
+    return counts;
+  }
+
+  function sheetVariantFacets(offers, filters = {}) {
+    const store = filters.store || "all";
+    const base = (offers || []).filter(
+      (offer) =>
+        (store === "all" || offer?.retailer_id === store) &&
+        offerMatchesQuery(offer, filters.query || "")
+    );
+    const facets = [];
+    for (const key of VARIANT_FACET_ORDER) {
+      const counts = new Map();
+      for (const offer of base) {
+        for (const value of variantValues(offer, key)) {
+          counts.set(value, (counts.get(value) || 0) + 1);
+        }
+      }
+      if (counts.size >= 2) {
+        facets.push({
+          key,
+          label: VARIANT_LABELS[key] || titleCase(key),
+          values: [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        });
+      }
+    }
+    return facets;
+  }
+
+  function sortSheetOffers(offers, sortMode = "unit") {
+    const sorted = [...(offers || [])];
+    const byFreshness = (a, b) =>
+      (FRESHNESS_RANK[a?.freshness] ?? 9) - (FRESHNESS_RANK[b?.freshness] ?? 9);
+    if (sortMode === "pack") {
+      sorted.sort((a, b) => byFreshness(a, b) || comparePackOffers(a, b));
+    } else if (sortMode === "store") {
+      sorted.sort(
+        (a, b) =>
+          byFreshness(a, b) ||
+          retailerRank(a?.retailer_id) - retailerRank(b?.retailer_id) ||
+          compareOffers(a, b)
+      );
+    } else {
+      sorted.sort((a, b) => byFreshness(a, b) || compareOffers(a, b));
+    }
+    return sorted;
+  }
+
+  function sheetTopPicks(offers, filters = {}, sortMode = "unit") {
+    const activeVariantFilters = Object.values(filters.variantFilters || {}).filter(Boolean);
+    const hasControls =
+      Boolean(String(filters.query || "").trim()) ||
+      (filters.store || "all") !== "all" ||
+      activeVariantFilters.length > 0 ||
+      sortMode !== "unit";
+    if (hasControls) return { visible: false, best: null, byStore: [], total: 0 };
+    const freshComparable = (offers || []).filter(isComparableOffer).sort(compareOffers);
+    if (freshComparable.length < OFFER_TOP_PICKS_MIN) {
+      return { visible: false, best: null, byStore: [], total: freshComparable.length };
+    }
+    const best = freshComparable[0] || null;
+    const byStoreMap = new Map();
+    for (const offer of freshComparable) {
+      if (!byStoreMap.has(offer.retailer_id)) byStoreMap.set(offer.retailer_id, offer);
+    }
+    const byStore = [...byStoreMap.values()].sort(
+      (a, b) =>
+        retailerRank(a.retailer_id) - retailerRank(b.retailer_id) ||
+        String(a.retailer_id || "").localeCompare(String(b.retailer_id || ""))
+    );
+    return { visible: true, best, byStore, total: freshComparable.length };
+  }
+
+  function windowOffers(offers, limit) {
+    const list = offers || [];
+    const total = list.length;
+    const requested = Number(limit);
+    const size = Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : OFFER_INITIAL_LIMIT;
+    const visible = list.slice(0, size);
+    return {
+      visible,
+      total,
+      showing: visible.length,
+      hasMore: total > visible.length
+    };
   }
 
   // ── Storage and state ───────────────────────────────────────────────────
@@ -756,6 +905,12 @@
     watch: loadSavedWatch(),
     watchAlerted: new Set(),
     variantFilters: {},
+    offerSearch: "",
+    offerStore: "all",
+    offerSort: "unit",
+    offerLimit: OFFER_INITIAL_LIMIT,
+    similarLimit: OFFER_INITIAL_LIMIT,
+    similarOpen: false,
     compare: { key: null, status: "idle", data: null, error: null },
     planMode: "smart",
     lastListModel: null,
@@ -1503,20 +1658,6 @@
     });
   }
 
-  function variantValues(offer, key) {
-    const raw = offer?.variant?.[key];
-    if (Array.isArray(raw)) {
-      return raw.map((value) => String(value).trim()).filter(Boolean);
-    }
-    if (typeof raw === "string" && raw.trim()) {
-      if (key === "flavor" || key === "claims") {
-        return raw.split(",").map((value) => value.trim()).filter(Boolean);
-      }
-      return [raw.trim()];
-    }
-    return [];
-  }
-
   function variantChipsMarkup(offer) {
     const values = [];
     const seen = new Set();
@@ -1533,10 +1674,10 @@
     return values.join("");
   }
 
-  function offerCardMarkup(offer, cheapestId) {
+  function offerCardMarkup(offer, cheapestId, bestLabel = "Best unit price") {
     const color = retailerColor(offer.retailer_id);
-    const fresh = offer.freshness === "fresh";
-    const best = cheapestId && offer.public_id === cheapestId;
+    const fresh = isFreshOffer(offer);
+    const best = Boolean(cheapestId && offer.public_id === cheapestId);
     const isSimilar = !cheapestId && !best && offer.confidence != null && Number(offer.confidence) < 0.75;
     const store = retailerName(offer.retailer_id, offer.retailer_name);
     const freshness = ["fresh", "stale", "expired", "unavailable"].includes(offer.freshness)
@@ -1548,10 +1689,12 @@
     if (packSize) packBits.push(packSize);
 
     const chips = [];
+    if (best) {
+      chips.push(`<span class="badge badge--best">${esc(bestLabel)}</span>`);
+    }
     if (offer.offer_kind === "promotion") {
       chips.push(`<span class="badge badge--promo">${esc(offer.promotion_label || offer.promotion_type || "Special")}</span>`);
     }
-    const variantChips = variantChipsMarkup(offer);
     if (offer.multibuy_quantity && offer.multibuy_total_cents) {
       chips.push(`<span class="badge badge--multibuy">${esc(offer.multibuy_quantity)} for ${money(offer.multibuy_total_cents)}</span>`);
     }
@@ -1568,6 +1711,7 @@
           : '<span class="badge badge--similar">Catalogue snapshot</span>'
       );
     }
+    const variantChips = variantChipsMarkup(offer);
 
     const url = safeExternalUrl(offer.product_url);
     const link = url
@@ -1578,35 +1722,23 @@
       offer.regular_price_cents && offer.regular_price_cents > offer.price_cents
         ? `<span class="offer-was">was ${money(offer.regular_price_cents)}</span>`
         : "";
-
-    const offerThumb = safeExternalUrl(offer.image_url)
-      ? imageFrameMarkup(offer.image_url, {
-          className: "offer-thumb",
-          imgClass: "offer-thumb__image",
-          fallback: "🛒"
-        })
-      : "";
-    return `<li class="offer-card ${fresh ? "" : "is-muted"} ${best ? "is-best" : ""}" style="--store-color:${color}">
-      <div class="offer-top">
-        <div class="offer-store">
+    return `<li class="offer-row ${fresh ? "" : "is-muted"} ${best ? "is-best" : ""}" style="--store-color:${color}">
+      <div class="offer-row__main">
+        <div class="offer-row__meta">
           <span class="store-name"><i class="store-dot" aria-hidden="true"></i>${esc(store)}</span>
-          <span class="freshness-pill freshness-pill--${freshness}">${esc(freshnessLabel(offer.freshness))}</span>
+          ${fresh ? "" : `<span class="freshness-pill freshness-pill--${freshness}">${esc(freshnessLabel(offer.freshness))}</span>`}
+          <span class="offer-row__checked">checked ${timeAgoEl(offer.last_checked_at || offer.observed_at)}</span>
         </div>
-        <div class="offer-price">
-          <strong>${money(offer.price_cents)}</strong>
-          <span>${money(offer.unit_price_cents)} / ${esc(offer.base_unit)}</span>
-          ${regular}
-        </div>
+        <div class="offer-row__name">${esc(offer.name)}${packBits.length ? `<span>${esc(packBits.join(" · "))}</span>` : ""}</div>
+        ${chips.length || variantChips ? `<div class="offer-row__chips">${chips.join("")}${variantChips}</div>` : ""}
       </div>
-      <div class="offer-body">
-        ${offerThumb}
-        <div class="offer-body__text">
-          <div class="offer-name">${esc(offer.name)}${packBits.length ? `<span>${esc(packBits.join(" · "))}</span>` : ""}</div>
-          ${best || chips.length || variantChips ? `<div class="offer-chips">${best ? '<span class="badge badge--best">Best unit price</span>' : ""}${variantChips}${chips.join("")}</div>` : ""}
-        </div>
+      <div class="offer-row__price">
+        <strong>${money(offer.price_cents)}</strong>
+        <span>${money(offer.unit_price_cents)} / ${esc(offer.base_unit)}</span>
+        ${regular}
       </div>
-      <div class="offer-foot">
-        <span class="offer-provenance">${esc(source)} · ${esc(offer.location_name || "Catalogue")} · ${esc(offer.store_context || "catalogue")} · checked ${timeAgoEl(offer.last_checked_at || offer.observed_at)}</span>
+      <div class="offer-row__foot">
+        <span class="offer-provenance">${esc(source)} · ${esc(offer.location_name || "Catalogue")} · ${esc(offer.store_context || "catalogue")}</span>
         ${link}
       </div>
     </li>`;
@@ -1623,102 +1755,178 @@
       </div>`;
     }
 
-    const activeFilters = Object.entries(state.variantFilters || {}).filter(
-      ([key, value]) => value && variantValues({ variant: { [key]: value } }, key).length
+    const query = String(state.offerSearch || "");
+    const store = state.offerStore || "all";
+    const sortMode = OFFER_SORT_LABELS[state.offerSort] ? state.offerSort : "unit";
+    const sortLabel = OFFER_SORT_LABELS[sortMode];
+    const variantFilters = state.variantFilters || {};
+    const activeVariantFilters = Object.entries(variantFilters).filter(([, value]) => Boolean(value));
+    const filters = { query, store, variantFilters };
+    const hasActiveFilters = Boolean(query.trim()) || store !== "all" || activeVariantFilters.length > 0;
+    const facetBase = offers.length ? offers : similar;
+    const storeCounts = sheetStoreCounts(facetBase, { query, variantFilters });
+    const storeIds = [...new Set(facetBase.map((offer) => offer?.retailer_id).filter(Boolean))].sort(
+      (a, b) => retailerRank(a) - retailerRank(b) || a.localeCompare(b)
     );
-    const matchesVariants = (offer) =>
-      activeFilters.every(([key, value]) => variantValues(offer, key).includes(value));
-    const facets = [];
-    for (const key of VARIANT_FACET_ORDER) {
-      const counts = new Map();
-      for (const offer of offers) {
-        for (const value of variantValues(offer, key)) {
-          counts.set(value, (counts.get(value) || 0) + 1);
-        }
-      }
-      if (counts.size >= 2) {
-        facets.push({
-          key,
-          label: VARIANT_LABELS[key] || titleCase(key),
-          values: [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-        });
-      }
-    }
-    const variantBar = facets.length || activeFilters.length
-      ? `<div class="variant-filters" aria-label="Filter offers by variant">
-          ${facets
-            .map(
-              (facet) => `<div class="variant-filter-row">
-                <span class="rail-label">${esc(facet.label)}</span>
-                <div class="variant-chip-list">
-                  ${facet.values
-                    .map(([value, count]) => {
-                      const selected = state.variantFilters?.[facet.key] === value;
-                      return `<button type="button" class="variant-chip ${selected ? "is-active" : ""}" data-action="filter-variant" data-key="${esc(facet.key)}" data-value="${esc(value)}" aria-pressed="${selected}">${esc(titleCase(value))}<span>${count}</span></button>`;
-                    })
-                    .join("")}
-                </div>
-              </div>`
-            )
-            .join("")}
-          ${activeFilters.length ? '<button type="button" class="variant-clear" data-action="clear-variants">Clear filters</button>' : ""}
-        </div>`
-      : "";
+    const totalMatches = [...storeCounts.values()].reduce((sum, count) => sum + count, 0);
+    const storeChipMarkup = storeIds
+      .map((id) => {
+        const count = storeCounts.get(id) || 0;
+        const selected = store === id;
+        return `<button type="button" class="offer-chip ${selected ? "is-active" : ""}" data-action="filter-offer-store" data-value="${esc(id)}" aria-pressed="${selected}">${esc(retailerName(id))}<span>${count}</span></button>`;
+      })
+      .join("");
+    const facets = sheetVariantFacets(facetBase, { query, store });
+    const facetChipMarkup = facets
+      .map((facet) => {
+        const values = facet.values
+          .map(([value, count]) => {
+            const selected = variantFilters[facet.key] === value;
+            return `<button type="button" class="offer-chip ${selected ? "is-active" : ""}" data-action="filter-variant" data-key="${esc(facet.key)}" data-value="${esc(value)}" aria-pressed="${selected}">${esc(titleCase(value))}<span>${count}</span></button>`;
+          })
+          .join("");
+        return `<span class="offer-chip-sep" aria-hidden="true"></span><span class="offer-chip-label">${esc(facet.label)}</span>${values}`;
+      })
+      .join("");
+    const totalItems = offers.length + similar.length;
+    const toolbar = `<div class="offer-toolbar">
+      <div class="offer-toolbar__row">
+        <label class="offer-search">
+          <span class="sr-only">Search offers in this group</span>
+          ${icon("search")}
+          <input type="search" data-offer-search value="${esc(query)}" placeholder="Search ${totalItems} offers…" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="offer-sort">
+          <span class="sr-only">Sort offers</span>
+          <select data-offer-sort aria-label="Sort offers">
+            ${Object.entries(OFFER_SORT_LABELS)
+              .map(
+                ([value, label]) =>
+                  `<option value="${value}" ${sortMode === value ? "selected" : ""}>Sort: ${esc(label)}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+      </div>
+      <div class="offer-chip-row" role="group" aria-label="Filter offers by store or variant">
+        <button type="button" class="offer-chip ${store === "all" ? "is-active" : ""}" data-action="filter-offer-store" data-value="all" aria-pressed="${store === "all"}">All stores<span>${totalMatches}</span></button>
+        ${storeChipMarkup}
+        ${facetChipMarkup}
+        ${hasActiveFilters ? '<button type="button" class="offer-clear" data-action="clear-offer-filters">Clear filters</button>' : ""}
+      </div>
+    </div>`;
 
-    const filteredOffers = offers.filter(matchesVariants);
-    const filteredSimilar = similar.filter(matchesVariants);
+    const filteredOffers = offers.filter((offer) => offerMatchesSheetFilters(offer, filters));
+    const filteredSimilar = similar.filter((offer) => offerMatchesSheetFilters(offer, filters));
     if (!filteredOffers.length && !filteredSimilar.length) {
-      return `${variantBar}
+      return `${toolbar}
         <div class="inline-empty inline-empty--compact">
           <span class="inline-empty__art" aria-hidden="true">🧺</span>
-          <h3>No offers match that variant.</h3>
-          <p>Clear or change the variant filter to see the rest of this family’s offers.</p>
-          <button type="button" class="btn btn-outline" data-action="clear-variants">Clear variant filters</button>
+          <h3>No offers match these filters.</h3>
+          <p>Try a different search, store or variant, or clear the filters to see everything in this group.</p>
+          <button type="button" class="btn btn-outline btn-compact" data-action="clear-offer-filters">Clear filters</button>
         </div>`;
     }
 
-    const sorted = filteredOffers.slice().sort((a, b) => {
-      const rankA = FRESHNESS_RANK[a.freshness] ?? 9;
-      const rankB = FRESHNESS_RANK[b.freshness] ?? 9;
-      return rankA - rankB || compareOffers(a, b);
-    });
-    const fresh = sorted.filter(isFreshOffer);
-    const comparable = fresh.filter((offer) => offer.is_comparable !== false);
-    const cheapest = comparable[0] || null;
+    const picks = sheetTopPicks(offers, filters, sortMode);
+    const topPicksMarkup = picks.visible && picks.best
+      ? (() => {
+          const byStore = picks.byStore.length > 1
+            ? `<div class="store-picks" aria-label="Cheapest by store">
+                <span class="store-picks__label">Cheapest by store</span>
+                ${picks.byStore
+                  .map((offer) => {
+                    const storeName = retailerName(offer.retailer_id, offer.retailer_name);
+                    return `<span class="store-pick" title="${esc(offer.name)} · ${money(offer.price_cents)}"><i class="store-dot" style="--store-color:${retailerColor(offer.retailer_id)}" aria-hidden="true"></i>${esc(storeName)} <strong>${money(offer.unit_price_cents)}/${esc(offer.base_unit)}</strong></span>`;
+                  })
+                  .join("")}
+              </div>`
+            : "";
+          return `<section class="top-picks" aria-label="Top picks">
+            <div class="offers-head offers-head--picks">
+              <h3>Top picks</h3>
+              <span class="micro">Best value first · ${picks.total} fresh comparable</span>
+            </div>
+            <ul class="offers-list offers-list--compact">
+              ${offerCardMarkup(picks.best, picks.best.public_id, "Best overall")}
+            </ul>
+            ${byStore}
+          </section>`;
+        })()
+      : "";
+
+    const sorted = sortSheetOffers(filteredOffers, sortMode);
+    const cheapest = filteredOffers.filter(isComparableOffer).sort(compareOffers)[0] || null;
     const cheapestId = cheapest ? cheapest.public_id : null;
-    const comparableMarkup = sorted.length
-      ? `<div class="offers-head">
-          <h3>Comparable offers</h3>
-          <span class="micro">${fresh.length} fresh of ${sorted.length} comparable${activeFilters.length ? " · filtered" : ""}</span>
+    const windowed = windowOffers(sorted, state.offerLimit || OFFER_INITIAL_LIMIT);
+    const sortNote =
+      sortMode === "pack" ? "ranked by pack price" : sortMode === "store" ? "grouped by store" : "ranked by unit price";
+    let comparableMarkup = "";
+    if (sorted.length) {
+      const moreMarkup = windowed.hasMore
+        ? `<div class="offers-more">
+            <button type="button" class="btn btn-outline btn-compact" data-action="show-more-offers">Show ${Math.min(OFFER_PAGE_STEP, windowed.total - windowed.showing)} more offers</button>
+            <small>Showing ${windowed.showing} → ${Math.min(windowed.showing + OFFER_PAGE_STEP, windowed.total)} of ${windowed.total}</small>
+          </div>`
+        : "";
+      comparableMarkup = `<div class="offers-head offers-head--all">
+          <h3>All offers</h3>
+          <span class="micro">Showing ${windowed.showing} of ${windowed.total}${hasActiveFilters ? " matching" : ""} · ${sortNote}</span>
         </div>
-        <ul class="offers-list">
-          ${sorted.map((offer) => offerCardMarkup(offer, cheapestId)).join("")}
-        </ul>`
-      : `<div class="inline-empty inline-empty--compact">
+        <ul class="offers-list offers-list--compact">
+          ${windowed.visible.map((offer) => offerCardMarkup(offer, cheapestId)).join("")}
+        </ul>${moreMarkup}`;
+    } else {
+      comparableMarkup = `<div class="inline-empty inline-empty--compact">
           <span class="inline-empty__art" aria-hidden="true">🧪</span>
           <h3>No high-confidence equivalents yet.</h3>
           <p>Products below are similar, but not confirmed as the same item, so they are left out of price comparisons.</p>
         </div>`;
-    const similarMarkup = filteredSimilar.length
-      ? `<div class="offers-head offers-head--similar">
-          <h3>Similar products</h3>
-          <span class="micro">Lower confidence · not compared as equivalent</span>
-        </div>
-        <ul class="offers-list">
-          ${filteredSimilar
-            .slice()
-            .sort((a, b) => compareOffers(a, b))
-            .map((offer) => offerCardMarkup(offer, null))
-            .join("")}
-        </ul>`
+    }
+
+    const similarSorted = sortSheetOffers(filteredSimilar, "unit");
+    const similarWindow = windowOffers(similarSorted, state.similarLimit || OFFER_INITIAL_LIMIT);
+    const similarMore = similarWindow.hasMore
+      ? `<div class="offers-more">
+          <button type="button" class="btn btn-outline btn-compact" data-action="show-more-similar">Show ${Math.min(OFFER_PAGE_STEP, similarWindow.total - similarWindow.showing)} more similar products</button>
+          <small>Showing ${similarWindow.showing} → ${Math.min(similarWindow.showing + OFFER_PAGE_STEP, similarWindow.total)} of ${similarWindow.total}</small>
+        </div>`
       : "";
-    return `${variantBar}${comparableMarkup}${similarMarkup}
-      <p class="sheet-footnote">${icon("info")} Comparable offers are ranked by unit price, then pack price. Lower-confidence products are shown as similar only and never used for the cheapest price. Catalogue observations are not guaranteed shelf prices or stock; stale and expired offers are excluded from estimates.</p>`;
+    const similarMarkup = similarSorted.length
+      ? `<div class="similar-block">
+          <button type="button" class="similar-toggle" data-action="toggle-similar" aria-expanded="${state.similarOpen ? "true" : "false"}">
+            <span>${state.similarOpen ? "▾" : "▸"} Similar products (${similarSorted.length})</span>
+            <span class="micro">Lower confidence · not compared as equivalent</span>
+          </button>
+          ${
+            state.similarOpen
+              ? `<ul class="offers-list offers-list--compact offers-list--similar">
+                  ${similarWindow.visible.map((offer) => offerCardMarkup(offer, null)).join("")}
+                </ul>${similarMore}`
+              : ""
+          }
+        </div>`
+      : "";
+    return `${toolbar}${topPicksMarkup}${comparableMarkup}${similarMarkup}
+      <p class="sheet-footnote">${icon("info")} Comparable offers are ranked by unit price, then pack price (or the sort you choose). Lower-confidence products are shown as similar only and never used for the cheapest price. Catalogue observations are not guaranteed shelf prices or stock; stale and expired offers are excluded from estimates.</p>`;
+  }
+
+  function resetOfferSheetState() {
+    state.variantFilters = {};
+    state.offerSearch = "";
+    state.offerStore = "all";
+    state.offerSort = "unit";
+    state.offerLimit = OFFER_INITIAL_LIMIT;
+    state.similarLimit = OFFER_INITIAL_LIMIT;
+    state.similarOpen = false;
   }
 
   function renderItemDialogBody(slug) {
     if (!els.itemDialogContent) return;
     const item = getItem(slug);
+    const sheetInner = els.itemDialogContent.closest(".sheet-inner");
+    const sameSlug = els.itemDialogContent.dataset.renderedSlug === slug;
+    const keepScroll = sameSlug && sheetInner ? sheetInner.scrollTop : 0;
     if (!item) {
       document.title = "Item not found — cheapchop";
       els.itemDialogContent.innerHTML = `<div class="inline-empty">
@@ -1727,6 +1935,7 @@
         <p>There is no canonical item with the slug <code>${esc(slug)}</code> in this catalogue.</p>
         <button type="button" class="btn btn-ink" data-action="close-item-dialog">Back to the catalogue</button>
       </div>`;
+      els.itemDialogContent.dataset.renderedSlug = "";
       return;
     }
 
@@ -1791,11 +2000,14 @@
         </div>
       </div>
       ${body}`;
+    els.itemDialogContent.dataset.renderedSlug = slug;
+    if (sheetInner) sheetInner.scrollTop = keepScroll;
   }
 
   async function openItemDialog(slug) {
-    if (state.currentItemSlug && state.currentItemSlug !== slug) {
-      state.variantFilters = {};
+    const reopening = els.itemDialog && !els.itemDialog.open;
+    if (reopening || (state.currentItemSlug && state.currentItemSlug !== slug)) {
+      resetOfferSheetState();
     }
     state.currentItemSlug = slug;
     if (!els.itemDialog.open) {
@@ -1843,6 +2055,7 @@
   function selectUnitVariant(slug) {
     if (!slug || slug === state.currentItemSlug) return;
     state.variantFilters = {};
+    resetOfferSheetState();
     const hash = `#/item/${encodeURIComponent(slug)}`;
     if (location.hash !== hash) {
       try {
@@ -3083,6 +3296,7 @@
   }
 
   function onItemDialogClose() {
+    if (els.itemDialogContent) els.itemDialogContent.dataset.renderedSlug = "";
     if (!els.watchDialog || !els.watchDialog.open) {
       document.documentElement.classList.remove("modal-open");
     }
@@ -3384,12 +3598,52 @@
         if (next[key] === value) delete next[key];
         else next[key] = value;
         state.variantFilters = next;
+        state.offerLimit = OFFER_INITIAL_LIMIT;
+        state.similarLimit = OFFER_INITIAL_LIMIT;
         if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
         break;
       }
       case "clear-variants": {
         event.preventDefault();
         state.variantFilters = {};
+        state.offerLimit = OFFER_INITIAL_LIMIT;
+        state.similarLimit = OFFER_INITIAL_LIMIT;
+        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        break;
+      }
+      case "filter-offer-store": {
+        event.preventDefault();
+        state.offerStore = actionEl.getAttribute("data-value") || "all";
+        state.offerLimit = OFFER_INITIAL_LIMIT;
+        state.similarLimit = OFFER_INITIAL_LIMIT;
+        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        break;
+      }
+      case "clear-offer-filters": {
+        event.preventDefault();
+        state.offerSearch = "";
+        state.offerStore = "all";
+        state.variantFilters = {};
+        state.offerLimit = OFFER_INITIAL_LIMIT;
+        state.similarLimit = OFFER_INITIAL_LIMIT;
+        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        break;
+      }
+      case "show-more-offers": {
+        event.preventDefault();
+        state.offerLimit = (Number(state.offerLimit) || OFFER_INITIAL_LIMIT) + OFFER_PAGE_STEP;
+        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        break;
+      }
+      case "toggle-similar": {
+        event.preventDefault();
+        state.similarOpen = !state.similarOpen;
+        if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
+        break;
+      }
+      case "show-more-similar": {
+        event.preventDefault();
+        state.similarLimit = (Number(state.similarLimit) || OFFER_INITIAL_LIMIT) + OFFER_PAGE_STEP;
         if (state.currentItemSlug) renderItemDialogBody(state.currentItemSlug);
         break;
       }
@@ -3599,6 +3853,37 @@
       els.itemDialog.addEventListener("close", onItemDialogClose);
       els.itemDialog.addEventListener("click", (event) => {
         if (event.target === els.itemDialog) els.itemDialog.close();
+      });
+      els.itemDialog.addEventListener("input", (event) => {
+        const input = event.target?.closest?.("[data-offer-search]");
+        if (!input || !state.currentItemSlug) return;
+        const caret = typeof input.selectionStart === "number" ? input.selectionStart : null;
+        state.offerSearch = input.value;
+        state.offerLimit = OFFER_INITIAL_LIMIT;
+        state.similarLimit = OFFER_INITIAL_LIMIT;
+        renderItemDialogBody(state.currentItemSlug);
+        const next = els.itemDialogContent.querySelector("[data-offer-search]");
+        if (next) {
+          next.focus();
+          if (caret != null) {
+            try {
+              next.setSelectionRange(caret, caret);
+            } catch {
+              // Some input types do not expose selection ranges.
+            }
+          }
+        }
+      });
+      els.itemDialog.addEventListener("change", (event) => {
+        const select = event.target?.closest?.("[data-offer-sort]");
+        if (!select || !state.currentItemSlug) return;
+        const value = select.value;
+        state.offerSort = OFFER_SORT_LABELS[value] ? value : "unit";
+        state.offerLimit = OFFER_INITIAL_LIMIT;
+        state.similarLimit = OFFER_INITIAL_LIMIT;
+        renderItemDialogBody(state.currentItemSlug);
+        const next = els.itemDialogContent.querySelector("[data-offer-sort]");
+        if (next) next.focus();
       });
     }
     if (els.itemDialogClose) {

@@ -1,7 +1,7 @@
 /* cheapchop service worker — app shell + network-first API cache for offline reading. */
 "use strict";
 
-const CACHE_VERSION = "cheapchop-shell-v4";
+const CACHE_VERSION = "cheapchop-shell-v5";
 const API_CACHE = "cheapchop-api-v1";
 const SCOPE = self.registration.scope;
 const urlFor = (path) => new URL(path, SCOPE).href;
