@@ -1,8 +1,9 @@
 # Production stack for a single freshness-first VM (Oracle Always Free / small VPS).
-# Copy .env.example to .env, set POSTGRES_PASSWORD, CHEAPCHOP_API_TOKEN and
-# CHEAPCHOP_DOMAIN (DNS must point at this host), then:
+# Copy .env.example to .env, set POSTGRES_PASSWORD, CHEAPCHOP_API_TOKEN,
+# CHEAPCHOP_DOMAIN and CLOUDFLARE_TUNNEL_TOKEN, then:
 #   docker compose -f docker-compose.prod.yml up -d --build
-# The API/PWA is only exposed through Caddy on 80/443; Postgres is internal.
+# Public traffic enters through the Cloudflare Tunnel; only cloudflared connects out.
+# Caddy, the API and Postgres stay internal to the Compose network.
 name: cheapchop
 
 services:
@@ -68,16 +69,24 @@ services:
     depends_on:
       api:
         condition: service_healthy
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
     environment:
       CHEAPCHOP_DOMAIN: ${CHEAPCHOP_DOMAIN:?Set CHEAPCHOP_DOMAIN in .env}
+      # Internal only: Caddy injects this upstream after Cloudflare Tunnel forwards the request.
+      CHEAPCHOP_API_TOKEN: ${CHEAPCHOP_API_TOKEN:?Set CHEAPCHOP_API_TOKEN in .env}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      caddy:
+        condition: service_started
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}
 
 volumes:
   pgdata:
