@@ -105,6 +105,8 @@ _TYPE_PHRASES: tuple[tuple[str, ...], ...] = tuple(
             ("meatball",),
             ("fries",),
             ("fry",),
+            ("twisties",),
+            ("twistie",),
             ("kombucha",),
             ("ginger", "beer"),
             ("curry",),
@@ -508,6 +510,7 @@ _NAME_COMBO_MEASURE_RE = re.compile(
     r"\b(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(kg|g|ml|l)\b", re.IGNORECASE
 )
 _NAME_EACH_RE = re.compile(r"\beach\b", re.IGNORECASE)
+_TYPE_WORD_SET = {word for phrase in _TYPE_PHRASES for word in phrase}
 
 
 @dataclass(frozen=True)
@@ -1388,8 +1391,11 @@ def semantic_spec(
     tokens = _tokens(working)
 
     brand_tokens = _tokens(brand or "")
-    if brand_tokens:
-        tokens, _ = _remove_phrase_tokens(tokens, tuple(brand_tokens))
+    removable_brand_tokens = tuple(
+        token for token in brand_tokens if token not in _TYPE_WORD_SET
+    )
+    if removable_brand_tokens:
+        tokens, _ = _remove_phrase_tokens(tokens, removable_brand_tokens)
 
     leaf = _leaf_text(category_path)
     path_lower = (category_path or "").lower()
@@ -1541,6 +1547,17 @@ def semantic_spec(
         )
     ):
         return finish("stir-fry-vegetables", "Stir-Fry Vegetables", family_category="produce")
+
+    prepared_guard = {"chips", "crisps", "flavour", "flavoured", "flavor", "flavored", "dip", "sauce"}
+    if not non_food_path and not (set(tokens) & prepared_guard):
+        if "butter" in tokens and "chicken" in tokens:
+            return finish("ready-meals", "Ready Meals", family_category="pantry")
+        if "beans" in tokens and "butter" in tokens:
+            return finish("canned-beans", "Canned Beans & Legumes", family_category="pantry")
+        if "pickle" in tokens or "pickles" in tokens:
+            return finish("pickles", "Pickled Vegetables", family_category="pantry")
+        if category == "produce" and "leaf" in tokens and "mix" in tokens:
+            return finish("lettuce", "Lettuce", family_category="produce")
 
     # 1) Snack / protein / cereal bars first, before flavor words like yoghurt/chocolate.
     if not non_food_path:
@@ -2436,7 +2453,6 @@ class _GroupBuilder:
         if group is not None and group.default_unit != spec.default_unit:
             non_comparable = (
                 spec.category == "other"
-                or group.category == "other"
                 or spec.confidence < COMPARABLE_CONFIDENCE
             )
             if non_comparable:

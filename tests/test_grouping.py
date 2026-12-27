@@ -1374,3 +1374,73 @@ def test_name_measure_canonicalisation_skips_household_paths():
     assert apples.base_unit == "kg"
     assert apples.base_quantity == Decimal("1.0000")
     assert apples.default_unit == "kg"
+
+
+def test_compound_food_examples_route_to_sensible_families():
+    def spec(name, path, qty=270, unit="g", brand=None):
+        return semantic_spec(
+            name=name,
+            brand=brand,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+
+    twisties = spec("Cheese Twisties 270g", "Pantry", brand="TWISTIES")
+    butter_chicken = spec("Butter Chicken 350g", "Dairy Eggs Fridge")
+    butter_beans = spec("Butter Beans 420g", "Pantry > Canned Food")
+    pickles = spec("Bread & Butter Pickles 500g", "Pantry > Canned Food")
+    leaf_mix = spec("Butter Leaf Mix 120g", "Fruits Vegetables")
+    assert twisties and twisties.slug == "corn-chips"
+    assert butter_chicken and butter_chicken.slug == "ready-meals"
+    assert butter_chicken.category == "pantry"
+    assert butter_beans and butter_beans.slug == "canned-beans"
+    assert pickles and pickles.slug == "pickles"
+    assert leaf_mix and leaf_mix.slug == "lettuce"
+
+
+def test_stale_other_unit_group_does_not_block_comparable_rebuild(session):
+    session.add(
+        ProductGroup(
+            slug="croissants",
+            name="Croissants",
+            category="other",
+            default_unit="each",
+            search_terms=[],
+            attributes={},
+            source="auto",
+            active=True,
+        )
+    )
+    session.flush()
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="croissant-butter-189",
+        name="All Butter Croissants 3 Pack 189g",
+        price_cents=499,
+        pack_quantity=189,
+        pack_unit="g",
+        category_path="Bakery",
+    )
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="almond-natural-750",
+        name="Natural Almonds 750g",
+        price_cents=1299,
+        pack_quantity=750,
+        pack_unit="g",
+        category_path="Pantry",
+    )
+    rebuild_groups(session)
+    session.commit()
+
+    croissants = get_group_prices(session, "croissants-kg")
+    assert croissants is not None
+    assert croissants.group.comparable is True
+    assert croissants.cheapest is not None
+    almonds = get_group_prices(session, "almond")
+    assert almonds is not None
+    assert almonds.group.comparable is True
+    assert almonds.cheapest is not None
