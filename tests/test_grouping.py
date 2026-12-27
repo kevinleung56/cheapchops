@@ -1444,3 +1444,353 @@ def test_stale_other_unit_group_does_not_block_comparable_rebuild(session):
     assert almonds is not None
     assert almonds.group.comparable is True
     assert almonds.cheapest is not None
+
+
+def test_frozen_desserts_and_beverages_beat_bakery_and_bar_tokens():
+    cases = [
+        (
+            "Ben & Jerry's Ice Cream Chocolate Fudge Brownie 458mL",
+            "Frozen > Ice Cream & Frozen Desserts",
+            458,
+            "mL",
+            "ice-cream",
+            "dairy",
+        ),
+        (
+            "Connoisseur Ice Cream Vanilla Caramel Brownie 1L",
+            "Frozen > Ice Cream",
+            1,
+            "L",
+            "ice-cream",
+            "dairy",
+        ),
+        (
+            "Bulla Murray St Ice Creamery Salted Caramel & Speculoos Biscuits 1L",
+            "Frozen > Ice Cream",
+            1,
+            "L",
+            "ice-cream",
+            "dairy",
+        ),
+        (
+            "Golden Gaytime Frozen Dessert Cinnabon 4 Pack 400mL",
+            "Frozen > Ice Cream",
+            400,
+            "mL",
+            "ice-cream",
+            "dairy",
+        ),
+        (
+            "Cornetto Frozen Dessert Classico 120mL",
+            "Frozen > Frozen Desserts",
+            120,
+            "mL",
+            "ice-cream",
+            "dairy",
+        ),
+        (
+            "Connoisseur Vanilla Ice Creams 4 Pack 400mL",
+            "Frozen > Ice Cream",
+            400,
+            "mL",
+            "ice-cream",
+            "dairy",
+        ),
+        (
+            "Peters Drumstick Boysenberry 4 Pack 500mL",
+            "Frozen > Ice Cream",
+            500,
+            "mL",
+            "ice-cream",
+            "dairy",
+        ),
+        (
+            "Mini Melts Slow Melts Cookies And Cream 100mL",
+            "Frozen > Ice Cream",
+            100,
+            "mL",
+            "ice-cream",
+            "dairy",
+        ),
+        (
+            "Musashi Protein Shake Chocolate 375mL",
+            "Drinks > Lifestyle Beverages",
+            375,
+            "mL",
+            "protein-shake",
+            "pantry",
+        ),
+        (
+            "Rokeby Protein Smoothie Banana 500mL",
+            "Drinks > Lifestyle Beverages",
+            500,
+            "mL",
+            "protein-shake",
+            "pantry",
+        ),
+        (
+            "Tonik Protein Shake Vanilla 450mL",
+            "Drinks > Lifestyle Beverages",
+            450,
+            "mL",
+            "protein-shake",
+            "pantry",
+        ),
+        (
+            "Up & Go Liquid Breakfast Vanilla 500mL",
+            "Drinks > Lifestyle Beverages",
+            500,
+            "mL",
+            "liquid-breakfast",
+            "pantry",
+        ),
+    ]
+    for name, path, qty, unit, expected_slug, expected_category in cases:
+        spec = semantic_spec(
+            name=name,
+            brand="Up & Go" if name.startswith("Up & Go") else None,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec.slug)
+        assert spec.category == expected_category, (name, spec.category)
+        assert spec.slug not in {"brownies", "biscuits", "snack-bars", "protein-bars"}
+        assert spec.confidence >= Decimal("0.75")
+
+    # Vitasoy's "Chocolate Brownie" product is an oat milk, not a brownie.
+    for path in (
+        "Dairy, Eggs & Fridge > Flavoured Milk",
+        "Drinks > Lifestyle Beverages",
+        "Frozen > Ice Cream",
+    ):
+        vitasoy = semantic_spec(
+            name="Vitasoy Oat Chocolate Brownie",
+            brand="Vitasoy",
+            category_path=path,
+            pack_quantity=1,
+            pack_unit="L",
+        )
+        assert vitasoy is not None
+        assert vitasoy.slug in {"oat-milk", "ice-cream"}, (path, vitasoy.slug)
+        assert vitasoy.slug != "brownies"
+
+
+def test_expanded_food_families_cover_live_ungrouped_examples():
+    cases = [
+        ("Natural Walnuts 200g", "Pantry", 200, "g", "walnut", "pantry"),
+        ("Roasted & Salted Cashews 750g", "Pantry", 750, "g", "cashew", "pantry"),
+        ("Pecans 400g", "Pantry", 400, "g", "pecan", "pantry"),
+        ("Dried Cranberries 170g", "Pantry", 170, "g", "dried-fruit", "pantry"),
+        ("Manuka Honey MGO 100+ 250g", "Pantry > Health Foods", 250, "g", "honey", "pantry"),
+        ("100% Australian Honey Twist & Squeeze 375g", "Pantry", 375, "g", "honey", "pantry"),
+        ("Pineapple Slices 432g", "Pantry > Canned Food", 432, "g", "canned-fruit", "pantry"),
+        ("Sliced Beetroot 425g", "Pantry > Canned Food", 425, "g", "canned-vegetables", "pantry"),
+        ("Refried Beans Traditional 454g", "Pantry > Canned Food", 454, "g", "refried-beans", "pantry"),
+        ("Sandwich Stackers 500g", "Pantry > Canned Food", 500, "g", "canned-meat", "pantry"),
+        ("Pitted Black Cherries in Syrup 425g", "Pantry > Canned Food", 425, "g", "canned-fruit", "pantry"),
+        ("Jarritos Mexican Cola 370ml", "Drinks > Lifestyle Beverages", 370, "ml", "soft-drink", "pantry"),
+        ("Fever-Tree Sicilian Lemon Soda 200ml", "Drinks > Lifestyle Beverages", 200, "ml", "soft-drink", "pantry"),
+        ("Schweppes Dry Ginger Ale Zero Sugar 375ml", "Drinks > Lifestyle Beverages", 375, "ml", "soft-drink", "pantry"),
+        ("Perkii Probiotic Strawberry Watermelon 330ml", "Drinks > Lifestyle Beverages", 330, "ml", "probiotic-drink", "pantry"),
+        ("Famous House Banana Milk 300ml", "Drinks > Lifestyle Beverages", 300, "ml", "flavoured-milk", "dairy"),
+        ("Famous House Papaya Milk 300ml", "Drinks > Lifestyle Beverages", 300, "ml", "flavoured-milk", "dairy"),
+        ("Chocolate Flavoured Milk 2L", "Dairy, Eggs & Fridge > Flavoured Milk", 2, "L", "flavoured-milk", "dairy"),
+        ("Spreadable Dairy Blend 500g", "Dairy, Eggs & Fridge > Butter & Margarine", 500, "g", "dairy-blend", "dairy"),
+        ("Light/Thickened Cream 300ml", "Dairy, Eggs & Fridge > Creams & Custards", 300, "ml", "cream", "dairy"),
+        ("Jumbo Raw Prawn Cutlets 240g", "Frozen > Seafood", 240, "g", "prawns", "protein"),
+        ("Garlic Prawns 280g", "Meat & Seafood > Seafood", 280, "g", "prawns", "protein"),
+        ("Peeled Prawn Platter 800g", "Deli > Seafood", 800, "g", "prawns", "protein"),
+        ("Rockmelon Each", "Fruits Vegetables > Fresh Fruits", 1, "each", "melon", "produce"),
+        ("Cut Butternut Pumpkins per kg", "Fruits Vegetables > Fresh Vegetables", 1, "kg", "pumpkin", "produce"),
+        ("Organic White Quinoa 500g", "Pantry > Health Foods", 500, "g", "quinoa", "pantry"),
+        ("Basil Pesto 190g", "Pantry > Condiments", 190, "g", "pesto", "pantry"),
+        ("Caramel Latte Sachets 30 Pack 510g", "Drinks > Lifestyle Beverages", 510, "g", "coffee-mix", "pantry"),
+        ("Lemongrass and Ginger Herbal Infusions 40 Pack 60g", "Drinks > Lifestyle Beverages", 60, "g", "herbal-tea", "pantry"),
+        ("Trident Coconut Cream 400ml", "Pantry > Asian and Thai", 400, "ml", "coconut-cream", "pantry"),
+        ("Royal Family Japanese Taro Mochi 210g", "Pantry > Asian and Thai", 210, "g", "mochi", "pantry"),
+        ("Gaga's Raw Vegan Kimchi 500g", "Refrigerated > Fermented Veg", 500, "g", "kimchi", "pantry"),
+        ("Cowboy Mix 500g", "Pantry", 500, "g", "snack-mix", "pantry"),
+        ("Coconut Oil 500ml", "Pantry > Oils & Vinegars", 500, "ml", "cooking-oil", "pantry"),
+        ("Rice Bran Oil 1L", "Pantry > Oils & Vinegars", 1, "L", "cooking-oil", "pantry"),
+        ("Rice Vinegar 500ml", "Pantry > Oils & Vinegars", 500, "ml", "vinegar", "pantry"),
+        ("Sour Cream 300ml", "Dairy, Eggs & Fridge > Creams & Custards", 300, "ml", "sour-cream", "dairy"),
+    ]
+    for name, path, qty, unit, expected_slug, expected_category in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec.slug)
+        assert spec.category == expected_category, (name, spec.category)
+        assert spec.confidence >= Decimal("0.75"), (name, spec.confidence)
+
+
+def test_explicit_measures_canonicalise_generic_each_and_unit_hints():
+    latte_30 = semantic_spec(
+        name="Caramel Latte Sachets 30 Pack 510g",
+        category_path="Drinks > Lifestyle Beverages",
+        pack_quantity=30,
+        pack_unit="each",
+    )
+    yoghurt_4 = semantic_spec(
+        name="Greek Yoghurt 4 x 125g",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+        pack_quantity=4,
+        pack_unit="each",
+    )
+    almond_milk_kg_hint = semantic_spec(
+        name="Almond Milk 1L",
+        category_path="Dairy, Eggs & Fridge > Milk",
+        pack_quantity=1,
+        pack_unit="kg",
+    )
+    rice_litre_hint = semantic_spec(
+        name="Rice 1kg",
+        category_path="Pantry",
+        pack_quantity=1,
+        pack_unit="L",
+    )
+    assert latte_30 and latte_30.base_unit == "kg"
+    assert latte_30.base_quantity == Decimal("0.5100")
+    assert yoghurt_4 and yoghurt_4.base_unit == "kg"
+    assert yoghurt_4.base_quantity == Decimal("0.5000")
+    assert almond_milk_kg_hint and almond_milk_kg_hint.base_unit == "L"
+    assert almond_milk_kg_hint.base_quantity == Decimal("1.0000")
+    assert rice_litre_hint and rice_litre_hint.base_unit == "kg"
+    assert rice_litre_hint.base_quantity == Decimal("1.0000")
+
+
+def test_misparsed_each_packs_do_not_create_unit_suffix_groups(session):
+    for retailer, sku, name, qty, unit in [
+        ("coles", "choc-milk-2l", "Chocolate Flavoured Milk 2L", 2, "each"),
+        ("aldi", "choc-milk-1l", "Chocolate Flavoured Milk 1L", 1000, "mL"),
+        ("iga", "choc-milk-500", "Chocolate Flavoured Milk 500mL", 500, "mL"),
+    ]:
+        add_offer(
+            session,
+            retailer_id=retailer,
+            external_sku=sku,
+            name=name,
+            price_cents=350,
+            pack_quantity=qty,
+            pack_unit=unit,
+            category_path="Dairy, Eggs & Fridge > Flavoured Milk",
+        )
+    rebuild_groups(session)
+    session.commit()
+    from sqlalchemy import select
+
+    groups = session.scalars(
+        select(ProductGroup).where(
+            ProductGroup.active.is_(True),
+            ProductGroup.slug.like("flavoured-milk%"),
+        )
+    ).all()
+    assert [group.slug for group in groups] == ["flavoured-milk"]
+    assert groups[0].default_unit == "L"
+    result = get_group_prices(session, "flavoured-milk")
+    assert result is not None
+    assert len(result.offers) == 3
+    assert result.group.comparable is True
+
+
+def test_audit_groups_matches_default_listing_visibility(session):
+    from sqlalchemy import select
+
+    from cheapchop.catalogue.grouping import audit_groups
+    from cheapchop.catalogue.queries import catalogue_summary
+    from cheapchop.models import RetailerSku
+
+    for retailer, sku, price in [
+        ("aldi", "yog-1", 500),
+        ("coles", "yog-2", 600),
+    ]:
+        add_offer(
+            session,
+            retailer_id=retailer,
+            external_sku=sku,
+            name="Greek Style Natural Yogurt 500g",
+            price_cents=price,
+            pack_quantity=500,
+            pack_unit="g",
+            category_path="Dairy, Eggs & Fridge > Yogurt",
+        )
+    for retailer, sku, price in [
+        ("aldi", "mochi-1", 400),
+        ("coles", "mochi-2", 450),
+    ]:
+        add_offer(
+            session,
+            retailer_id=retailer,
+            external_sku=sku,
+            name="Japanese Taro Mochi 210g",
+            price_cents=price,
+            pack_quantity=210,
+            pack_unit="g",
+            category_path="Pantry > Asian and Thai",
+        )
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="mystery-toothpaste",
+        name="Mystery Toothpaste 200g",
+        price_cents=250,
+        pack_quantity=200,
+        pack_unit="g",
+        category_path="Miscellaneous",
+    )
+    rebuild_groups(session)
+    session.commit()
+
+    # Hide the mochi offers from comparable current-offer visibility while
+    # keeping both measured memberships active.
+    mochi_skus = session.scalars(
+        select(RetailerSku).where(
+            RetailerSku.external_sku.in_(["mochi-1", "mochi-2"])
+        )
+    ).all()
+    for sku in mochi_skus:
+        sku.active = False
+    session.flush()
+
+    report = audit_groups(session)
+    summary = catalogue_summary(session)
+    assert report["listed_groups"] == summary["listed_groups"] == 1
+    assert report["comparable_groups"] == summary["comparable_groups"] == 1
+    assert report["similar_only_groups"] == 2
+    assert report["singleton_auto_groups"] == 1
+
+
+def test_name_and_size_text_fallback_canonicalise_missing_or_generic_packs():
+    missing_pack = semantic_spec(
+        name="Natural Walnuts 200g",
+        category_path="Pantry",
+        pack_quantity=None,
+        pack_unit=None,
+    )
+    size_hint = semantic_spec(
+        name="Natural Walnuts",
+        category_path="Pantry",
+        pack_quantity=1,
+        pack_unit="each",
+        size_text="200g",
+    )
+    household = semantic_spec(
+        name="Decor Bottle 1L",
+        category_path="Grocery > Household > Storage",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    assert missing_pack and missing_pack.slug == "walnut"
+    assert missing_pack.base_unit == "kg"
+    assert missing_pack.base_quantity == Decimal("0.2000")
+    assert size_hint and size_hint.slug == "walnut"
+    assert size_hint.base_unit == "kg"
+    assert size_hint.base_quantity == Decimal("0.2000")
+    assert household and household.base_unit == "each"
+    assert household.base_quantity == Decimal("1")
