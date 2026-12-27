@@ -90,6 +90,7 @@ def test_parse_category_items_and_product_detail():
     assert wine.promotion_label == "35% Off"
     assert wine.pack_quantity == Decimal("750")
     assert wine.pack_unit == "mL"
+    assert wine.size_text == "750 mL"
     assert wine.unit_price_cents == Decimal("213")
     assert wine.unit_price_measure == "100ml"
     assert wine.category_path == "Grocery > Liquor > Red Wine"
@@ -103,6 +104,7 @@ def test_parse_category_items_and_product_detail():
     assert beans.offer_kind == "regular"
     assert beans.pack_quantity == Decimal("250")
     assert beans.pack_unit == "g"
+    assert beans.size_text == "250 g"
 
     detail_request = FetchRequest(
         key="verify:180000000654",
@@ -166,9 +168,35 @@ def test_generic_each_unit_falls_back_to_name_size_for_consumables_only():
     apples = offers["80050162"]
     assert apples.pack_quantity == Decimal("1")
     assert apples.pack_unit == "kg"
+    assert apples.size_text == "1 kg"
     bottle = offers["81000001"]
     assert bottle.pack_quantity == Decimal("1")
     assert bottle.pack_unit == "each"
+    assert bottle.size_text == "Each"
+
+    multi = {
+        "items": [
+            {
+                "sku": "80050163",
+                "name": "Sparkling Water",
+                "priceNumeric": 9.99,
+                "unitOfSize": {"size": 24, "type": "each", "label": "Each"},
+                "sellBy": "Each",
+                "categories": [{"categoryBreadcrumb": "Grocery/Drinks"}],
+                "image": {},
+            }
+        ]
+    }
+    multi_response = RawResponse(
+        request=request,
+        url=request.url,
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(multi).encode(),
+        fetched_at=NOW,
+    )
+    multi_offer = adapter.parse(multi_response, request)[0]
+    assert multi_offer.size_text == "24 pack"
 
 
 def test_seed_adds_locali_default_location(session):

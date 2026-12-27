@@ -90,6 +90,30 @@ def _pack_from_unit(unit: Any) -> tuple[Decimal | None, str | None]:
     return quantity, mapped
 
 
+def _display_size(
+    raw: Any, pack_quantity: Decimal | None, pack_unit: str | None
+) -> str | None:
+    """Prefer real pack sizes over IGA's generic ``sellBy: Each`` label."""
+    text = str(raw or "").strip()
+    generic = not text or text.lower() in {"each", "ea", "1 each", "per each"}
+    if not generic:
+        return text
+    if pack_quantity is None or pack_quantity <= 0 or not pack_unit:
+        return text or None
+    qty = pack_quantity.normalize()
+    if pack_unit == "each":
+        if qty == 1:
+            return "Each" if text else None
+        if qty == qty.to_integral_value():
+            return f"{int(qty)} pack"
+        return f"{format(qty, 'f')} each"
+    if pack_unit == "g" and qty >= Decimal("1000"):
+        return f"{format((qty / Decimal('1000')).normalize(), 'f')} kg"
+    if pack_unit == "mL" and qty >= Decimal("1000"):
+        return f"{format((qty / Decimal('1000')).normalize(), 'f')} L"
+    return f"{format(qty, 'f')} {pack_unit}"
+
+
 def _slugify(value: str) -> str:
     return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", value.lower())).strip("-")
 
@@ -326,7 +350,7 @@ class IgaShopAdapter(SourceAdapter):
             external_sku=str(sku),
             name=str(name),
             brand=str(item["brand"]) if item.get("brand") else None,
-            size_text=str(item.get("sellBy")) if item.get("sellBy") else None,
+            size_text=_display_size(item.get("sellBy"), pack_quantity, pack_unit),
             pack_quantity=pack_quantity,
             pack_unit=pack_unit,  # type: ignore[arg-type]
             category_path=category_path,
