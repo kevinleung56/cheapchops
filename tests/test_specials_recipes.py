@@ -127,6 +127,252 @@ def test_specials_endpoint_returns_fresh_discounts_and_facets(session_factory, t
         assert filtered.json()["retailers"] == body["retailers"]
 
 
+def test_specials_collapse_variants_and_paginate_collapsed_counts(
+    session_factory, tmp_path
+):
+    with session_factory() as session:
+        toilet_group = ensure_group(
+            session, "toilet-paper", name="Toilet Paper", category="household"
+        )
+        for index, external_sku in enumerate(["tp-4", "tp-8"], start=1):
+            sku, _ = add_offer(
+                session,
+                retailer_id="coles",
+                external_sku=external_sku,
+                name=f"Toilet Paper {index * 4} Pack",
+                price_cents=500,
+                regular_price_cents=800,
+                offer_kind="promotion",
+                promotion_label="Save 38%",
+                valid_until=(NOW + timedelta(days=3)).date(),
+                item_slug="toilet-paper",
+            )
+            link_group(session, toilet_group, sku)
+        # Same group/retailer but a different price bucket stays separate.
+        price_sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="tp-12",
+            name="Toilet Paper 12 Pack",
+            price_cents=600,
+            regular_price_cents=800,
+            offer_kind="promotion",
+            promotion_label="Save 25%",
+            valid_until=(NOW + timedelta(days=3)).date(),
+            item_slug="toilet-paper",
+        )
+        link_group(session, toilet_group, price_sku)
+
+        mango_sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="mango-special",
+            name="Mangoes 1kg",
+            price_cents=250,
+            regular_price_cents=400,
+            offer_kind="promotion",
+            promotion_label="Half Price",
+            valid_until=(NOW + timedelta(days=3)).date(),
+            item_slug="mangoes",
+        )
+        link_group(
+            session,
+            ensure_group(session, "mangoes", name="Mangoes", category="produce"),
+            mango_sku,
+        )
+        session.commit()
+
+    client, _ = _client(session_factory, tmp_path)
+    with client:
+        body = client.get("/v1/specials").json()
+        assert body["total"] == 3
+        assert body["count"] == 3
+        assert [item["group_slug"] for item in body["specials"]] == [
+            "toilet-paper",
+            "mangoes",
+            "toilet-paper",
+        ]
+        assert [item["variant_count"] for item in body["specials"]] == [2, 1, 1]
+        assert body["specials"][0]["price_cents"] == 500
+        assert body["retailers"] == [
+            {"retailer_id": "coles", "retailer_name": "Coles", "count": 3}
+        ]
+        assert body["categories"] == [
+            {"category": "household", "count": 2},
+            {"category": "produce", "count": 1},
+        ]
+
+        first_page = client.get("/v1/specials", params={"limit": 2}).json()
+        assert first_page["total"] == 3
+        assert first_page["count"] == 2
+        assert [item["variant_count"] for item in first_page["specials"]] == [2, 1]
+        second_page = client.get(
+            "/v1/specials", params={"limit": 2, "offset": 2}
+        ).json()
+        assert second_page["total"] == 3
+        assert second_page["count"] == 1
+        assert second_page["specials"][0]["price_cents"] == 600
+        assert second_page["specials"][0]["variant_count"] == 1
+
+
+def test_recipe_portion_costs_convert_volume_pack_and_unparseable(
+    session_factory, tmp_path
+):
+    with session_factory() as session:
+        oil_sku, _ = add_offer(
+            session,
+            retailer_id="iga",
+            external_sku="oil-500ml",
+            name="Extra Virgin Olive Oil 500mL",
+            price_cents=1000,
+            pack_quantity=500,
+            pack_unit="mL",
+            item_slug="olive-oil",
+        )
+        oil_group = ensure_group(
+            session,
+            "extra-virgin-olive-oil",
+            name="Extra Virgin Olive Oil",
+            category="pantry",
+            default_unit="L",
+        )
+        link_group(
+            session,
+            oil_group,
+            oil_sku,
+            base_quantity=Decimal("0.5"),
+            base_unit="L",
+        )
+        avocado_sku, _ = add_offer(
+            session,
+            retailer_id="iga",
+            external_sku="avo-1",
+            name="Avocado",
+            price_cents=249,
+            item_slug="avocados",
+        )
+        link_group(
+            session,
+            ensure_group(
+                session, "avocados", name="Avocados", category="produce", default_unit="each"
+            ),
+            avocado_sku,
+        )
+        spinach_sku, _ = add_offer(
+            session,
+            retailer_id="iga",
+            external_sku="spinach-1",
+            name="Spinach 200g",
+            price_cents=350,
+            item_slug="spinach",
+        )
+        link_group(
+            session,
+            ensure_group(
+                session, "spinach", name="Spinach", category="produce", default_unit="each"
+            ),
+            spinach_sku,
+        )
+        session.commit()
+
+    recipe_path = tmp_path / "recipes.yml"
+    recipe_path.write_text(
+        """
+recipes:
+  - slug: iga-portion-test
+    retailer_id: iga
+    title: IGA portion test
+    description: Tests portion costs.
+    servings: 2
+    ingredients:
+      - group_slug: extra-virgin-olive-oil
+        quantity: "2 tbsp"
+        note: "dressing"
+      - group_slug: avocados
+        quantity: "1 pack"
+        note: "sliced"
+      - group_slug: spinach
+        quantity: "to taste"
+        note: "wilted"
+    steps:
+      - Combine.
+    source: agent-seed
+"""
+    )
+    with session_factory() as session:
+        load_recipes_seed(session, recipe_path)
+        session.commit()
+
+    client, _ = _client(session_factory, tmp_path)
+    with client:
+        response = client.get("/v1/recipes/iga-portion-test")
+        assert response.status_code == 200
+        body = response.json()
+        ingredients = {item["group_slug"]: item for item in body["ingredients"]}
+        assert ingredients["extra-virgin-olive-oil"]["portion_cost_cents"] == 60
+        assert ingredients["avocados"]["portion_cost_cents"] == 249
+        assert ingredients["spinach"]["portion_cost_cents"] == 350
+        assert body["estimated_total_cents"] == 1599
+        assert body["estimated_portion_total_cents"] == 659
+
+
+def test_recipe_portion_cost_handles_count_from_multipack(
+    session_factory, tmp_path
+):
+    with session_factory() as session:
+        mango_sku, _ = add_offer(
+            session,
+            retailer_id="aldi",
+            external_sku="mango-4pk",
+            name="Mangoes 4 Pack",
+            price_cents=600,
+            pack_quantity=4,
+            pack_unit="each",
+            item_slug="mangoes",
+        )
+        link_group(
+            session,
+            ensure_group(
+                session, "mangoes", name="Mangoes", category="produce", default_unit="each"
+            ),
+            mango_sku,
+            base_quantity=4,
+            base_unit="each",
+        )
+        session.commit()
+
+    recipe_path = tmp_path / "recipes.yml"
+    recipe_path.write_text(
+        """
+recipes:
+  - slug: aldi-portion-test
+    retailer_id: aldi
+    title: ALDI portion test
+    description: Tests count costs from a multi-pack.
+    servings: 2
+    ingredients:
+      - group_slug: mangoes
+        quantity: "2"
+        note: "sliced"
+    steps:
+      - Slice.
+    source: agent-seed
+"""
+    )
+    with session_factory() as session:
+        load_recipes_seed(session, recipe_path)
+        session.commit()
+
+    client, _ = _client(session_factory, tmp_path)
+    with client:
+        body = client.get("/v1/recipes/aldi-portion-test").json()
+        ingredient = body["ingredients"][0]
+        assert ingredient["offer"]["price_cents"] == 600
+        assert ingredient["portion_cost_cents"] == 300
+        assert body["estimated_total_cents"] == 600
+        assert body["estimated_portion_total_cents"] == 300
+
+
 def test_recipes_seed_covers_one_recipe_per_retailer(session_factory):
     from sqlalchemy import select
 
@@ -229,11 +475,13 @@ recipes:
         assert recipe["retailer_id"] == "coles"
         assert recipe["retailer_name"] == "Coles"
         assert recipe["estimated_total_cents"] == 250
+        assert recipe["estimated_portion_total_cents"] == 500
         ingredient = recipe["ingredients"][0]
         assert ingredient["group_slug"] == "mangoes"
         assert ingredient["group_name"] == "Mangoes"
         assert ingredient["group_category"] == "produce"
         assert ingredient["quantity"] == "2"
+        assert ingredient["portion_cost_cents"] == 500
         assert ingredient["offer"]["retailer_id"] == "coles"
         assert ingredient["offer"]["price_cents"] == 250
         assert ingredient["offer"]["image_url"] == "https://img.test/mango.jpg"

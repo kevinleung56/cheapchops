@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal, DecimalException
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ class RecipeIngredientView:
     quantity: str | None
     note: str | None
     offer: OfferView | None
+    portion_cost_cents: int | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,125 @@ class RecipeView:
     steps: list[str]
     featured_items: list[RecipeFeaturedView]
     estimated_total_cents: int | None
+    estimated_portion_total_cents: int | None = None
+
+
+_QUANTITY_RE = re.compile(
+    r"^\s*(?:(\d+)\s+(\d+)\s*/\s*(\d+)|(\d+)\s*/\s*(\d+)|(\d+(?:\.\d+)?))(?:\s*(.*))?$"
+)
+
+_VOLUME_ML = {
+    "tbsp": Decimal("15"),
+    "tablespoon": Decimal("15"),
+    "tablespoons": Decimal("15"),
+    "tsp": Decimal("5"),
+    "teaspoon": Decimal("5"),
+    "teaspoons": Decimal("5"),
+    "cup": Decimal("250"),
+    "cups": Decimal("250"),
+    "ml": Decimal("1"),
+    "millilitre": Decimal("1"),
+    "millilitres": Decimal("1"),
+    "milliliter": Decimal("1"),
+    "milliliters": Decimal("1"),
+}
+_VOLUME_L = {"l", "litre", "litres", "liter", "liters"}
+_MASS_KG = {
+    "g": Decimal("0.001"),
+    "gram": Decimal("0.001"),
+    "grams": Decimal("0.001"),
+    "kg": Decimal("1"),
+    "kilogram": Decimal("1"),
+    "kilograms": Decimal("1"),
+}
+_PACK_UNITS = {
+    "pack",
+    "packs",
+    "packet",
+    "packets",
+    "bag",
+    "bags",
+    "loaf",
+    "loaves",
+    "wheel",
+    "wheels",
+    "punnet",
+    "punnets",
+    "box",
+    "boxes",
+    "bunch",
+    "bunches",
+    "bottle",
+    "bottles",
+    "tin",
+    "tins",
+    "can",
+    "cans",
+    "jar",
+    "jars",
+}
+
+
+def _parse_quantity(text: str | None) -> tuple[Decimal | None, str]:
+    if not text:
+        return None, ""
+    match = _QUANTITY_RE.match(text.strip())
+    if match is None:
+        return None, ""
+    try:
+        if match.group(1) is not None:
+            whole = Decimal(match.group(1))
+            numerator = Decimal(match.group(2))
+            denominator = Decimal(match.group(3))
+            amount = whole + numerator / denominator
+        elif match.group(4) is not None:
+            numerator = Decimal(match.group(4))
+            denominator = Decimal(match.group(5))
+            amount = numerator / denominator
+        else:
+            amount = Decimal(match.group(6))
+    except (DecimalException, ZeroDivisionError):
+        return None, ""
+    remainder = (match.group(7) or "").strip()
+    return amount, remainder
+
+
+def _round_cents(value: Decimal) -> int:
+    return int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _portion_cost_cents(offer: OfferView | None, quantity: str | None) -> int | None:
+    """Approximate the cost of the recipe quantity using the selected offer."""
+    if offer is None:
+        return None
+    amount, remainder = _parse_quantity(quantity)
+    if amount is None or amount <= 0:
+        return offer.price_cents
+    unit = remainder.split()[0].strip(".,").lower() if remainder else ""
+    price = Decimal(offer.price_cents)
+    base_quantity = offer.base_quantity if offer.base_quantity > 0 else Decimal("1")
+    if unit in _VOLUME_ML:
+        if offer.base_unit == "L":
+            amount_l = (amount * _VOLUME_ML[unit]) / Decimal("1000")
+            return _round_cents(price * (amount_l / base_quantity))
+        return offer.price_cents
+    if unit in _VOLUME_L:
+        if offer.base_unit == "L":
+            return _round_cents(price * (amount / base_quantity))
+        return offer.price_cents
+    if unit in _MASS_KG:
+        if offer.base_unit == "kg":
+            return _round_cents(
+                price * ((amount * _MASS_KG[unit]) / base_quantity)
+            )
+        return offer.price_cents
+    if unit in _PACK_UNITS:
+        return _round_cents(price * amount)
+    if not unit:
+        if offer.base_unit == "each":
+            return _round_cents(price * (amount / max(base_quantity, Decimal("1"))))
+        return offer.price_cents
+    return offer.price_cents
 
 
 def _parse_datetime(value: Any) -> datetime:
@@ -194,20 +315,30 @@ def _enrich_recipe(
     ingredients: list[RecipeIngredientView] = []
     priced_total = 0
     priced_count = 0
+    portion_total = 0
+    portion_count = 0
     for entry in recipe.ingredients or []:
         group_slug = str(entry["group_slug"])
         group_name, group_category, offer = group_data(group_slug)
+        quantity = (
+            str(entry["quantity"]) if entry.get("quantity") is not None else None
+        )
         if offer is not None:
             priced_total += offer.price_cents
             priced_count += 1
+        portion_cost = _portion_cost_cents(offer, quantity)
+        if portion_cost is not None:
+            portion_total += portion_cost
+            portion_count += 1
         ingredients.append(
             RecipeIngredientView(
                 group_slug=group_slug,
                 group_name=group_name,
                 group_category=group_category,
-                quantity=str(entry["quantity"]) if entry.get("quantity") is not None else None,
+                quantity=quantity,
                 note=str(entry["note"]) if entry.get("note") is not None else None,
                 offer=offer,
+                portion_cost_cents=portion_cost,
             )
         )
 
@@ -241,6 +372,7 @@ def _enrich_recipe(
         steps=list(recipe.steps or []),
         featured_items=featured_items,
         estimated_total_cents=priced_total if priced_count else None,
+        estimated_portion_total_cents=portion_total if portion_count else None,
     )
 
 

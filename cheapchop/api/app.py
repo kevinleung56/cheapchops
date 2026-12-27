@@ -27,6 +27,7 @@ from cheapchop.catalogue.queries import (
     ProductPriceView,
     ProductSummary,
     SpecialView,
+    build_group_scope,
     catalogue_summary,
     compare_items,
     get_group_prices,
@@ -227,6 +228,7 @@ def _special_json(item: SpecialView) -> dict[str, Any]:
             "group_category": item.group_category,
             "discount_cents": item.discount_cents,
             "discount_percent": item.discount_percent,
+            "variant_count": item.variant_count,
         }
     )
     return data
@@ -239,6 +241,7 @@ def _recipe_ingredient_json(item: RecipeIngredientView) -> dict[str, Any]:
         "group_category": item.group_category,
         "quantity": item.quantity,
         "note": item.note,
+        "portion_cost_cents": item.portion_cost_cents,
         "offer": _offer_json(item.offer) if item.offer else None,
     }
 
@@ -267,6 +270,7 @@ def _recipe_json(recipe: RecipeView) -> dict[str, Any]:
         "prompt_version": recipe.prompt_version,
         "generated_at": _dt(recipe.generated_at),
         "estimated_total_cents": recipe.estimated_total_cents,
+        "estimated_portion_total_cents": recipe.estimated_portion_total_cents,
         "ingredients": [
             _recipe_ingredient_json(item) for item in recipe.ingredients
         ],
@@ -708,6 +712,7 @@ def create_app(
         cached = cache_get(cache_key)
         if cached is not None:
             return cached
+        scope = build_group_scope(session, q=q)
         page, total = list_groups_page(
             session,
             q=q,
@@ -715,17 +720,21 @@ def create_app(
             limit=limit,
             offset=offset,
             settings=request.app.state.settings,
+            scope=scope,
         )
         category_cache_key = ("group_categories", q)
         categories = cache_get(category_cache_key)
         if categories is None:
             categories = cache_set(
                 category_cache_key,
-                group_category_counts(session, q=q),
+                group_category_counts(session, q=q, scope=scope),
             )
         summary = cache_get(("groups", "summary"))
         if summary is None:
-            summary = cache_set(("groups", "summary"), catalogue_summary(session))
+            summary = cache_set(
+                ("groups", "summary"),
+                catalogue_summary(session, scope=scope if not scope.needle else None),
+            )
         payload = {
             "groups": [_group_json(g) for g in page],
             "count": len(page),

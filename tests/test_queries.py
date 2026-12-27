@@ -261,8 +261,21 @@ def test_default_catalogue_hides_similar_only_auto_groups(session):
     page, total = list_groups_page(session, now=NOW)
     assert total == 0
     assert page == []
-    assert list_groups_page(session, q="mystery", now=NOW) == ([], 0)
     assert group_category_counts(session) == []
+    assert catalogue_summary(session) == {
+        "listed_groups": 0,
+        "comparable_groups": 0,
+        "comparable_offers": 0,
+    }
+    # Explicit search still finds similar-only auto groups (ranked after
+    # comparable groups), while the default catalogue and summary hide them.
+    q_page, q_total = list_groups_page(session, q="mystery", now=NOW)
+    assert q_total == 1
+    assert [group.slug for group in q_page] == ["mystery-spread"]
+    assert q_page[0].comparable is False
+    assert group_category_counts(session, q="mystery") == [
+        {"category": "other", "count": 1}
+    ]
     assert catalogue_summary(session) == {
         "listed_groups": 0,
         "comparable_groups": 0,
@@ -321,13 +334,19 @@ def _assert_group_hidden(session, q):
     page, total = list_groups_page(session, now=NOW)
     assert total == 0
     assert page == []
-    assert list_groups_page(session, q=q, now=NOW) == ([], 0)
     assert group_category_counts(session) == []
     assert catalogue_summary(session) == {
         "listed_groups": 0,
         "comparable_groups": 0,
         "comparable_offers": 0,
     }
+    q_page, q_total = list_groups_page(session, q=q, now=NOW)
+    assert q_total == 1
+    assert len(q_page) == 1
+    assert q_page[0].comparable is False
+    assert group_category_counts(session, q=q) == [
+        {"category": "pantry", "count": 1}
+    ]
 
 
 def test_group_hidden_when_only_comparable_membership_has_inactive_sku(session):
@@ -612,4 +631,90 @@ def test_group_search_orders_name_before_slug_terms_and_members(session):
         "arabica-coffee",
         "morning-brew",
         "breakfast-spread",
+    ]
+
+
+def test_group_search_ranks_comparable_before_similar_only(session):
+    _link_similar_group(
+        session,
+        "toilet-paper",
+        "household",
+        ["Toilet Paper Soft 4pk", "Toilet Paper Strong 4pk"],
+        Decimal("0.65"),
+    )
+    comparable_group = ensure_group(
+        session, "household-rolls", name="Household Rolls", category="household"
+    )
+    for index, sku_name in enumerate(
+        ["Toilet Paper Premium 6pk", "Toilet Paper Premium 12pk"], start=1
+    ):
+        sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku=f"rolls-{index}",
+            name=sku_name,
+            price_cents=600 + index * 50,
+        )
+        link_group(session, comparable_group, sku, confidence=Decimal("0.80"))
+    session.commit()
+
+    groups, total = list_groups_page(session, q="toilet paper", now=NOW)
+    assert total == 2
+    assert [group.slug for group in groups] == [
+        "household-rolls",
+        "toilet-paper",
+    ]
+    assert groups[0].comparable is True
+    assert groups[1].comparable is False
+    assert group_category_counts(session, q="toilet paper") == [
+        {"category": "household", "count": 2}
+    ]
+    # Default facets/summary still only include the comparable group.
+    assert group_category_counts(session) == [
+        {"category": "household", "count": 1}
+    ]
+    assert catalogue_summary(session) == {
+        "listed_groups": 1,
+        "comparable_groups": 1,
+        "comparable_offers": 2,
+    }
+
+
+def test_group_search_member_fallback_orders_by_matching_member_count(session):
+    two_match = ensure_group(
+        session, "bathroom-staples", name="Bathroom Staples", category="household"
+    )
+    for index, sku_name in enumerate(
+        ["Paper Towels 2pk", "Paper Towels 4pk"], start=1
+    ):
+        sku, _ = add_offer(
+            session,
+            retailer_id="coles" if index == 1 else "aldi",
+            external_sku=f"bath-{index}",
+            name=sku_name,
+            price_cents=300 + index * 50,
+        )
+        link_group(session, two_match, sku, confidence=Decimal("0.80"))
+
+    one_match = ensure_group(
+        session, "cleaning-staples", name="Cleaning Staples", category="household"
+    )
+    for index, sku_name in enumerate(
+        ["Paper Napkins 100pk", "Kitchen Cloths 2pk"], start=1
+    ):
+        sku, _ = add_offer(
+            session,
+            retailer_id="coles" if index == 1 else "aldi",
+            external_sku=f"clean-{index}",
+            name=sku_name,
+            price_cents=200 + index * 50,
+        )
+        link_group(session, one_match, sku, confidence=Decimal("0.80"))
+    session.commit()
+
+    groups, total = list_groups_page(session, q="paper", now=NOW)
+    assert total == 2
+    assert [group.slug for group in groups] == [
+        "bathroom-staples",
+        "cleaning-staples",
     ]
