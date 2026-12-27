@@ -1630,7 +1630,7 @@ label {
 /* Compact group-sheet offers: sticky controls, top picks, windowed rows. */
 .offer-toolbar {
   position: sticky;
-  top: 0;
+  top: calc(-1 * var(--sheet-pad-top, 28px));
   z-index: 4;
   display: grid;
   gap: 8px;
@@ -2017,6 +2017,10 @@ label {
 }
 
 @media (max-width: 760px) {
+  .item-dialog .sheet-inner {
+    --sheet-pad-top: 24px;
+  }
+
   .offer-toolbar {
     margin: 12px -18px 0;
     padding: 9px 18px 10px;
