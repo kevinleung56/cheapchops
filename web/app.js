@@ -135,6 +135,17 @@
     return `${count} ${count === 1 ? one : many}`;
   }
 
+  function nullableCents(value) {
+    if (value == null || value === "") return null;
+    const amount = Number(value);
+    return Number.isFinite(amount) && amount >= 0 ? Math.round(amount) : null;
+  }
+
+  function specialVariantCount(item) {
+    const raw = Number(item?.variant_count);
+    return Number.isFinite(raw) && raw > 1 ? Math.floor(raw) : 1;
+  }
+
   function safeExternalUrl(value) {
     if (!value) return null;
     try {
@@ -2455,6 +2466,10 @@
       : "";
     const expiry = item.valid_until ? `Ends ${esc(dateLabel(item.valid_until))}` : "No end date in source";
     const checked = item.last_checked_at || item.observed_at;
+    const variantCount = specialVariantCount(item);
+    const variantBadge = variantCount > 1
+      ? `<span class="badge badge--variants">${esc(variantCount)} options at this price</span>`
+      : "";
     const groupButton = item.group_slug
       ? `<button type="button" class="btn btn-outline btn-compact" data-action="open-item" data-slug="${esc(item.group_slug)}">View group ${icon("arrow")}</button>`
       : "";
@@ -2480,6 +2495,7 @@
       </div>
       <div class="special-card__chips">
         <span class="badge badge--promo">${esc(item.promotion_label || item.promotion_type || "Special")}</span>
+        ${variantBadge}
         <span class="badge badge--similar">${expiry}</span>
       </div>
       <div class="special-card__foot">
@@ -2611,10 +2627,16 @@
   function recipeCardMarkup(recipe) {
     const store = retailerName(recipe.retailer_id, recipe.retailer_name);
     const color = retailerColor(recipe.retailer_id);
+    const portionCents = nullableCents(recipe.estimated_portion_total_cents);
+    const ingredientList = Array.isArray(recipe.ingredients) ? recipe.ingredients : [];
+    const hasPortionEstimate =
+      portionCents != null ||
+      ingredientList.some((item) => nullableCents(item.portion_cost_cents) != null);
     const metaBits = [
       recipe.servings ? `Serves ${recipe.servings}` : null,
       recipe.prep_minutes != null ? `Prep ${recipe.prep_minutes} min` : null,
       recipe.cook_minutes != null ? `Cook ${recipe.cook_minutes} min` : null,
+      portionCents != null ? `Recipe portion ≈ ${money(portionCents)}` : null,
       recipe.estimated_total_cents != null ? `Pack cost ≈ ${money(recipe.estimated_total_cents)}` : null
     ].filter(Boolean);
     const featured = (recipe.featured_items || []).map((item) => {
@@ -2625,13 +2647,18 @@
         ${price}
       </button>`;
     }).join("");
-    const ingredients = (recipe.ingredients || []).map((item) => {
+    const ingredients = ingredientList.map((item) => {
       const offer = item.offer;
       const qty = [item.quantity, item.note].filter(Boolean).join(" · ");
+      const ingredientPortion = nullableCents(item.portion_cost_cents);
+      const portionLine = ingredientPortion != null
+        ? `<span class="recipe-ingredient__portion">Portion ≈ ${money(ingredientPortion)}</span>`
+        : "";
       const price = offer
-        ? `<strong>${money(offer.price_cents)}</strong>
+        ? `<strong>${money(offer.price_cents)}${ingredientPortion != null ? '<span class="recipe-ingredient__label">pack</span>' : ""}</strong>
+           ${portionLine}
            <span>${money(offer.unit_price_cents)}/${esc(offer.base_unit)}${offer.regular_price_cents && Number(offer.regular_price_cents) > Number(offer.price_cents) ? ` · was ${money(offer.regular_price_cents)}` : ""}${offer.valid_until ? ` · ends ${esc(dateLabel(offer.valid_until))}` : ""}</span>`
-        : `<span class="price-none">No fresh ${esc(store)} offer</span>`;
+        : `${portionLine}<span class="price-none">No fresh ${esc(store)} offer</span>`;
       return `<li class="recipe-ingredient">
         ${imageFrameMarkup(offer?.image_url, {
           className: "recipe-ingredient__thumb",
@@ -2646,6 +2673,12 @@
       </li>`;
     }).join("");
     const steps = (recipe.steps || []).map((step) => `<li>${esc(step)}</li>`).join("");
+    const packNote = hasPortionEstimate
+      ? `Portion estimate is the estimated share of each pack used in this recipe; pack cost buys one full pack of each ingredient at ${esc(store)} — you pay for full packs in store.`
+      : `Pack cost estimate buys one full pack of each ingredient at ${esc(store)} — it is not the cost of the recipe portion.`;
+    const footnoteLead = hasPortionEstimate
+      ? "The recipe portion estimate reflects the share of each pack used; the pack cost buys one full pack of each ingredient and is what you pay in store."
+      : "The pack cost buys one full pack of each ingredient and is not the cost of the recipe portion.";
     return `<article class="recipe-card" style="--store-color:${color}">
       <header class="recipe-card__head">
         <div class="recipe-card__store">
@@ -2661,14 +2694,14 @@
         <section class="recipe-panel" aria-label="Ingredients">
           <h3>Ingredients <span class="micro">live at ${esc(store)}</span></h3>
           <ul class="recipe-ingredients">${ingredients}</ul>
-          <p class="recipe-pack-note micro">Pack cost estimate buys one full pack of each ingredient at ${esc(store)} — it is not the cost of the recipe portion.</p>
+          <p class="recipe-pack-note micro">${packNote}</p>
         </section>
         <section class="recipe-panel" aria-label="Method">
           <h3>Method</h3>
           <ol class="recipe-steps">${steps}</ol>
         </section>
       </div>
-      <p class="sheet-footnote">${icon("info")} AI-assisted recipe seeded from real catalogue groups. Prices are fresh comparable catalogue estimates at ${esc(store)}, not guaranteed shelf prices or stock. The pack cost buys one full pack of each ingredient and is not the cost of the recipe portion. ${recipe.generated_at ? `Generated ${esc(absoluteTime(recipe.generated_at))}.` : ""}</p>
+      <p class="sheet-footnote">${icon("info")} AI-assisted recipe seeded from real catalogue groups. Prices are fresh comparable catalogue estimates at ${esc(store)}, not guaranteed shelf prices or stock. ${footnoteLead} ${recipe.generated_at ? `Generated ${esc(absoluteTime(recipe.generated_at))}.` : ""}</p>
     </article>`;
   }
 

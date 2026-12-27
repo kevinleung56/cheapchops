@@ -79,7 +79,8 @@ def test_pwa_assets_manifest_icons_and_service_worker(session_factory, tmp_path)
             assert icon_response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         sw = test_client.get("/sw.js").text
-        assert "cheapchop-shell-v3" in sw
+        assert "cheapchop-shell-v4" in sw
+        assert "cheapchop-shell-v3" not in sw
         assert "cheapchop-api-v1" in sw
         assert "X-Cheapchop-Cache" in sw
         # The offline shell must pre-cache every file it advertises.
@@ -124,7 +125,7 @@ def test_pwa_ux_copy_summary_and_watch_dialog_contract():
     assert "Fresh, comparable promotions grouped by store and category." in app_js
     assert "Dates come from each retailer’s own offer" in app_js
 
-    # Recipes show pack-basis estimates and say so.
+    # Recipes show pack-basis estimates and say so, with portion fallback copy.
     assert "`Est. ${money(recipe.estimated_total_cents)}`" not in app_js
     assert "`Pack cost ≈ ${money(recipe.estimated_total_cents)}`" in app_js
     assert "one full pack of each ingredient" in app_js
@@ -156,6 +157,40 @@ def test_pwa_ux_copy_summary_and_watch_dialog_contract():
     assert "remove-watch" in app_js
     for selector in [".watch-row", ".watch-list", ".watch-item", ".recipe-pack-note"]:
         assert selector in styles, selector
+
+
+def test_pwa_specials_variants_and_recipe_portion_contracts():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    # Specials collapse same-price variants: show a compact badge only when variant_count > 1.
+    assert "specialVariantCount" in app_js
+    assert "item?.variant_count" in app_js
+    specials = app_js.split("function specialCardMarkup", 1)[1].split("function updateSpecialsView", 1)[0]
+    assert "specialVariantCount(item)" in specials
+    assert "variantCount > 1" in specials
+    assert "badge--variants" in specials
+    assert "esc(variantCount)} options at this price" in specials
+    assert ".badge--variants" in styles
+
+    # Recipe meta shows portion estimate alongside pack cost, with independent fallback.
+    assert "function nullableCents" in app_js
+    recipes = app_js.split("function recipeCardMarkup", 1)[1].split("function updateRecipesView", 1)[0]
+    assert "estimated_portion_total_cents" in recipes
+    assert "estimated_total_cents" in recipes
+    assert "portion_cost_cents" in recipes
+    assert "portionCents != null ? `Recipe portion ≈ ${money(portionCents)}` : null" in recipes
+    assert "recipe.estimated_total_cents != null ? `Pack cost ≈ ${money(recipe.estimated_total_cents)}` : null" in recipes
+    assert "Portion ≈ ${money(ingredientPortion)}" in recipes
+    assert "ingredientPortion != null" in recipes
+    assert "recipe-ingredient__label" in recipes
+    assert ".recipe-ingredient__portion" in styles
+    assert ".recipe-ingredient__label" in styles
+
+    # Explanatory copy covers portion estimates vs full-pack purchase cost, with old fallback copy.
+    assert "share of each pack used" in recipes
+    assert "you pay for full packs in store" in recipes
+    assert "not the cost of the recipe portion" in recipes
 
 
 def test_resolve_web_dir_works_from_foreign_cwd(monkeypatch, tmp_path):

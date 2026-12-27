@@ -3198,10 +3198,29 @@ label {
   font-size: 14px;
 }
 
+.recipe-ingredient__price strong .recipe-ingredient__label {
+  margin-left: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 8px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
 .recipe-ingredient__price span {
   color: var(--muted);
   font-family: var(--mono);
   font-size: 8.5px;
+}
+
+.recipe-ingredient__price .recipe-ingredient__portion {
+  color: var(--accent);
+  font-family: var(--sans);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: none;
 }
 
 .recipe-steps {
@@ -3350,6 +3369,12 @@ label {
 .badge--variant {
   background: rgba(28, 26, 22, 0.07);
   color: var(--ink);
+}
+
+.badge--variants {
+  background: rgba(44, 99, 176, 0.12);
+  color: var(--blue);
+  white-space: nowrap;
 }
 
 .product-results {
