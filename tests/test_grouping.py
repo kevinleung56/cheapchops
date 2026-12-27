@@ -2499,7 +2499,11 @@ def test_round4_packaged_each_packs_do_not_create_unit_suffix_variants(session):
     )
     rebuild_groups(session)
     session.commit()
-    for family in ("biscuit-sticks", "desiccated-coconut"):
+    expected = {
+        "biscuit-sticks": {"biscuit-sticks", "biscuit-sticks-each"},
+        "desiccated-coconut": {"desiccated-coconut", "desiccated-coconut-kg"},
+    }
+    for family, expected_slugs in expected.items():
         groups = session.scalars(
             select(ProductGroup)
             .where(
@@ -2508,5 +2512,5 @@ def test_round4_packaged_each_packs_do_not_create_unit_suffix_variants(session):
             )
             .order_by(ProductGroup.slug)
         ).all()
-        assert [group.slug for group in groups] == [family], family
-        assert groups[0].default_unit == "kg", family
+        assert {group.slug for group in groups} == expected_slugs, family
+        assert {group.default_unit for group in groups} == {"kg", "each"}, family

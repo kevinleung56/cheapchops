@@ -4495,7 +4495,6 @@ class _GroupBuilder:
         slug = base_slug
         name = spec.name
         group = self._lookup_slug(base_slug)
-        packaged_food = spec.category not in ("produce", "other")
         if group is not None and group.default_unit != spec.default_unit:
             non_comparable = (
                 spec.category == "other"
@@ -4503,38 +4502,21 @@ class _GroupBuilder:
             )
             if non_comparable:
                 return None
-            # Generic "each" count packs for packaged food should not create a
-            # second "-each" family beside the real measured family. Keep them
-            # on the base group (they remain similar-only unless units match),
-            # and when the base group itself is a generic "each" group, let the
-            # first measured offer establish the family's canonical unit.
-            keep_base_group = False
-            if packaged_food:
-                if spec.default_unit == "each" and group.default_unit in ("kg", "L"):
-                    keep_base_group = True
-                elif (
-                    spec.default_unit in ("kg", "L")
-                    and group.default_unit == "each"
-                    and group.source == "auto"
-                    and group.category == spec.category
-                ):
-                    keep_base_group = True
-            if not keep_base_group:
-                unit_slug = f"{base_slug}-{spec.default_unit.lower()}"
-                unit_group = self._lookup_slug(unit_slug)
-                name = f"{spec.name} ({spec.default_unit})"
-                if unit_group is not None and unit_group.default_unit == spec.default_unit:
-                    group = unit_group
-                    slug = unit_slug
-                    name = unit_group.name
-                else:
-                    group = None
-                    slug = unit_slug
-                    if unit_group is not None:
-                        suffix = 2
-                        while self._lookup_slug(f"{slug}-{suffix}") is not None:
-                            suffix += 1
-                        slug = f"{slug}-{suffix}"
+            unit_slug = f"{base_slug}-{spec.default_unit.lower()}"
+            unit_group = self._lookup_slug(unit_slug)
+            name = f"{spec.name} ({spec.default_unit})"
+            if unit_group is not None and unit_group.default_unit == spec.default_unit:
+                group = unit_group
+                slug = unit_slug
+                name = unit_group.name
+            else:
+                group = None
+                slug = unit_slug
+                if unit_group is not None:
+                    suffix = 2
+                    while self._lookup_slug(f"{slug}-{suffix}") is not None:
+                        suffix += 1
+                    slug = f"{slug}-{suffix}"
         if group is None:
             group = ProductGroup(
                 slug=slug,
@@ -4568,14 +4550,8 @@ class _GroupBuilder:
                 group.search_terms = merged
                 changed = True
         if group.default_unit != spec.default_unit:
-            downgrade_guard = (
-                packaged_food
-                and spec.default_unit == "each"
-                and group.default_unit in ("kg", "L")
-            )
-            if not downgrade_guard:
-                group.default_unit = spec.default_unit
-                changed = True
+            group.default_unit = spec.default_unit
+            changed = True
         if not group.active:
             group.active = True
             changed = True
