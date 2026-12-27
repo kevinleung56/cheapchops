@@ -1794,3 +1794,507 @@ def test_name_and_size_text_fallback_canonicalise_missing_or_generic_packs():
     assert size_hint.base_quantity == Decimal("0.2000")
     assert household and household.base_unit == "each"
     assert household.base_quantity == Decimal("1")
+
+
+def test_malted_drink_yields_to_chocolate_bars_cereal_and_remains_for_powders():
+    cases = [
+        (
+            "Nestlé KitKat Packed With Milo Block 160g",
+            "Pantry > Chocolate Bars",
+            160,
+            "g",
+            "chocolate",
+            "pantry",
+        ),
+        (
+            "KitKat Chunky Packed With Milo 40g",
+            "Pantry > Chocolate Bars",
+            40,
+            "g",
+            "chocolate",
+            "pantry",
+        ),
+        (
+            "Milo Bars 4 Pack 160g",
+            "Pantry > Snacks",
+            160,
+            "g",
+            "snack-bars",
+            "pantry",
+        ),
+        (
+            "Milo Chocolate Bars 4 Pack 160g",
+            "Pantry > Snacks",
+            160,
+            "g",
+            "snack-bars",
+            "pantry",
+        ),
+        (
+            "Milo Cereal 400g",
+            "Pantry > Breakfast Foods > Cereals Muesli",
+            400,
+            "g",
+            "cereal",
+            "pantry",
+        ),
+        (
+            "Milo Pouch 200g",
+            "Grocery > Beverages > Lifestyle Beverages",
+            200,
+            "g",
+            "malted-drink",
+            "pantry",
+        ),
+        (
+            "Milo Canister 400g",
+            "Grocery > Beverages > Lifestyle Beverages",
+            400,
+            "g",
+            "malted-drink",
+            "pantry",
+        ),
+        (
+            "Milo Tin 500g",
+            "Grocery > Beverages > Lifestyle Beverages",
+            500,
+            "g",
+            "malted-drink",
+            "pantry",
+        ),
+        (
+            "Ovaltine Malted Drink Powder 400g",
+            "Grocery > Beverages > Lifestyle Beverages",
+            400,
+            "g",
+            "malted-drink",
+            "pantry",
+        ),
+    ]
+    for name, path, qty, unit, expected_slug, expected_category in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        if expected_slug == "cereal":
+            assert spec.slug in {"cereal", "breakfast-cereal"}, (name, spec.slug)
+        else:
+            assert spec.slug == expected_slug, (name, spec.slug)
+        assert spec.category == expected_category, (name, spec.category)
+
+
+def test_semantic_family_categories_stay_consistent_for_anomalous_variants():
+    cases = [
+        ("Cookie 200g", "Dairy, Eggs & Fridge > Desserts > Cookies", 200, "g", "biscuits", "pantry"),
+        ("Choc Chip Cookies 200g", "Bakery", 200, "g", "biscuits", "pantry"),
+        ("Choc Chip Cookie 200g", "Pantry > Biscuits & Cookies", 200, "g", "biscuits", "pantry"),
+        ("Tea 100g", "Bakery", 100, "g", "tea", "pantry"),
+        ("Black Tea 100g", "Drinks", 100, "g", "tea", "pantry"),
+        ("Coffee 1kg", "Dairy, Eggs & Fridge > Milk", 1, "kg", "coffee", "pantry"),
+        ("Ground Coffee 500g", "Drinks > Coffee", 500, "g", "coffee", "pantry"),
+        ("Energy Drink 1L", "Drinks > Lifestyle Beverages", 1, "L", "energy-drink", "pantry"),
+        ("Energy Drink 1kg", "Other", 1, "kg", "energy-drink", "pantry"),
+    ]
+    for name, path, qty, unit, expected_slug, expected_category in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec.slug)
+        assert spec.category == expected_category, (name, spec.category)
+
+
+def test_round3_expanded_families_cover_remaining_food_gaps():
+    cases = [
+        ("Salt Reduced Chicken Flavour Liquid Stock 1L", "Pantry", 1, "L", "stock", "pantry"),
+        ("Caterers Buttery Spread 1kg", "Other", 1, "kg", "margarine", "dairy"),
+        ("Original Spread 500g", "Other", 500, "g", "margarine", "dairy"),
+        ("Persian Fetta 180g", "Dairy, Eggs & Fridge > Cheese", 180, "g", "feta-cheese", "dairy"),
+        ("Vanilla Custard Pouch 70g", "Dairy, Eggs & Fridge > Desserts", 70, "g", "custard", "dairy"),
+        ("Shortbread Fingers 200g", "Bakery", 200, "g", "shortbread", "pantry"),
+        ("Crispetts Crispbread 125g", "Bakery", 125, "g", "crackers", "pantry"),
+        ("Pretzel Twists 200g", "Pantry > Snacks", 200, "g", "pretzels", "pantry"),
+        (
+            "Pretzels Kids' Lunchbox Snacks Multipack Salted 8 Pack",
+            "Pantry > Snacks",
+            152,
+            "g",
+            "pretzels",
+            "pantry",
+        ),
+        ("Cous Cous 500g", "Pantry", 500, "g", "couscous", "pantry"),
+        ("Roasted Vegetable Flavoured Cous Cous 100g", "Pantry", 100, "g", "couscous", "pantry"),
+        ("Quinoa/Cous Cous 250g", "Pantry", 250, "g", "couscous", "pantry"),
+        ("Tomato Paste 500g", "Pantry", 500, "g", "tomato-paste", "pantry"),
+        ("Tomato Paste 2 Pack 140g", "Pantry", 140, "g", "tomato-paste", "pantry"),
+        ("Baby Capers 110g", "Pantry", 110, "g", "capers", "pantry"),
+        ("Double Phoenix Lychees", "Pantry", 425, "g", "canned-fruit", "pantry"),
+        ("4 Bean Mix 420g", "Pantry", 420, "g", "canned-beans", "pantry"),
+        ("Baked Beans In Tomato Sauce 420g", "Pantry", 420, "g", "baked-beans", "pantry"),
+        ("Sesame Snaps 3 Pack 120g", "Pantry > Snacks", 120, "g", "sesame-snaps", "pantry"),
+        ("Obap Seaweed Roasted 5g", "Pantry", 5, "g", "seaweed", "pantry"),
+        ("Apricots 500g", "Other", 500, "g", "apricots", "produce"),
+        ("Red Papaya Each", "Other", 1, "each", "papaya", "produce"),
+        ("Baby Broccoli", "Other", 250, "g", "broccoli", "produce"),
+        ("Baby Leaf Blend 300g", "Other", 300, "g", "lettuce", "produce"),
+        ("Baby Octopus 280g", "Other", 280, "g", "seafood", "protein"),
+        ("Creamy Garlic Mini Kyivs 400g", "Other", 400, "g", "chicken-kyivs", "protein"),
+        ("Chicken and Bacon Carbonara 350g", "Other", 350, "g", "ready-meals", "pantry"),
+        (
+            "Samyang Buldak Carbonara Spicy Tteokbokki 145g",
+            "Pantry",
+            145,
+            "g",
+            "tteokbokki",
+            "pantry",
+        ),
+        (
+            "Perform Mixed Berry 175g",
+            "Health & Beauty > Sports Nutrition",
+            175,
+            "g",
+            "sports-nutrition",
+            "pantry",
+        ),
+        (
+            "Elite Protein Roasted Banana 175g",
+            "Health & Beauty > Sports Nutrition",
+            175,
+            "g",
+            "protein-powder",
+            "pantry",
+        ),
+        (
+            "Perkii Priobiotic Strawberry And Watermelon 330ml",
+            "Drinks > Lifestyle Beverages",
+            330,
+            "ml",
+            "probiotic-drink",
+            "pantry",
+        ),
+        (
+            "Remedy Shots Immune+ 60ml",
+            "Drinks > Lifestyle Beverages",
+            60,
+            "ml",
+            "health-shot",
+            "pantry",
+        ),
+        (
+            "Heineken 0.0% Alcohol-Free Lager Bottle 330ml",
+            "Drinks > Lifestyle Beverages",
+            330,
+            "ml",
+            "alcohol-free-beer",
+            "pantry",
+        ),
+        ("Ginger Cold Blended Paste 200g", "Pantry", 200, "g", "paste", "pantry"),
+        ("Sundried Tomato Halves 280g", "Pantry", 280, "g", "sundried-tomatoes", "pantry"),
+        ("Original Sandwich Slices 432g", "Pantry", 432, "g", "pickles", "pantry"),
+        ("Crinkle Cut Multipack 20 Pack 380g", "Pantry > Snacks", 380, "g", "potato-chips", "pantry"),
+        ("Snack Faves 20 Pack", "Pantry > Snacks", 400, "g", "snack-multipack", "pantry"),
+        ("Sour Cream & Chives Dip 200g", "Pantry > Snacks", 200, "g", "dip", "pantry"),
+    ]
+    for name, path, qty, unit, expected_slug, expected_category in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec.slug)
+        assert spec.category == expected_category, (name, spec.category)
+        assert spec.confidence >= Decimal("0.75"), (name, spec.confidence)
+
+
+def test_round3_canonicalises_explicit_measures_for_blocked_paths_and_units():
+    protein_each = semantic_spec(
+        name="Protein Bars Chocolate 5 Pack",
+        category_path="Health & Beauty > Protein Bars",
+        pack_quantity=5,
+        pack_unit="each",
+        size_text="5 Pack 200g",
+    )
+    protein_litre = semantic_spec(
+        name="Protein Bars Chocolate 5 Pack 200g",
+        category_path="Health & Beauty > Protein Bars",
+        pack_quantity=1,
+        pack_unit="L",
+    )
+    snack_bars = semantic_spec(
+        name="Snack Bars 6 Pack",
+        category_path="Health & Beauty > Snack Bars",
+        pack_quantity=6,
+        pack_unit="each",
+        size_text="6 Pack 180g",
+    )
+    cookie_other = semantic_spec(
+        name="Cookie 12 Pack",
+        category_path="Other",
+        pack_quantity=12,
+        pack_unit="each",
+        size_text="12 Pack 300g",
+    )
+    tea_other = semantic_spec(
+        name="Tea Bags 50 Pack",
+        category_path="Health & Beauty > Tea",
+        pack_quantity=1,
+        pack_unit="each",
+        size_text="50 Bags 100g",
+    )
+    coffee_litre = semantic_spec(
+        name="Coffee 500g",
+        category_path="Dairy, Eggs & Fridge > Milk",
+        pack_quantity=2,
+        pack_unit="L",
+    )
+    for spec, unit, qty in (
+        (protein_each, "kg", Decimal("0.2000")),
+        (protein_litre, "kg", Decimal("0.2000")),
+        (snack_bars, "kg", Decimal("0.1800")),
+        (cookie_other, "kg", Decimal("0.3000")),
+        (tea_other, "kg", Decimal("0.1000")),
+        (coffee_litre, "kg", Decimal("0.5000")),
+    ):
+        assert spec is not None, (unit, qty)
+        assert spec.default_unit == unit, (spec.slug, spec.default_unit)
+        assert spec.base_unit == unit
+        assert spec.base_quantity == qty, (spec.slug, spec.base_quantity)
+    assert protein_each.slug == protein_litre.slug == "protein-bars"
+    assert protein_litre.category == "pantry"
+    assert snack_bars.category == "pantry"
+    assert cookie_other.category == "pantry"
+    assert tea_other.category == "pantry"
+    assert coffee_litre.category == "pantry"
+
+
+def test_round3_unit_variants_collapse_and_audit_stays_aligned(session):
+    from sqlalchemy import select
+
+    from cheapchop.catalogue.grouping import audit_groups
+    from cheapchop.catalogue.queries import (
+        catalogue_summary,
+        get_group_prices,
+        list_groups_page,
+    )
+    from cheapchop.models import ProductGroup
+
+    offers = [
+        (
+            "aldi",
+            "cookie-pack",
+            "Cookie 12 Pack",
+            399,
+            12,
+            "each",
+            "12 Pack 300g",
+            "Other",
+        ),
+        (
+            "coles",
+            "cookie-g",
+            "Choc Chip Cookies 200g",
+            350,
+            200,
+            "g",
+            "200g",
+            "Pantry > Biscuits & Cookies",
+        ),
+        (
+            "aldi",
+            "protein-each",
+            "Protein Bars Chocolate 5 Pack",
+            799,
+            5,
+            "each",
+            "5 Pack 200g",
+            "Health & Beauty > Protein Bars",
+        ),
+        (
+            "coles",
+            "protein-g",
+            "Protein Bars Chocolate 200g",
+            800,
+            200,
+            "g",
+            "200g",
+            "Health & Beauty > Protein Bars",
+        ),
+        (
+            "aldi",
+            "tea-each",
+            "Tea Bags 50 Pack",
+            450,
+            1,
+            "each",
+            "50 Bags 100g",
+            "Bakery",
+        ),
+        (
+            "coles",
+            "tea-g",
+            "Tea Bags 100g",
+            460,
+            100,
+            "g",
+            "100g",
+            "Bakery",
+        ),
+        (
+            "aldi",
+            "coffee-each",
+            "Coffee 250g",
+            650,
+            1,
+            "each",
+            "250g",
+            "Other",
+        ),
+        (
+            "coles",
+            "coffee-g",
+            "Coffee 500g",
+            1200,
+            2,
+            "L",
+            "500g",
+            "Dairy, Eggs & Fridge > Milk",
+        ),
+    ]
+    for retailer, sku, name, price, qty, unit, size_text, path in offers:
+        add_offer(
+            session,
+            retailer_id=retailer,
+            external_sku=sku,
+            name=name,
+            price_cents=price,
+            pack_quantity=qty,
+            pack_unit=unit,
+            size_text=size_text,
+            category_path=path,
+        )
+    rebuild_groups(session)
+    session.commit()
+
+    groups = session.scalars(
+        select(ProductGroup)
+        .where(ProductGroup.active.is_(True))
+        .order_by(ProductGroup.slug)
+    ).all()
+    slugs = [group.slug for group in groups]
+    assert "biscuits" in slugs and "biscuits-each" not in slugs
+    assert "protein-bars" in slugs and not any(slug.startswith("protein-bars-") for slug in slugs)
+    assert "tea-bags" in slugs and not any(slug.startswith("tea-bags-") for slug in slugs)
+    assert "coffee" in slugs and "coffee-l" not in slugs and "coffee-each" not in slugs
+    by_slug = {group.slug: group for group in groups}
+    assert by_slug["biscuits"].category == "pantry"
+    assert by_slug["protein-bars"].category == "pantry"
+    assert by_slug["tea-bags"].category == "pantry"
+    assert by_slug["coffee"].category == "pantry"
+    assert by_slug["coffee"].default_unit == "kg"
+    biscuits = get_group_prices(session, "biscuits")
+    assert biscuits is not None and len(biscuits.offers) == 2
+
+    report = audit_groups(session)
+    summary = catalogue_summary(session)
+    listed, total = list_groups_page(session)
+    assert report["listed_groups"] == summary["listed_groups"] == total == len(groups)
+    assert len(listed) == len(groups)
+    assert report["comparable_groups"] == summary["comparable_groups"]
+    assert report["comparable_groups"] == len(groups)
+
+
+def test_round3_genuine_produce_unit_splits_and_recipe_slugs_are_preserved(session):
+    from sqlalchemy import select
+
+    from cheapchop.catalogue.queries import get_group_prices
+    from cheapchop.models import ProductGroup
+
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="avocado-each",
+        name="Hass Avocado Each",
+        price_cents=249,
+        pack_quantity=1,
+        pack_unit="each",
+        category_path="Fruit & Vegetables > Avocados",
+    )
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="avocado-kg",
+        name="Hass Avocados Prepacked 1kg",
+        price_cents=899,
+        pack_quantity=1,
+        pack_unit="kg",
+        category_path="Fruit & Vegetables > Avocados",
+    )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="cucumber-kg",
+        name="Lebanese Cucumbers 1kg",
+        price_cents=499,
+        pack_quantity=1,
+        pack_unit="kg",
+        category_path="Fruit & Vegetables > Cucumbers",
+    )
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="cucumber-each",
+        name="Lebanese Cucumber Each",
+        price_cents=179,
+        pack_quantity=1,
+        pack_unit="each",
+        category_path="Fruit & Vegetables > Cucumbers",
+    )
+    rebuild_groups(session)
+    session.commit()
+    slugs = {
+        group.slug
+        for group in session.scalars(
+            select(ProductGroup).where(ProductGroup.active.is_(True))
+        ).all()
+    }
+    assert "avocados" in slugs
+    assert "avocados-kg" in slugs or "avocados-each" in slugs
+    assert "cucumbers" in slugs
+    assert "cucumbers-kg" in slugs or "cucumbers-each" in slugs
+    avocados = get_group_prices(session, "avocados")
+    cucumbers = get_group_prices(session, "cucumbers")
+    assert avocados is not None and cucumbers is not None
+
+
+def test_round3_token_anywhere_words_do_not_override_head_type():
+    cases = [
+        ("Coffee Cake 400g", "Bakery", 400, "g", "cake", "bakery"),
+        ("Tea Cake 400g", "Bakery", 400, "g", "cake", "bakery"),
+        ("Cookie Mix 400g", "Pantry > Baking", 400, "g", "baking-mix", "pantry"),
+        ("Pretzel Buns 4 Pack 300g", "Bakery", 300, "g", "bread-rolls", "bakery"),
+    ]
+    for name, path, qty, unit, expected_slug, expected_category in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec.slug)
+        assert spec.category == expected_category, (name, spec.category)
+    sesame_peas = semantic_spec(
+        name="Sesame Snap Peas 200g",
+        category_path="Other",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    assert sesame_peas is None or sesame_peas.slug != "sesame-snaps"
