@@ -689,3 +689,688 @@ def test_catalogue_snapshot_older_than_7_days_is_not_cheapest(session):
     assert new_offer.is_comparable is True
     assert result.cheapest is not None
     assert result.cheapest.public_id == "coles_yog-new"
+
+
+def test_head_noun_guards_keep_butter_family_clean():
+    butter = semantic_spec(
+        name="Mainland Salted Butter 250g",
+        category_path="Dairy, Eggs & Fridge > Butter",
+        pack_quantity=250,
+        pack_unit="g",
+    )
+    butter_chicken = semantic_spec(
+        name="Butter Chicken 350g",
+        category_path="Dairy, Eggs & Fridge > Ready Meals",
+        pack_quantity=350,
+        pack_unit="g",
+    )
+    butter_beans = semantic_spec(
+        name="Butter Beans 400g",
+        category_path="Pantry > Canned Beans & Legumes",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    butter_leaf = semantic_spec(
+        name="Butter Leaf Mix 120g",
+        category_path="Fruit & Vegetables > Packaged Salad",
+        pack_quantity=120,
+        pack_unit="g",
+    )
+    pickles = semantic_spec(
+        name="Bread & Butter Pickles 500g",
+        category_path="Pantry > Pickled Vegetables",
+        pack_quantity=500,
+        pack_unit="g",
+    )
+    fudge = semantic_spec(
+        name="Butter Luxury Fudge 150g",
+        category_path="Pantry > Sweets & Lollies",
+        pack_quantity=150,
+        pack_unit="g",
+    )
+    croissants = semantic_spec(
+        name="All Butter Croissants 4 Pack 200g",
+        category_path="Bakery",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    steak = semantic_spec(
+        name="Steak with Garlic Butter 300g",
+        category_path="Meat & Seafood > Beef",
+        pack_quantity=300,
+        pack_unit="g",
+    )
+    assert butter and butter.slug == "butter" and butter.category == "dairy"
+    assert butter_chicken and butter_chicken.slug == "ready-meals"
+    assert butter_chicken.category == "pantry"
+    assert butter_beans and butter_beans.slug == "canned-beans"
+    assert butter_leaf and butter_leaf.slug != "butter"
+    assert butter_leaf.category == "produce"
+    assert pickles and pickles.slug == "pickles"
+    assert fudge and fudge.slug == "confectionery"
+    assert croissants and croissants.slug == "croissants"
+    assert croissants.category == "bakery"
+    assert steak and steak.slug != "butter"
+
+
+def test_head_noun_guards_keep_eggs_family_clean():
+    eggs = semantic_spec(
+        name="Free Range Eggs 12 Pack 700g",
+        category_path="Dairy, Eggs & Fridge > Eggs",
+        pack_quantity=700,
+        pack_unit="g",
+    )
+    fettuccine = semantic_spec(
+        name="Free Range Egg Fettuccine 375g",
+        category_path="Dairy, Eggs & Fridge > Fresh Pasta",
+        pack_quantity=375,
+        pack_unit="g",
+    )
+    linguine = semantic_spec(
+        name="Free Range Egg Linguine 375g",
+        category_path="Dairy, Eggs & Fridge > Eggs",
+        pack_quantity=375,
+        pack_unit="g",
+    )
+    pappardelle = semantic_spec(
+        name="Free Range Egg Pappardelle 375g",
+        category_path="Pantry > Pasta & Rice",
+        pack_quantity=375,
+        pack_unit="g",
+    )
+    kinder = semantic_spec(
+        name="Kinder Surprise Egg 20g",
+        category_path="Pantry > Confectionery > Chocolate",
+        pack_quantity=20,
+        pack_unit="g",
+    )
+    assert eggs and eggs.slug == "eggs" and eggs.category == "dairy"
+    assert fettuccine and fettuccine.slug == "pasta"
+    assert fettuccine.category == "pantry"
+    assert linguine and linguine.slug == "pasta"
+    assert pappardelle and pappardelle.slug == "pasta"
+    assert kinder and kinder.slug in ("chocolate", "confectionery")
+    assert kinder.category == "pantry"
+
+
+def test_head_noun_guards_keep_cheese_family_clean():
+    cheese = semantic_spec(
+        name="Mainland Tasty Cheese Block 500g",
+        category_path="Dairy, Eggs & Fridge > Cheese > Cheese Blocks",
+        pack_quantity=500,
+        pack_unit="g",
+    )
+    twisties = semantic_spec(
+        name="Cheese Twisties 90g",
+        category_path="Pantry > Snacks > Chips, Crisps & Popcorn",
+        pack_quantity=90,
+        pack_unit="g",
+    )
+    rice_crackers = semantic_spec(
+        name="Rice Crackers Cheese 130g",
+        category_path="Pantry > Snacks > Crackers",
+        pack_quantity=130,
+        pack_unit="g",
+    )
+    risotto = semantic_spec(
+        name="4 Cheese Risotto 350g",
+        category_path="Pantry > Ready Meals",
+        pack_quantity=350,
+        pack_unit="g",
+    )
+    mac_cheese = semantic_spec(
+        name="Macaroni & Cheese 400g",
+        category_path="Dairy, Eggs & Fridge > Ready Meals",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    chicken_mac = semantic_spec(
+        name="Chicken & Bacon Macaroni Cheese 400g",
+        category_path="Pantry > Ready Meals",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    assert cheese and cheese.slug == "cheddar-cheese"
+    assert cheese.category == "dairy"
+    assert twisties and twisties.slug == "corn-chips"
+    assert twisties.category == "pantry"
+    assert rice_crackers and rice_crackers.slug == "crackers"
+    assert risotto and risotto.slug == "ready-meals"
+    assert risotto.category == "pantry"
+    assert mac_cheese and mac_cheese.slug == "ready-meals"
+    assert mac_cheese.category == "pantry"
+    assert chicken_mac and chicken_mac.slug == "ready-meals"
+    assert chicken_mac.category == "pantry"
+
+
+def test_head_noun_guards_keep_bread_family_clean():
+    bread = semantic_spec(
+        name="Wholemeal Sliced Bread 650g",
+        category_path="Bakery",
+        pack_quantity=650,
+        pack_unit="g",
+    )
+    sourdough = semantic_spec(
+        name="Sourdough Loaf 800g",
+        category_path="Bakery",
+        pack_quantity=800,
+        pack_unit="g",
+    )
+    banana_mix = semantic_spec(
+        name="Banana Bread Mix 400g",
+        category_path="Pantry > Baking",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    banana_slices = semantic_spec(
+        name="Banana Bread Slices 200g",
+        category_path="Bakery",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    banana_slices_breads = semantic_spec(
+        name="Banana Bread Slices 200g",
+        category_path="Bakery > Breads",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    buns = semantic_spec(
+        name="Burger Buns 4 Pack 200g",
+        category_path="Bakery",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    sliders = semantic_spec(
+        name="Brioche Sliders 4 Pack 200g",
+        category_path="Bakery",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    brownie = semantic_spec(
+        name="Papa Joe's Bread Choc Brownie 180g",
+        brand="Papa Joe's",
+        category_path="Bakery",
+        pack_quantity=180,
+        pack_unit="g",
+    )
+    assert bread and bread.slug == "bread" and bread.category == "bakery"
+    assert sourdough and sourdough.slug == "sourdough"
+    assert banana_mix and banana_mix.slug == "baking-mix"
+    assert banana_mix.category == "pantry"
+    assert banana_slices is None
+    assert banana_slices_breads is None
+    assert buns and buns.slug == "bread-rolls"
+    assert sliders and sliders.slug == "bread-rolls"
+    assert brownie and brownie.slug == "brownies"
+    assert brownie.category == "bakery"
+
+
+def test_semantic_family_categories_override_source_path():
+    ready = semantic_spec(
+        name="Beef & Vegetable Stew 350g",
+        category_path="Dairy, Eggs & Fridge > Ready Meals",
+        pack_quantity=350,
+        pack_unit="g",
+    )
+    baking = semantic_spec(
+        name="Baking Powder 100g",
+        category_path="Dairy, Eggs & Fridge > Baking",
+        pack_quantity=100,
+        pack_unit="g",
+    )
+    decorating = semantic_spec(
+        name="Cake Decorating Sprinkles 100g",
+        category_path="Other > Cake Decorating",
+        pack_quantity=100,
+        pack_unit="g",
+    )
+    cheesecakes = semantic_spec(
+        name="Chocolate Cake 400g",
+        category_path="Dairy, Eggs & Fridge > Cakes And Cheesecakes",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    protein_bars = semantic_spec(
+        name="Protein Bars Chocolate 5 Pack 200g",
+        category_path="Health & Beauty > Protein Bars",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    assert ready and ready.slug == "ready-meals" and ready.category == "pantry"
+    assert ready.confidence >= Decimal("0.75")
+    assert baking and baking.slug == "baking" and baking.category == "pantry"
+    assert decorating and decorating.slug == "cake-decorating"
+    assert decorating.category == "pantry"
+    assert cheesecakes and cheesecakes.slug == "cakes-and-cheesecakes"
+    assert cheesecakes.category == "bakery"
+    assert protein_bars and protein_bars.slug == "protein-bars"
+    assert protein_bars.category == "pantry"
+    assert protein_bars.confidence >= Decimal("0.75")
+
+
+def test_non_food_family_does_not_create_unit_suffix_variants(session):
+    from sqlalchemy import select
+
+    from cheapchop.models import ProductGroup
+
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="af-each",
+        name="Air Freshener Each",
+        price_cents=300,
+        pack_quantity=1,
+        pack_unit="each",
+        category_path="Household > Air Fresheners",
+    )
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="af-litre",
+        name="Air Freshener Refill 1L",
+        price_cents=500,
+        pack_quantity=1,
+        pack_unit="L",
+        category_path="Household > Air Fresheners",
+    )
+    rebuild_groups(session)
+    session.commit()
+    groups = session.scalars(
+        select(ProductGroup).where(
+            ProductGroup.active.is_(True),
+            ProductGroup.slug.like("air-freshener%"),
+        )
+    ).all()
+    assert len(groups) == 1
+    assert groups[0].slug == "air-freshener"
+    assert groups[0].category == "other"
+    products, total = list_products(session, q="Air Freshener")
+    assert total == 2
+    assert sum(1 for product in products if product.group_slug is None) == 1
+
+
+def test_explicit_measure_canonicalises_each_packs_and_reverse():
+    butter = semantic_spec(
+        name="Mainland Butter 250g",
+        category_path="Dairy, Eggs & Fridge > Butter",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    milk = semantic_spec(
+        name="Devondale Full Cream Milk 1L",
+        category_path="Dairy, Eggs & Fridge > Milk",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    combo = semantic_spec(
+        name="Greek Yoghurt 4 x 125g",
+        category_path="Dairy, Eggs & Fridge > Yogurt",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    avocado = semantic_spec(
+        name="Avocado Each",
+        category_path="Fruit & Vegetables > Avocados",
+        pack_quantity=1,
+        pack_unit="kg",
+    )
+    assert butter and butter.base_unit == "kg"
+    assert butter.base_quantity == Decimal("0.2500")
+    assert milk and milk.base_unit == "L"
+    assert milk.base_quantity == Decimal("1.0000")
+    assert combo and combo.base_unit == "kg"
+    assert combo.base_quantity == Decimal("0.5000")
+    assert avocado and avocado.base_unit == "each"
+    assert avocado.base_quantity == Decimal("1")
+
+
+def test_butter_each_pack_joins_base_butter_group(session):
+    from sqlalchemy import select
+
+    from cheapchop.models import ProductGroup
+
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="butter-250",
+        name="Mainland Butter 250g",
+        price_cents=500,
+        pack_quantity=1,
+        pack_unit="each",
+        category_path="Dairy, Eggs & Fridge > Butter",
+    )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="butter-500",
+        name="Mainland Butter 500g",
+        price_cents=900,
+        pack_quantity=500,
+        pack_unit="g",
+        category_path="Dairy, Eggs & Fridge > Butter",
+    )
+    rebuild_groups(session)
+    session.commit()
+    groups = session.scalars(
+        select(ProductGroup).where(
+            ProductGroup.active.is_(True),
+            ProductGroup.slug.like("butter%"),
+        )
+    ).all()
+    assert [group.slug for group in groups] == ["butter"]
+    result = get_group_prices(session, "butter")
+    assert result is not None
+    assert len(result.offers) == 2
+    by_sku = {offer.public_id: offer for offer in result.offers}
+    assert by_sku["aldi_butter-250"].unit_price_cents == 2000.0
+    assert by_sku["coles_butter-500"].unit_price_cents == 1800.0
+
+
+def test_expanded_families_cover_common_ungrouped_products():
+    cases = [
+        ("Milo Pouch 200g", None, "Grocery > Beverages > Lifestyle Beverages", 200, "g", "malted-drink", "pantry"),
+        ("Milo Bars 4 Pack 160g", None, "Pantry > Snacks", 160, "g", "snack-bars", "pantry"),
+        ("Wagyu Meatballs 400g", None, "Meat & Seafood", 400, "g", "meatballs", "protein"),
+        ("McCain Pub Style Fries 750g", "McCain", "Frozen > Frozen Potato", 750, "g", "fries", "pantry"),
+        ("Bundaberg Ginger Beer 375ml", "Bundaberg", "Drinks > Lifestyle Beverages", 375, "ml", "ginger-beer", "pantry"),
+        ("Remedy Kombucha Ginger 330ml", "Remedy", "Drinks > Lifestyle Beverages", 330, "ml", "kombucha", "pantry"),
+        ("Nong Shim Noodles 120g", "Nong Shim", "Pantry > International Foods > Asian and Thai", 120, "g", "noodles", "pantry"),
+        ("S&B Golden Curry 92g", "S&B", "Pantry > International Foods > Asian and Thai", 92, "g", "curry", "pantry"),
+        ("Fresh Lasagne Sheets 375g", None, "Dairy, Eggs & Fridge > Fresh Pasta", 375, "g", "pasta", "pantry"),
+        ("Chocolate Mousse 250g", None, "Dairy, Eggs & Fridge > Desserts", 250, "g", "mousse", "dairy"),
+        ("Chocolate Pudding 250g", None, "Dairy, Eggs & Fridge > Desserts", 250, "g", "pudding", "dairy"),
+        ("White Asparagus 330g", None, "Pantry > Canned Food", 330, "g", "asparagus", "produce"),
+        ("Fig & Date Relish 250g", None, "Pantry > Condiments", 250, "g", "relish", "pantry"),
+        ("Teriyaki Noodle Bowl 400g", None, "Dairy, Eggs & Fridge > Ready Meals", 400, "g", "instant-noodles", "pantry"),
+        ("French Shallots 500g", None, "Fruit & Vegetables > Fresh Vegetables", 500, "g", "shallots", "produce"),
+        ("Basil Punnet 20g", None, "Fruit & Vegetables > Fresh Herbs", 20, "g", "basil", "produce"),
+    ]
+    for name, brand, category_path, qty, unit, expected_slug, expected_category in cases:
+        spec = semantic_spec(
+            name=name,
+            brand=brand,
+            category_path=category_path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec.slug)
+        assert spec.category == expected_category, (name, spec.category)
+        assert spec.confidence >= Decimal("0.75"), (name, spec.confidence)
+
+
+def test_pasta_noodle_and_fries_precedence_regressions():
+    chicken_noodle_soup = semantic_spec(
+        name="Chicken Noodle Soup 400g",
+        category_path="Pantry > Soups Noodles",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    tomato_soup = semantic_spec(
+        name="Tomato Soup With Pasta 420g",
+        category_path="Pantry > Canned Soup",
+        pack_quantity=420,
+        pack_unit="g",
+    )
+    heinz_spaghetti = semantic_spec(
+        name="Heinz Spaghetti 420g",
+        brand="Heinz",
+        category_path="Pantry > Canned Food",
+        pack_quantity=420,
+        pack_unit="g",
+    )
+    spaghetti_sauce = semantic_spec(
+        name="Spaghetti In Tomato Sauce 420g",
+        category_path="Pantry > Canned Food",
+        pack_quantity=420,
+        pack_unit="g",
+    )
+    stir_veg = semantic_spec(
+        name="Stir Fry Vegetables 500g",
+        category_path="Fruit & Vegetables > Fresh Vegetables",
+        pack_quantity=500,
+        pack_unit="g",
+    )
+    stir_mix = semantic_spec(
+        name="Stir-Fry Mix 400g",
+        category_path="Fruit & Vegetables > Fresh Vegetables",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    tortellini = semantic_spec(
+        name="Cheese Tortellini 300g",
+        category_path="Dairy, Eggs & Fridge > Fresh Pasta",
+        pack_quantity=300,
+        pack_unit="g",
+    )
+    ravioli = semantic_spec(
+        name="Cheese Ravioli 300g",
+        category_path="Dairy, Eggs & Fridge > Fresh Pasta",
+        pack_quantity=300,
+        pack_unit="g",
+    )
+    chicken_fries = semantic_spec(
+        name="Chicken Fries 400g",
+        category_path="Meat & Seafood > Chicken",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    prawn_fries = semantic_spec(
+        name="Prawn Fries 300g",
+        category_path="Meat & Seafood > Seafood",
+        pack_quantity=300,
+        pack_unit="g",
+    )
+    assert chicken_noodle_soup and chicken_noodle_soup.slug == "soup"
+    assert chicken_noodle_soup.category == "pantry"
+    assert tomato_soup and tomato_soup.slug == "soup"
+    assert tomato_soup.category == "pantry"
+    assert heinz_spaghetti is None
+    assert spaghetti_sauce and spaghetti_sauce.slug == "tomato-sauce"
+    assert spaghetti_sauce.slug != "pasta"
+    assert stir_veg and stir_veg.slug == "stir-fry-vegetables"
+    assert stir_veg.category == "produce"
+    assert stir_mix and stir_mix.slug == "stir-fry-vegetables"
+    assert stir_mix.category == "produce"
+    assert tortellini and tortellini.slug == "pasta"
+    assert tortellini.category == "pantry"
+    assert ravioli and ravioli.slug == "pasta"
+    assert ravioli.category == "pantry"
+    assert chicken_fries and chicken_fries.slug != "fries"
+    assert chicken_fries.category == "protein"
+    assert prawn_fries and prawn_fries.slug != "fries"
+    assert prawn_fries.category == "protein"
+
+
+def test_cracker_leaf_fallback_and_corn_chips_are_narrowed():
+    for name in (
+        "Cruskits 125g",
+        "Ryvita 200g",
+        "Vita-Weat 250g",
+        "Corn Thins 125g",
+        "Waterthins 125g",
+        "Le Snak 33g",
+    ):
+        spec = semantic_spec(
+            name=name,
+            category_path="Pantry > Crackers",
+            pack_quantity=125,
+            pack_unit="g",
+        )
+        assert spec is not None, name
+        assert spec.slug == "cracker", (name, spec.slug)
+        assert spec.category == "pantry"
+    pringles = semantic_spec(
+        name="Pringles Sour Cream & Onion 134g",
+        brand="Pringles",
+        category_path="Pantry > Chips, Crisps & Popcorn",
+        pack_quantity=134,
+        pack_unit="g",
+    )
+    assert pringles is None
+    twisties = semantic_spec(
+        name="Cheese Twisties 90g",
+        category_path="Pantry > Snacks > Chips, Crisps & Popcorn",
+        pack_quantity=90,
+        pack_unit="g",
+    )
+    assert twisties and twisties.slug == "corn-chips"
+    corn_chips = semantic_spec(
+        name="CC's Corn Chips Original 200g",
+        brand="CC's",
+        category_path="Pantry > Snacks > Chips, Crisps & Popcorn",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    assert corn_chips and corn_chips.slug == "corn-chips"
+
+
+def test_bakery_generic_leaf_fallback_breadcrumbs_and_fruit_bread():
+    for name, brand in (
+        ("Coles Bakery Baguette 300g", "Coles Bakery"),
+        ("Focaccia 350g", None),
+        ("Ciabatta 350g", None),
+        ("Brioche 4 Pack 200g", None),
+        ("Pain Au Chocolat 4 Pack 240g", None),
+        ("Cinnamon Donuts 6 Pack 300g", None),
+        ("Vanilla Slice 200g", None),
+        ("Apple Pie 600g", None),
+        ("Meat Pie 200g", None),
+    ):
+        spec = semantic_spec(
+            name=name,
+            brand=brand,
+            category_path="Bakery",
+            pack_quantity=100,
+            pack_unit="g",
+        )
+        assert spec is not None, name
+        assert spec.slug == "bakery", (name, spec.slug)
+        assert spec.category == "bakery"
+    breadcrumbs = semantic_spec(
+        name="Bread Crumbs 500g",
+        category_path="Pantry > Baking",
+        pack_quantity=500,
+        pack_unit="g",
+    )
+    assert breadcrumbs and breadcrumbs.slug == "breadcrumbs"
+    assert breadcrumbs.category == "pantry"
+    fruit_bread = semantic_spec(
+        name="Fruit Bread 650g",
+        category_path="Bakery",
+        pack_quantity=650,
+        pack_unit="g",
+    )
+    assert fruit_bread and fruit_bread.slug == "bread"
+    assert fruit_bread.category == "bakery"
+    banana_slices = semantic_spec(
+        name="Banana Bread Slices 200g",
+        category_path="Bakery",
+        pack_quantity=200,
+        pack_unit="g",
+    )
+    assert banana_slices is None
+
+
+def test_token_overrides_use_head_type_and_leaf_context():
+    pudding_rice = semantic_spec(
+        name="Pudding Rice 500g",
+        category_path="Pantry > Pasta & Rice",
+        pack_quantity=500,
+        pack_unit="g",
+    )
+    brownie_mix = semantic_spec(
+        name="Chocolate Brownie Mix 400g",
+        category_path="Pantry > Baking",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    pastry_flour = semantic_spec(
+        name="Pastry Flour 1kg",
+        category_path="Pantry > Flour",
+        pack_quantity=1,
+        pack_unit="kg",
+    )
+    frozen_bars = semantic_spec(
+        name="Frozen Fruit Bars 4 Pack 400g",
+        category_path="Frozen > Frozen Fruit",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    quiche = semantic_spec(
+        name="Asparagus & Bacon Quiche 400g",
+        category_path="Bakery > Savoury",
+        pack_quantity=400,
+        pack_unit="g",
+    )
+    crispy_shallots = semantic_spec(
+        name="Crispy Shallots 100g",
+        category_path="Pantry > Condiments",
+        pack_quantity=100,
+        pack_unit="g",
+    )
+    shallot_paste = semantic_spec(
+        name="Shallot Paste 100g",
+        category_path="Pantry > Asian",
+        pack_quantity=100,
+        pack_unit="g",
+    )
+    curry_leaves = semantic_spec(
+        name="Curry Leaves 20g",
+        category_path="Fruit & Vegetables > Fresh Herbs",
+        pack_quantity=20,
+        pack_unit="g",
+    )
+    ginger_cordial = semantic_spec(
+        name="Ginger Beer Cordial 1L",
+        category_path="Drinks > Cordials",
+        pack_quantity=1,
+        pack_unit="L",
+    )
+    assert pudding_rice and pudding_rice.slug == "rice"
+    assert pudding_rice.category == "pantry"
+    assert brownie_mix and brownie_mix.slug == "baking-mix"
+    assert brownie_mix.category == "pantry"
+    assert pastry_flour and pastry_flour.slug == "flour"
+    assert pastry_flour.category == "pantry"
+    assert frozen_bars is not None
+    assert frozen_bars.slug != "snack-bars"
+    assert frozen_bars.slug == "frozen-fruit"
+    assert frozen_bars.category == "pantry"
+    assert quiche and quiche.slug != "asparagus"
+    assert quiche.category != "produce"
+    assert quiche.slug == "savoury"
+    assert quiche.category == "bakery"
+    assert crispy_shallots and crispy_shallots.slug != "shallots"
+    assert crispy_shallots.category != "produce"
+    assert shallot_paste and shallot_paste.slug != "shallots"
+    assert shallot_paste.category != "produce"
+    assert curry_leaves and curry_leaves.slug != "curry"
+    assert curry_leaves.slug == "fresh-herbs"
+    assert curry_leaves.category == "produce"
+    assert ginger_cordial and ginger_cordial.slug != "ginger-beer"
+    assert ginger_cordial.slug == "cordial"
+    assert ginger_cordial.category == "pantry"
+
+
+def test_name_measure_canonicalisation_skips_household_paths():
+    bottle = semantic_spec(
+        name="Decor Bottle 1L",
+        category_path="Grocery > Household > Storage",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    apples = semantic_spec(
+        name="Royal Gala Apples Prepack 1kg",
+        category_path="Fruit & Vegetables > Fresh Fruits",
+        pack_quantity=1,
+        pack_unit="each",
+    )
+    assert bottle is not None
+    assert bottle.base_unit == "each"
+    assert bottle.base_quantity == Decimal("1")
+    assert bottle.default_unit == "each"
+    assert apples is not None
+    assert apples.base_unit == "kg"
+    assert apples.base_quantity == Decimal("1.0000")
+    assert apples.default_unit == "kg"
