@@ -130,6 +130,34 @@
     </div>
   </dialog>
 
+  <dialog class="sheet sheet-small" id="watch-dialog" aria-labelledby="watch-title">
+    <div class="sheet-inner">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <button class="sheet-close" id="watch-dialog-close" type="button" aria-label="Close price watch">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+      <p class="eyebrow">Price watch</p>
+      <h2 id="watch-title">Watch a price</h2>
+      <p class="dialog-lead" id="watch-lead">Get an alert when this product group has a fresh comparable price at or below your target.</p>
+      <form id="watch-form" novalidate>
+        <input id="watch-slug" name="slug" type="hidden">
+        <input id="watch-name" name="name" type="hidden">
+        <label for="watch-target-input">Target price (AUD, one pack)</label>
+        <div class="watch-row">
+          <span class="watch-currency" aria-hidden="true">A$</span>
+          <input id="watch-target-input" name="target" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 4.50" aria-describedby="watch-error">
+        </div>
+        <p class="form-error" id="watch-error" role="alert" hidden></p>
+        <p class="micro">Watches stay in this browser only. We check the latest fresh comparable price after catalogue refreshes and alert you when it is at or below your target.</p>
+        <div class="dialog-actions">
+          <button class="btn btn-ghost" id="watch-remove" type="button" hidden>Remove watch</button>
+          <button class="btn btn-ghost" id="watch-cancel" type="button">Cancel</button>
+          <button class="btn btn-ink" type="submit">Save watch</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <noscript>

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -94,6 +95,67 @@ def test_pwa_assets_have_no_local_paths_or_secrets():
         assert "/Users/" not in text, path
         assert "ghp_" not in text, path
         assert "CHEAPCHOP_API_TOKEN=" not in text or path.name in {"index.html", "app.js"}, path
+
+
+def test_pwa_ux_copy_summary_and_watch_dialog_contract():
+    index = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    # Hero stats read the top-level /v1/groups summary and fall back to loaded items.
+    assert "catalogueSummary" in app_js
+    assert "normalizeCatalogueSummary" in app_js
+    assert "summary.listed_groups" in app_js
+    assert "summary.comparable_groups" in app_js
+    assert "summary.comparable_offers" in app_js
+    assert "Comparable groups" in app_js
+    assert "listed for browsing" in app_js
+    assert "listed &amp; comparable" not in app_js
+
+    # Category order follows CATEGORY_ORDER and places other/unknown last.
+    assert 'CATEGORY_ORDER = ["produce", "protein", "dairy", "bakery", "pantry"]' in app_js
+    assert 'other: "Other"' in app_js
+    ordered = re.search(r"function orderedCategories\(\) \{(.*?)\n  \}", app_js, re.S)
+    assert ordered and "categoryRank" in ordered.group(1)
+    assert "CATEGORY_ORDER.length + 2" in app_js
+
+    # Specials copy stays accurate about retailer offer dates.
+    assert "ALDI runs its own drops" not in app_js
+    assert "Fresh, comparable promotions grouped by store and category." in app_js
+    assert "Dates come from each retailer’s own offer" in app_js
+
+    # Recipes show pack-basis estimates and say so.
+    assert "`Est. ${money(recipe.estimated_total_cents)}`" not in app_js
+    assert "`Pack cost ≈ ${money(recipe.estimated_total_cents)}`" in app_js
+    assert "one full pack of each ingredient" in app_js
+    assert "not the cost of the recipe portion" in app_js
+
+    # Data view section heading reflects all source rows, including failed/blocked.
+    assert "Source status" in app_js
+    assert "Latest successful checks" not in app_js
+
+    # Watch targets use a real dialog with inline validation, not window.prompt.
+    for marker in [
+        'id="watch-dialog"',
+        'id="watch-form"',
+        'id="watch-slug"',
+        'id="watch-name"',
+        'id="watch-target-input"',
+        'id="watch-error"',
+        'id="watch-remove"',
+    ]:
+        assert marker in index, marker
+    watch_js = app_js.split("function openWatchDialog", 1)[1].split("async function checkWatches", 1)[0]
+    assert "window.prompt" not in watch_js
+    assert "prompt(" not in watch_js
+    assert "Alert when" not in app_js
+    assert "openWatchDialog" in app_js
+    assert "showWatchError" in app_js
+    assert "Notification.requestPermission" in app_js
+    assert 'id="watch-list"' in app_js
+    assert "remove-watch" in app_js
+    for selector in [".watch-row", ".watch-list", ".watch-item", ".recipe-pack-note"]:
+        assert selector in styles, selector
 
 
 def test_resolve_web_dir_works_from_foreign_cwd(monkeypatch, tmp_path):

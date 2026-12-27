@@ -13,7 +13,8 @@
     protein: "Protein",
     dairy: "Dairy",
     bakery: "Bakery",
-    pantry: "Pantry"
+    pantry: "Pantry",
+    other: "Other"
   };
   const CATEGORY_ORDER = ["produce", "protein", "dairy", "bakery", "pantry"];
 
@@ -101,6 +102,14 @@
 
   function categoryLabel(category) {
     return CATEGORY_LABELS[category] || titleCase(category || "other");
+  }
+
+  function categoryRank(category) {
+    const normalized = String(category || "").trim().toLowerCase();
+    if (normalized === "other") return CATEGORY_ORDER.length + 2;
+    if (!normalized || normalized === "unknown") return CATEGORY_ORDER.length + 1;
+    const index = CATEGORY_ORDER.indexOf(normalized);
+    return index === -1 ? CATEGORY_ORDER.length : index;
   }
 
   function retailerName(id, fallback = "") {
@@ -313,40 +322,132 @@
     return state.watch.find((entry) => entry.slug === slug) || null;
   }
 
-  function setWatchTarget(slug, name) {
-    const existing = watchFor(slug);
-    const current = existing ? (Number(existing.targetCents) / 100).toFixed(2) : "";
-    const answer = window.prompt(
-      `Alert when ${name} has a fresh comparable price at or below ($ AUD):`,
-      current
-    );
-    if (answer === null) return;
-    const trimmed = answer.trim();
-    if (!trimmed) {
-      state.watch = state.watch.filter((entry) => entry.slug !== slug);
-      saveWatch();
-      toast("Price watch removed");
-      if (els.itemDialog.open) {
-        if (state.route.name === "product") renderProductDialogBody(state.route.publicId);
-        else renderItemDialogBody(slug);
+  function showWatchError(message) {
+    if (!els.watchError) return;
+    const hasMessage = Boolean(message);
+    els.watchError.textContent = hasMessage ? message : "";
+    els.watchError.hidden = !hasMessage;
+    if (els.watchInput) {
+      if (hasMessage) els.watchInput.setAttribute("aria-invalid", "true");
+      else els.watchInput.removeAttribute("aria-invalid");
+    }
+  }
+
+  function watchesMarkup() {
+    if (!state.watch.length) {
+      return `<p class="micro">No price watches yet. Open any product group and choose <strong>Watch price</strong> to set a target.</p>`;
+    }
+    return `<ul class="watch-list">
+      ${state.watch
+        .map(
+          (entry) => `<li class="watch-item">
+            <div class="watch-item__text">
+              <strong>${esc(entry.name)}</strong>
+              <span class="micro">Alert at or below ${money(entry.targetCents)}</span>
+            </div>
+            <div class="watch-actions">
+              <button type="button" class="btn btn-outline btn-compact" data-action="watch-item" data-slug="${esc(entry.slug)}" data-name="${esc(entry.name)}">Edit</button>
+              <button type="button" class="btn btn-ghost btn-compact" data-action="remove-watch" data-slug="${esc(entry.slug)}">Remove</button>
+            </div>
+          </li>`
+        )
+        .join("")}
+    </ul>`;
+  }
+
+  function refreshWatchUi() {
+    if (els.itemDialog && els.itemDialog.open) {
+      if (state.route.name === "product" && state.currentProductId) {
+        renderProductDialogBody(state.currentProductId);
+      } else if (state.currentItemSlug) {
+        renderItemDialogBody(state.currentItemSlug);
       }
+    }
+    const list = $("#watch-list");
+    if (list) list.innerHTML = watchesMarkup();
+  }
+
+  function openWatchDialog(slug, name) {
+    if (!els.watchDialog || !slug) return;
+    const existing = watchFor(slug);
+    const displayName = name || existing?.name || "this product group";
+    els.watchSlug.value = slug;
+    els.watchName.value = displayName;
+    if (els.watchTitle) els.watchTitle.textContent = `Watch ${displayName}`;
+    if (els.watchLead) {
+      els.watchLead.textContent = `Set a target price for ${displayName}. You’ll get an alert when a fresh comparable price is at or below it.`;
+    }
+    els.watchInput.value = existing ? (Number(existing.targetCents) / 100).toFixed(2) : "";
+    els.watchRemove.hidden = !existing;
+    showWatchError("");
+    if (!els.watchDialog.open) {
+      els.watchDialog.showModal();
+      document.documentElement.classList.add("modal-open");
+    }
+    requestAnimationFrame(() => {
+      els.watchInput.focus();
+      els.watchInput.select();
+    });
+  }
+
+  function closeWatchDialog() {
+    if (els.watchDialog && els.watchDialog.open) els.watchDialog.close();
+  }
+
+  function removeWatch(slug) {
+    if (!slug) return;
+    const existing = watchFor(slug);
+    if (!existing) return;
+    state.watch = state.watch.filter((entry) => entry.slug !== slug);
+    saveWatch();
+    toast("Price watch removed");
+    refreshWatchUi();
+  }
+
+  function removeWatchFromForm() {
+    const slug = els.watchSlug?.value;
+    closeWatchDialog();
+    if (slug) removeWatch(slug);
+  }
+
+  function saveWatchFromForm() {
+    const slug = (els.watchSlug?.value || "").trim();
+    const name = (els.watchName?.value || "").trim() || "this product group";
+    if (!slug) return;
+    let raw = String(els.watchInput?.value || "")
+      .trim()
+      .replace(/^A?\$?\s*/i, "");
+    if (/^\d+,\d{1,2}$/.test(raw)) raw = raw.replace(",", ".");
+    raw = raw.replace(/,/g, "");
+    if (!raw) {
+      showWatchError("Enter a target price, or choose Remove watch to delete this watch.");
+      els.watchInput.focus();
       return;
     }
-    const value = Number(trimmed.replace(/[^0-9.]/g, ""));
+    const value = Number(raw);
     if (!Number.isFinite(value) || value <= 0) {
-      toast("Enter a valid target price");
+      showWatchError("Enter a valid target price, e.g. 4.50.");
+      els.watchInput.focus();
+      els.watchInput.select();
       return;
     }
     const targetCents = Math.round(value * 100);
+    const existing = watchFor(slug);
     state.watch = [
       ...state.watch.filter((entry) => entry.slug !== slug),
       { slug, name, targetCents }
     ];
     saveWatch();
-    toast(`Watching ${name} at ${money(targetCents)}`);
-    if (els.itemDialog.open) {
-      if (state.route.name === "product") renderProductDialogBody(state.route.publicId);
-      else renderItemDialogBody(slug);
+    closeWatchDialog();
+    toast(existing ? `Watch updated: ${name} at ${money(targetCents)}` : `Watching ${name} at ${money(targetCents)}`);
+    refreshWatchUi();
+    if ("Notification" in window && Notification.permission === "default") {
+      try {
+        const result = Notification.requestPermission();
+        if (result && typeof result.catch === "function") result.catch(() => {});
+      } catch {
+        // Notification permission is optional; saving the watch still succeeds.
+      }
     }
     checkWatches();
   }
@@ -471,6 +572,7 @@
     recipesLoading: false,
     recipesError: null,
     recipesSeq: 0,
+    catalogueSummary: null,
     dialogItems: new Map(),
     unauthorized: false,
     offlineCopy: false,
@@ -502,6 +604,17 @@
     itemDialog: $("#item-dialog"),
     itemDialogContent: $("#item-dialog-content"),
     itemDialogClose: $("#item-dialog-close"),
+    watchDialog: $("#watch-dialog"),
+    watchForm: $("#watch-form"),
+    watchSlug: $("#watch-slug"),
+    watchName: $("#watch-name"),
+    watchTitle: $("#watch-title"),
+    watchLead: $("#watch-lead"),
+    watchInput: $("#watch-target-input"),
+    watchError: $("#watch-error"),
+    watchRemove: $("#watch-remove"),
+    watchCancel: $("#watch-cancel"),
+    watchClose: $("#watch-dialog-close"),
     tokenDialog: $("#token-dialog"),
     tokenForm: $("#token-form"),
     tokenInput: $("#token-input"),
@@ -619,6 +732,26 @@
     return state.items.find((item) => item.slug === slug) || null;
   }
 
+  function normalizeCatalogueSummary(summary) {
+    if (!summary || typeof summary !== "object") return null;
+    if (
+      summary.listed_groups == null ||
+      summary.comparable_groups == null ||
+      summary.comparable_offers == null
+    ) {
+      return null;
+    }
+    const listed = Number(summary.listed_groups);
+    const comparableGroups = Number(summary.comparable_groups);
+    const comparableOffers = Number(summary.comparable_offers);
+    if (![listed, comparableGroups, comparableOffers].every(Number.isFinite)) return null;
+    return {
+      listed_groups: listed,
+      comparable_groups: comparableGroups,
+      comparable_offers: comparableOffers
+    };
+  }
+
   function normalizeGroup(group) {
     return {
       ...group,
@@ -647,7 +780,12 @@
       const groups = (Array.isArray(data.groups) ? data.groups : []).map(normalizeGroup);
       state.items = append ? [...(state.items || []), ...groups] : groups;
       state.groupTotal = Number(data.total) || state.items.length;
-      if (!append && Array.isArray(data.categories)) state.categoryFacets = data.categories;
+      if (!append) {
+        if (!state.query.trim() && state.category === "all") {
+          state.catalogueSummary = normalizeCatalogueSummary(data.summary);
+        }
+        if (Array.isArray(data.categories)) state.categoryFacets = data.categories;
+      }
       state.itemsError = null;
       state.loading = false;
     } catch (error) {
@@ -690,15 +828,20 @@
   }
 
   function orderedCategories() {
+    let source;
     if (Array.isArray(state.categoryFacets) && state.categoryFacets.length) {
-      return state.categoryFacets.map((facet) => facet.category);
+      source = state.categoryFacets.map((facet) => facet.category);
+    } else {
+      const present = new Set((state.items || []).map((item) => item.category));
+      source = CATEGORY_ORDER.filter((category) => present.has(category));
+      for (const category of present) {
+        if (!source.includes(category)) source.push(category);
+      }
     }
-    const present = new Set((state.items || []).map((item) => item.category));
-    const ordered = CATEGORY_ORDER.filter((category) => present.has(category));
-    for (const category of present) {
-      if (!ordered.includes(category)) ordered.push(category);
-    }
-    return ordered;
+    return [...new Set(source.filter((category) => category != null && category !== ""))]
+      .map((category, index) => ({ category, index }))
+      .sort((a, b) => categoryRank(a.category) - categoryRank(b.category) || a.index - b.index)
+      .map((entry) => entry.category);
   }
 
   // ── Price slots and lazy loading ────────────────────────────────────────
@@ -888,7 +1031,10 @@
   function heroMarkup(items) {
     const mappedItems = items.filter((item) => Number(item.offer_count ?? item.mapped_offer_count) > 0).length;
     const totalMappings = items.reduce((sum, item) => sum + (Number(item.offer_count ?? item.mapped_offer_count) || 0), 0);
-    const totalGroups = Number(state.groupTotal) || items.length;
+    const summary = state.catalogueSummary;
+    const totalGroups = summary ? summary.listed_groups : Number(state.groupTotal) || items.length;
+    const comparableGroups = summary ? summary.comparable_groups : mappedItems;
+    const comparableOffers = summary ? summary.comparable_offers : totalMappings;
     let sourceValue = "—";
     let sourceNote = "source health unavailable";
     if (Array.isArray(state.sources)) {
@@ -917,12 +1063,12 @@
         <div class="stat-tile">
           <span class="stat-label">Product groups</span>
           <strong>${totalGroups}</strong>
-          <span class="stat-note">listed &amp; comparable</span>
+          <span class="stat-note">listed for browsing</span>
         </div>
         <div class="stat-tile">
-          <span class="stat-label">With prices</span>
-          <strong>${mappedItems}</strong>
-          <span class="stat-note">${plural(totalMappings, "comparable offer")}</span>
+          <span class="stat-label">Comparable groups</span>
+          <strong>${comparableGroups}</strong>
+          <span class="stat-note">${plural(comparableOffers, "comparable offer")}</span>
         </div>
         <div class="stat-tile">
           <span class="stat-label">Sources healthy</span>
@@ -2143,13 +2289,19 @@
           <div class="panel-heading">
             <div>
               <p class="eyebrow">Source health</p>
-              <h2 id="sources-title">Latest successful checks</h2>
+              <h2 id="sources-title">Source status</h2>
             </div>
             <span class="micro">One row per source and retailer; manual entries never overwrite automated health.</span>
           </div>
           ${sourcesMarkup()}
         </section>
         <aside class="data-side">
+          <section class="info-card" aria-labelledby="watches-title">
+            <p class="eyebrow">Price watches</p>
+            <h2 id="watches-title">Watches in this browser</h2>
+            <div id="watch-list">${watchesMarkup()}</div>
+            <p class="micro">Targets stay in local storage. After catalogue refreshes the app checks the latest fresh comparable price and alerts you at or below your target.</p>
+          </section>
           <section class="info-card">
             <p class="eyebrow">Freshness rules</p>
             <h2>When a price is fresh</h2>
@@ -2280,7 +2432,7 @@
         <div>
           <p class="eyebrow">Weekly specials</p>
           <h1 id="specials-heading">What’s on special this week.</h1>
-          <p class="page-dek">Fresh, comparable promotions grouped by store and category. Dates come from each retailer’s own offer — Coles and Locali IGA often align Wednesday–Tuesday, ALDI runs its own drops, so never assume one rollover day for everyone.</p>
+          <p class="page-dek">Fresh, comparable promotions grouped by store and category. Dates come from each retailer’s own offer — Coles and Locali IGA specials often share a Wednesday–Tuesday rollover, so always check the end date shown on each card.</p>
         </div>
         <div class="page-actions">
           <button type="button" class="btn btn-outline" data-action="refresh-specials">${icon("refresh")} Refresh specials</button>
@@ -2463,7 +2615,7 @@
       recipe.servings ? `Serves ${recipe.servings}` : null,
       recipe.prep_minutes != null ? `Prep ${recipe.prep_minutes} min` : null,
       recipe.cook_minutes != null ? `Cook ${recipe.cook_minutes} min` : null,
-      recipe.estimated_total_cents != null ? `Est. ${money(recipe.estimated_total_cents)}` : null
+      recipe.estimated_total_cents != null ? `Pack cost ≈ ${money(recipe.estimated_total_cents)}` : null
     ].filter(Boolean);
     const featured = (recipe.featured_items || []).map((item) => {
       const price = item.offer ? `<strong>${money(item.offer.price_cents)}</strong>` : "";
@@ -2509,13 +2661,14 @@
         <section class="recipe-panel" aria-label="Ingredients">
           <h3>Ingredients <span class="micro">live at ${esc(store)}</span></h3>
           <ul class="recipe-ingredients">${ingredients}</ul>
+          <p class="recipe-pack-note micro">Pack cost estimate buys one full pack of each ingredient at ${esc(store)} — it is not the cost of the recipe portion.</p>
         </section>
         <section class="recipe-panel" aria-label="Method">
           <h3>Method</h3>
           <ol class="recipe-steps">${steps}</ol>
         </section>
       </div>
-      <p class="sheet-footnote">${icon("info")} AI-assisted recipe seeded from real catalogue groups. Prices are fresh comparable catalogue estimates at ${esc(store)}, not guaranteed shelf prices or stock. ${recipe.generated_at ? `Generated ${esc(absoluteTime(recipe.generated_at))}.` : ""}</p>
+      <p class="sheet-footnote">${icon("info")} AI-assisted recipe seeded from real catalogue groups. Prices are fresh comparable catalogue estimates at ${esc(store)}, not guaranteed shelf prices or stock. The pack cost buys one full pack of each ingredient and is not the cost of the recipe portion. ${recipe.generated_at ? `Generated ${esc(absoluteTime(recipe.generated_at))}.` : ""}</p>
     </article>`;
   }
 
@@ -2680,7 +2833,9 @@
   }
 
   function onItemDialogClose() {
-    document.documentElement.classList.remove("modal-open");
+    if (!els.watchDialog || !els.watchDialog.open) {
+      document.documentElement.classList.remove("modal-open");
+    }
     if (state.suppressItemDialogClose) {
       state.suppressItemDialogClose = false;
       return;
@@ -2723,6 +2878,7 @@
     state.productSearchSeq += 1;
     state.groupSearchSeq += 1;
     state.groupsLoading = false;
+    if (!state.query.trim() && state.category === "all") state.catalogueSummary = null;
     state.compare = { key: null, status: "idle", data: null, error: null };
     state.lastListModel = null;
     const hadItems = Array.isArray(state.items);
@@ -2744,6 +2900,9 @@
           : [];
         state.items = groups.map(normalizeGroup);
         state.groupTotal = Number(itemsResult.value.total) || state.items.length;
+        if (!state.query.trim() && state.category === "all") {
+          state.catalogueSummary = normalizeCatalogueSummary(itemsResult.value.summary);
+        }
         if (Array.isArray(itemsResult.value.categories)) {
           state.categoryFacets = itemsResult.value.categories;
         }
@@ -3011,10 +3170,15 @@
       }
       case "watch-item": {
         event.preventDefault();
-        setWatchTarget(
+        openWatchDialog(
           actionEl.getAttribute("data-slug"),
-          actionEl.getAttribute("data-name") || "this group"
+          actionEl.getAttribute("data-name") || "this product group"
         );
+        break;
+      }
+      case "remove-watch": {
+        event.preventDefault();
+        removeWatch(actionEl.getAttribute("data-slug"));
         break;
       }
       case "toggle-list": {
@@ -3185,6 +3349,35 @@
       els.itemDialogClose.addEventListener("click", () => {
         if (els.itemDialog.open) els.itemDialog.close();
       });
+    }
+
+    if (els.watchDialog) {
+      els.watchDialog.addEventListener("close", () => {
+        if (!els.itemDialog || !els.itemDialog.open) {
+          document.documentElement.classList.remove("modal-open");
+        }
+      });
+      els.watchDialog.addEventListener("click", (event) => {
+        if (event.target === els.watchDialog) closeWatchDialog();
+      });
+    }
+    if (els.watchClose) {
+      els.watchClose.addEventListener("click", closeWatchDialog);
+    }
+    if (els.watchCancel) {
+      els.watchCancel.addEventListener("click", closeWatchDialog);
+    }
+    if (els.watchRemove) {
+      els.watchRemove.addEventListener("click", removeWatchFromForm);
+    }
+    if (els.watchForm) {
+      els.watchForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        saveWatchFromForm();
+      });
+    }
+    if (els.watchInput) {
+      els.watchInput.addEventListener("input", () => showWatchError(""));
     }
 
     setInterval(refreshTimeLabels, 60000);
