@@ -247,3 +247,90 @@ recipes:
         assert single.json()["slug"] == "coles-mango-salad"
         missing = client.get("/v1/recipes/nope")
         assert missing.status_code == 404
+
+
+def test_specials_excludes_promotions_without_discount_label_or_multibuy(
+    session_factory, tmp_path
+):
+    with session_factory() as session:
+        empty_sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="empty-promo",
+            name="Empty Promotion 200g",
+            price_cents=300,
+            offer_kind="promotion",
+            item_slug="empty-promo",
+        )
+        link_group(
+            session,
+            ensure_group(session, "empty-promo", category="pantry"),
+            empty_sku,
+        )
+
+        flat_sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="flat-promo",
+            name="Flat Promotion 200g",
+            price_cents=300,
+            regular_price_cents=300,
+            offer_kind="promotion",
+            item_slug="flat-promo",
+        )
+        link_group(
+            session,
+            ensure_group(session, "flat-promo", category="pantry"),
+            flat_sku,
+        )
+
+        label_sku, _ = add_offer(
+            session,
+            retailer_id="iga",
+            external_sku="label-promo",
+            name="Label Special 200g",
+            price_cents=350,
+            offer_kind="promotion",
+            promotion_label="Members Save",
+            item_slug="label-special",
+        )
+        link_group(
+            session,
+            ensure_group(session, "label-special", category="dairy"),
+            label_sku,
+        )
+
+        multibuy_sku, _ = add_offer(
+            session,
+            retailer_id="aldi",
+            external_sku="multibuy-promo",
+            name="Multibuy Special 200g",
+            price_cents=400,
+            offer_kind="promotion",
+            multibuy_quantity=2,
+            multibuy_total_cents=700,
+            item_slug="multibuy-special",
+        )
+        link_group(
+            session,
+            ensure_group(session, "multibuy-special", category="pantry"),
+            multibuy_sku,
+        )
+        session.commit()
+
+    client, _ = _client(session_factory, tmp_path)
+    with client:
+        response = client.get("/v1/specials")
+        assert response.status_code == 200
+        body = response.json()
+        assert {item["group_slug"] for item in body["specials"]} == {
+            "label-special",
+            "multibuy-special",
+        }
+        assert body["count"] == 2
+        assert body["total"] == 2
+        assert body["categories"] == [
+            {"category": "dairy", "count": 1},
+            {"category": "pantry", "count": 1},
+        ]
+        assert sum(retailer["count"] for retailer in body["retailers"]) == 2

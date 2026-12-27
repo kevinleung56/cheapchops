@@ -1241,6 +1241,24 @@ def _group_prices_for(
     )[group.id]
 
 
+def _group_member_match(pattern: str) -> Any:
+    return (
+        select(ProductGroupMembership.id)
+        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+        .where(
+            ProductGroupMembership.group_id == ProductGroup.id,
+            ProductGroupMembership.active.is_(True),
+            RetailerSku.active.is_(True),
+            or_(
+                RetailerSku.name.ilike(pattern),
+                RetailerSku.brand.ilike(pattern),
+                RetailerSku.size_text.ilike(pattern),
+            ),
+        )
+        .exists()
+    )
+
+
 def _group_filter(
     session: Session,
     *,
@@ -1259,44 +1277,64 @@ def _group_filter(
         .group_by(ProductGroupMembership.group_id)
         .subquery()
     )
+    comparable_counts = (
+        select(
+            ProductGroupMembership.group_id.label("group_id"),
+            func.count().label("comparable_member_count"),
+        )
+        .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
+        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+        .join(Location, Location.id == CurrentPrice.location_id)
+        .join(PriceObservation, PriceObservation.id == CurrentPrice.last_observation_id)
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+            ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
+            ProductGroupMembership.base_unit == ProductGroup.default_unit,
+            RetailerSku.active.is_(True),
+            Retailer.active.is_(True),
+            Location.is_default.is_(True),
+        )
+        .group_by(ProductGroupMembership.group_id)
+        .subquery()
+    )
     stmt = (
         select(ProductGroup)
         .outerjoin(member_counts, member_counts.c.group_id == ProductGroup.id)
+        .outerjoin(
+            comparable_counts, comparable_counts.c.group_id == ProductGroup.id
+        )
         .where(
             ProductGroup.active.is_(True),
             or_(
                 ProductGroup.source == "curated",
-                func.coalesce(member_counts.c.member_count, 0) >= 2,
+                and_(
+                    func.coalesce(member_counts.c.member_count, 0) >= 2,
+                    func.coalesce(
+                        comparable_counts.c.comparable_member_count, 0
+                    )
+                    >= 1,
+                ),
             ),
         )
     )
     if category:
         stmt = stmt.where(ProductGroup.category == category)
     if q:
-        pattern = f"%{q}%"
-        member_match = (
-            select(ProductGroupMembership.id)
-            .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
-            .where(
-                ProductGroupMembership.group_id == ProductGroup.id,
-                ProductGroupMembership.active.is_(True),
-                RetailerSku.active.is_(True),
+        needle = q.strip()
+        if needle:
+            pattern = f"%{needle}%"
+            member_match = _group_member_match(pattern)
+            stmt = stmt.where(
                 or_(
-                    RetailerSku.name.ilike(pattern),
-                    RetailerSku.brand.ilike(pattern),
-                    RetailerSku.size_text.ilike(pattern),
-                ),
+                    ProductGroup.name.ilike(pattern),
+                    ProductGroup.slug.ilike(pattern),
+                    cast(ProductGroup.search_terms, Text).ilike(pattern),
+                    member_match,
+                )
             )
-            .exists()
-        )
-        stmt = stmt.where(
-            or_(
-                ProductGroup.name.ilike(pattern),
-                ProductGroup.slug.ilike(pattern),
-                cast(ProductGroup.search_terms, Text).ilike(pattern),
-                member_match,
-            )
-        )
     return stmt
 
 
@@ -1312,6 +1350,61 @@ def group_category_counts(
         .order_by(base.c.category)
     ).all()
     return [{"category": row[0], "count": int(row[1])} for row in rows]
+
+
+def catalogue_summary(session: Session) -> dict[str, int]:
+    """Static counts for the default listed catalogue.
+
+    ``listed_groups`` uses the same visibility rule as group listings.
+    ``comparable_groups`` and ``comparable_offers`` count active high-confidence
+    memberships with a current price at the default location whose base unit
+    matches the group's default unit, restricted to visible groups. Time-based
+    freshness/``now`` is intentionally not evaluated for this static summary.
+    """
+    visible = (
+        _group_filter(session, q=None, category=None)
+        .with_only_columns(ProductGroup.id)
+        .subquery()
+    )
+    listed_groups = int(
+        session.scalar(select(func.count()).select_from(visible)) or 0
+    )
+    comparable = (
+        select(
+            ProductGroupMembership.group_id.label("group_id"),
+            func.count().label("offer_count"),
+        )
+        .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
+        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+        .join(Location, Location.id == CurrentPrice.location_id)
+        .join(PriceObservation, PriceObservation.id == CurrentPrice.last_observation_id)
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+            ProductGroupMembership.base_unit == ProductGroup.default_unit,
+            ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
+            ProductGroup.active.is_(True),
+            ProductGroup.id.in_(select(visible.c.id)),
+            RetailerSku.active.is_(True),
+            Retailer.active.is_(True),
+            Location.is_default.is_(True),
+        )
+        .group_by(ProductGroupMembership.group_id)
+        .subquery()
+    )
+    comparable_groups, comparable_offers = session.execute(
+        select(
+            func.count(comparable.c.group_id),
+            func.coalesce(func.sum(comparable.c.offer_count), 0),
+        )
+    ).one()
+    return {
+        "listed_groups": listed_groups,
+        "comparable_groups": int(comparable_groups or 0),
+        "comparable_offers": int(comparable_offers or 0),
+    }
 
 
 def _group_summaries_map(
@@ -1509,13 +1602,24 @@ def list_groups_page(
     base = _group_filter(session, q=q, category=category)
     total = session.scalar(select(func.count()).select_from(base.subquery())) or 0
     stmt = base.with_only_columns(*_GROUP_COLUMNS)
-    if q:
-        needle = q.strip()
+    needle = q.strip() if q else ""
+    if needle:
+        pattern = f"%{needle}%"
+        member_match = _group_member_match(pattern)
         stmt = stmt.order_by(
             case(
-                (ProductGroup.name.ilike(f"{needle}%"), 0),
-                (ProductGroup.name.ilike(f"%{needle}%"), 1),
-                else_=2,
+                (
+                    or_(
+                        ProductGroup.name.ilike(f"{needle}%"),
+                        ProductGroup.slug.ilike(f"{needle}%"),
+                    ),
+                    0,
+                ),
+                (ProductGroup.name.ilike(pattern), 1),
+                (ProductGroup.slug.ilike(pattern), 2),
+                (cast(ProductGroup.search_terms, Text).ilike(pattern), 3),
+                (member_match, 4),
+                else_=5,
             ),
             ProductGroup.category,
             ProductGroup.name,
@@ -1541,6 +1645,30 @@ def list_specials_page(
 ) -> SpecialsPage:
     settings = settings or Settings()
     now = _aware(now or datetime.now(timezone.utc))
+    special_signal = or_(
+        and_(
+            CurrentPrice.regular_price_cents.is_not(None),
+            CurrentPrice.regular_price_cents > CurrentPrice.current_price_cents,
+        ),
+        and_(
+            CurrentPrice.promotion_label.is_not(None),
+            CurrentPrice.promotion_label != "",
+        ),
+        and_(
+            CurrentPrice.multibuy_quantity.is_not(None),
+            CurrentPrice.multibuy_total_cents.is_not(None),
+        ),
+    )
+    special_filter = and_(
+        or_(
+            CurrentPrice.offer_kind == "promotion",
+            and_(
+                CurrentPrice.regular_price_cents.is_not(None),
+                CurrentPrice.regular_price_cents > CurrentPrice.current_price_cents,
+            ),
+        ),
+        special_signal,
+    )
     # First pass: compact rows for every special candidate. This avoids
     # decoding variant attributes or building OfferViews for offers that are
     # filtered out, sorted after the requested page, or past the page slice.
@@ -1581,13 +1709,7 @@ def list_specials_page(
             RetailerSku.active.is_(True),
             Retailer.active.is_(True),
             Location.is_default.is_(True),
-            or_(
-                CurrentPrice.offer_kind == "promotion",
-                and_(
-                    CurrentPrice.regular_price_cents.is_not(None),
-                    CurrentPrice.regular_price_cents > CurrentPrice.current_price_cents,
-                ),
-            ),
+            special_filter,
         )
         .order_by(
             RetailerSku.id,
@@ -1721,7 +1843,8 @@ def list_specials_page(
                     ProductGroupMembership.group_id,
                     RetailerSku.id,
                     CurrentPrice.location_id,
-                ).in_(identities)
+                ).in_(identities),
+                special_filter,
             )
         )
         by_identity: dict[tuple[UUID, UUID, UUID], SpecialView] = {}
@@ -1915,15 +2038,15 @@ def list_products(
     conditions = [RetailerSku.active.is_(True), Retailer.active.is_(True)]
     if retailer_id:
         conditions.append(RetailerSku.retailer_id == retailer_id)
-    if q:
-        pattern = f"%{q}%"
+    needle = q.strip() if q else ""
+    pattern = f"%{needle}%" if needle else None
+    if pattern is not None:
         conditions.append(
             or_(
                 RetailerSku.name.ilike(pattern),
                 RetailerSku.brand.ilike(pattern),
                 RetailerSku.size_text.ilike(pattern),
                 RetailerSku.external_sku.ilike(pattern),
-                RetailerSku.category_path.ilike(pattern),
             )
         )
     stmt = (
@@ -2000,10 +2123,44 @@ def list_products(
         .where(*conditions)
     )
     total = session.scalar(count_stmt) or 0
+    if pattern is not None:
+        relevance = case(
+            (
+                or_(
+                    RetailerSku.name.ilike(needle),
+                    RetailerSku.external_sku.ilike(needle),
+                ),
+                0,
+            ),
+            (RetailerSku.name.ilike(f"{needle}%"), 1),
+            (RetailerSku.name.ilike(pattern), 2),
+            (
+                or_(
+                    RetailerSku.brand.ilike(pattern),
+                    RetailerSku.external_sku.ilike(f"{needle}%"),
+                ),
+                3,
+            ),
+            (
+                or_(
+                    RetailerSku.size_text.ilike(pattern),
+                    RetailerSku.external_sku.ilike(pattern),
+                ),
+                4,
+            ),
+            else_=5,
+        )
+        ordered = stmt.order_by(
+            relevance,
+            RetailerSku.retailer_id,
+            RetailerSku.name,
+            RetailerSku.external_sku,
+            RetailerSku.id,
+        )
+    else:
+        ordered = stmt.order_by(RetailerSku.retailer_id, RetailerSku.name)
     rows = session.execute(
-        stmt.order_by(RetailerSku.retailer_id, RetailerSku.name)
-        .offset(offset)
-        .limit(limit)
+        ordered.offset(offset).limit(limit)
     ).all()
     health = _health_windows(session)
     mapped_ids = _mapped_sku_ids(session, [row[0] for row in rows])

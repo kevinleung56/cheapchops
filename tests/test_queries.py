@@ -1,13 +1,24 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 
-from cheapchop.catalogue.queries import compare_items, get_item_prices
+from sqlalchemy import select
+
+from cheapchop.catalogue.queries import (
+    catalogue_summary,
+    compare_items,
+    get_item_prices,
+    group_category_counts,
+    list_groups_page,
+    list_products,
+)
 from cheapchop.catalogue.seed import load_seed
+from cheapchop.models import CurrentPrice, Location, Retailer
 from cheapchop.settings import Settings
 
-from .helpers import NOW, add_offer
+from .helpers import NOW, add_offer, ensure_group, link_group
 
 SEED = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
 
@@ -220,3 +231,385 @@ def test_manual_valid_until_and_observed_at_drive_freshness(session):
     assert result.cheapest is not None
     assert result.cheapest.retailer_id == "coles"
     assert {o.retailer_id: o.freshness for o in result.offers}["iga"] == "stale"
+
+
+def _link_similar_group(session, slug, category, sku_names, confidence):
+    sku_objects = []
+    for index, name in enumerate(sku_names, start=1):
+        sku, _ = add_offer(
+            session,
+            retailer_id="coles" if index % 2 else "aldi",
+            external_sku=f"{slug}-{index}",
+            name=name,
+            price_cents=300 + index,
+        )
+        sku_objects.append(sku)
+    group = ensure_group(session, slug, name=slug.replace("-", " ").title(), category=category)
+    for sku in sku_objects:
+        link_group(session, group, sku, confidence=confidence)
+    return group
+
+
+def test_default_catalogue_hides_similar_only_auto_groups(session):
+    _link_similar_group(
+        session,
+        "mystery-spread",
+        "other",
+        ["Mystery Spread Smooth 200g", "Mystery Spread Crunchy 200g"],
+        Decimal("0.65"),
+    )
+    page, total = list_groups_page(session, now=NOW)
+    assert total == 0
+    assert page == []
+    assert list_groups_page(session, q="mystery", now=NOW) == ([], 0)
+    assert group_category_counts(session) == []
+    assert catalogue_summary(session) == {
+        "listed_groups": 0,
+        "comparable_groups": 0,
+        "comparable_offers": 0,
+    }
+
+
+def test_group_with_comparable_and_similar_membership_is_listed(session):
+    high_sku, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="blend-high",
+        name="House Blend Coffee 500g",
+        price_cents=1200,
+    )
+    low_sku, _ = add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="blend-low",
+        name="House Blend Coffee 500g",
+        price_cents=1100,
+    )
+    group = ensure_group(
+        session, "house-blend-coffee", name="House Blend Coffee", category="pantry"
+    )
+    link_group(session, group, high_sku, confidence=Decimal("0.80"))
+    link_group(session, group, low_sku, confidence=Decimal("0.65"))
+    page, total = list_groups_page(session, now=NOW)
+    assert total == 1
+    assert [item.slug for item in page] == ["house-blend-coffee"]
+    assert group_category_counts(session) == [{"category": "pantry", "count": 1}]
+
+
+def _prepare_competing_membership_group(session, slug, high_external, low_external):
+    high_sku, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku=high_external,
+        name="Edge Product 500g",
+        price_cents=500,
+    )
+    low_sku, _ = add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku=low_external,
+        name="Edge Product 500g",
+        price_cents=550,
+    )
+    group = ensure_group(session, slug, name="Edge Product", category="pantry")
+    link_group(session, group, high_sku, confidence=Decimal("0.80"))
+    link_group(session, group, low_sku, confidence=Decimal("0.65"))
+    return group, high_sku
+
+
+def _assert_group_hidden(session, q):
+    page, total = list_groups_page(session, now=NOW)
+    assert total == 0
+    assert page == []
+    assert list_groups_page(session, q=q, now=NOW) == ([], 0)
+    assert group_category_counts(session) == []
+    assert catalogue_summary(session) == {
+        "listed_groups": 0,
+        "comparable_groups": 0,
+        "comparable_offers": 0,
+    }
+
+
+def test_group_hidden_when_only_comparable_membership_has_inactive_sku(session):
+    group, high_sku = _prepare_competing_membership_group(
+        session, "inactive-sku", "inactive-sku-high", "inactive-sku-low"
+    )
+    high_sku.active = False
+    session.commit()
+    _assert_group_hidden(session, "inactive")
+
+
+def test_group_hidden_when_only_comparable_membership_has_mismatched_base_unit(session):
+    high_sku, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="unit-high",
+        name="Edge Unit 500g",
+        price_cents=500,
+    )
+    low_sku, _ = add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="unit-low",
+        name="Edge Unit 500g",
+        price_cents=550,
+    )
+    group = ensure_group(session, "edge-unit", name="Edge Unit", category="pantry")
+    link_group(
+        session, group, high_sku, confidence=Decimal("0.80"), base_unit="kg"
+    )
+    link_group(session, group, low_sku, confidence=Decimal("0.65"))
+    _assert_group_hidden(session, "edge-unit")
+
+
+def test_group_hidden_when_only_comparable_membership_has_inactive_retailer(session):
+    group, _ = _prepare_competing_membership_group(
+        session, "inactive-retailer", "inactive-retailer-high", "inactive-retailer-low"
+    )
+    session.get(Retailer, "coles").active = False
+    session.commit()
+    _assert_group_hidden(session, "inactive")
+
+
+def test_group_hidden_when_only_comparable_membership_lacks_default_location_price(
+    session,
+):
+    group, _ = _prepare_competing_membership_group(
+        session, "no-default-location", "no-default-high", "no-default-low"
+    )
+    coles_location = session.scalars(
+        select(Location).where(
+            Location.retailer_id == "coles", Location.is_default.is_(True)
+        )
+    ).one()
+    coles_location.is_default = False
+    session.commit()
+    _assert_group_hidden(session, "default")
+
+
+def test_group_hidden_when_only_comparable_membership_has_no_current_price(session):
+    group, high_sku = _prepare_competing_membership_group(
+        session, "no-current-price", "no-current-high", "no-current-low"
+    )
+    current_price = session.scalars(
+        select(CurrentPrice).where(CurrentPrice.retailer_sku_id == high_sku.id)
+    ).one()
+    session.delete(current_price)
+    session.commit()
+    _assert_group_hidden(session, "current")
+
+
+def test_curated_similar_only_group_remains_listed(session):
+    sku, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="curated-similar",
+        name="Special Recipe Sauce 500g",
+        price_cents=450,
+    )
+    group = ensure_group(
+        session, "special-recipe-sauce", name="Special Recipe Sauce", category="pantry"
+    )
+    group.source = "curated"
+    session.commit()
+    link_group(session, group, sku, confidence=Decimal("0.65"))
+    page, total = list_groups_page(session, now=NOW)
+    assert total == 1
+    assert [item.slug for item in page] == ["special-recipe-sauce"]
+    assert group_category_counts(session) == [{"category": "pantry", "count": 1}]
+
+
+def test_group_category_facets_exclude_hidden_auto_groups(session):
+    _link_similar_group(
+        session,
+        "hidden-auto",
+        "other",
+        ["Hidden Auto One 100g", "Hidden Auto Two 100g"],
+        Decimal("0.65"),
+    )
+    visible_sku, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="visible-produce",
+        name="Visible Produce 1kg",
+        price_cents=600,
+    )
+    visible = ensure_group(session, "visible-produce", category="produce")
+    visible.source = "curated"
+    session.commit()
+    link_group(session, visible, visible_sku, confidence=Decimal("0.65"))
+
+    assert group_category_counts(session) == [{"category": "produce", "count": 1}]
+    page, total = list_groups_page(session, now=NOW)
+    assert total == 1
+    assert [item.slug for item in page] == ["visible-produce"]
+
+
+def test_catalogue_summary_counts_visible_comparable_offers(session):
+    high1, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="sum-1",
+        name="Summary Pasta 500g",
+        price_cents=200,
+    )
+    high2, _ = add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="sum-2",
+        name="Summary Pasta 500g",
+        price_cents=180,
+    )
+    low, _ = add_offer(
+        session,
+        retailer_id="iga",
+        external_sku="sum-3",
+        name="Summary Pasta 500g",
+        price_cents=250,
+    )
+    mismatched_unit, _ = add_offer(
+        session,
+        retailer_id="woolworths",
+        external_sku="sum-4",
+        name="Summary Pasta 500g",
+        price_cents=220,
+    )
+    group = ensure_group(session, "summary-pasta", name="Summary Pasta", category="pantry")
+    link_group(session, group, high1, confidence=Decimal("0.80"))
+    link_group(session, group, high2, confidence=Decimal("0.80"))
+    link_group(session, group, low, confidence=Decimal("0.65"))
+    link_group(
+        session,
+        group,
+        mismatched_unit,
+        confidence=Decimal("0.80"),
+        base_unit="kg",
+    )
+    _link_similar_group(
+        session,
+        "hidden-summary",
+        "other",
+        ["Hidden Summary One 100g", "Hidden Summary Two 100g"],
+        Decimal("0.65"),
+    )
+    assert catalogue_summary(session) == {
+        "listed_groups": 1,
+        "comparable_groups": 1,
+        "comparable_offers": 2,
+    }
+
+
+def test_product_search_ignores_category_path_and_orders_by_relevance(session):
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="a2-milk",
+        name="A2 Milk Full Cream 1L",
+        price_cents=350,
+        category_path="Dairy Eggs Fridge",
+    )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="exact-name",
+        name="Eggs",
+        price_cents=500,
+    )
+    add_offer(
+        session,
+        retailer_id="woolworths",
+        external_sku="eggs",
+        name="Buttermilk Pancake Shaker 500g",
+        price_cents=400,
+    )
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="prefix-eggs",
+        name="Eggs Free Range 12 Pack",
+        price_cents=600,
+    )
+    add_offer(
+        session,
+        retailer_id="woolworths",
+        external_sku="contains-eggs",
+        name="Free Range Eggs 12 Pack",
+        price_cents=650,
+    )
+    brand_sku, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="brand-eggs",
+        name="Farmhouse Omelette Mix",
+        price_cents=400,
+    )
+    brand_sku.brand = "Eggs Co"
+    session.commit()
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="size-eggs",
+        name="Farmhouse Pancake Mix",
+        size_text="Eggs 500g",
+        price_cents=450,
+    )
+
+    products, total = list_products(session, q="eggs", now=NOW, settings=Settings())
+    assert total == 6
+    assert [product.name for product in products] == [
+        "Eggs",
+        "Buttermilk Pancake Shaker 500g",
+        "Eggs Free Range 12 Pack",
+        "Free Range Eggs 12 Pack",
+        "Farmhouse Omelette Mix",
+        "Farmhouse Pancake Mix",
+    ]
+    assert "A2 Milk Full Cream 1L" not in {product.name for product in products}
+
+    page, page_total = list_products(
+        session, q="eggs", limit=2, now=NOW, settings=Settings()
+    )
+    assert page_total == total
+    assert [product.name for product in page] == [
+        "Eggs",
+        "Buttermilk Pancake Shaker 500g",
+    ]
+
+
+def test_group_search_orders_name_before_slug_terms_and_members(session):
+    entries = [
+        ("coffee-pods", "Coffee Pods", "Breakfast Blend Pods", None),
+        ("instant-coffee", "Instant Coffee", "Classic Roast 200g", None),
+        ("arabica-coffee", "Arabica Blend", "Whole Bean 1kg", None),
+        ("morning-brew", "Morning Brew", "Dark Roast 500g", ["coffee"]),
+        (
+            "breakfast-spread",
+            "Breakfast Spread",
+            "Coffee Flavoured Spread 200g",
+            ["breakfast-spread"],
+        ),
+    ]
+    for slug, name, member_name, search_terms in entries:
+        sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku=f"sku-{slug}",
+            name=member_name,
+            price_cents=500,
+        )
+        group = ensure_group(session, slug, name=name, category="pantry")
+        group.source = "curated"
+        if search_terms is not None:
+            group.search_terms = search_terms
+        session.commit()
+        link_group(session, group, sku)
+
+    groups, total = list_groups_page(session, q="coffee", now=NOW)
+    assert total == 5
+    assert [group.slug for group in groups] == [
+        "coffee-pods",
+        "instant-coffee",
+        "arabica-coffee",
+        "morning-brew",
+        "breakfast-spread",
+    ]

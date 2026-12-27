@@ -298,9 +298,16 @@ def test_groups_and_product_search_endpoints(seeded_client, session_factory):
     assert by_slug["truss-tomatoes"]["offer_count"] == 3
     assert by_slug["truss-tomatoes"]["fresh_offer_count"] == 2
     assert by_slug["truss-tomatoes"]["cheapest"]["retailer_id"] == "aldi"
+    # Static snapshot ignores time-based freshness: 3 tomatoes + 1 mango offer.
+    assert groups["summary"] == {
+        "listed_groups": 2,
+        "comparable_groups": 2,
+        "comparable_offers": 4,
+    }
 
     searched = seeded_client.get("/v1/groups", params={"q": "truss"}).json()
     assert [g["slug"] for g in searched["groups"]] == ["truss-tomatoes"]
+    assert searched["summary"] == groups["summary"]
 
     prices = seeded_client.get("/v1/groups/truss-tomatoes/prices").json()
     assert prices["group"]["slug"] == "truss-tomatoes"

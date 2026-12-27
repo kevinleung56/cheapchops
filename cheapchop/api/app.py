@@ -27,6 +27,7 @@ from cheapchop.catalogue.queries import (
     ProductPriceView,
     ProductSummary,
     SpecialView,
+    catalogue_summary,
     compare_items,
     get_group_prices,
     get_item_prices,
@@ -722,11 +723,15 @@ def create_app(
                 category_cache_key,
                 group_category_counts(session, q=q),
             )
+        summary = cache_get(("groups", "summary"))
+        if summary is None:
+            summary = cache_set(("groups", "summary"), catalogue_summary(session))
         payload = {
             "groups": [_group_json(g) for g in page],
             "count": len(page),
             "total": total,
             "categories": categories,
+            "summary": summary,
         }
         return cache_set(cache_key, payload)
 
