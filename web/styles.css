@@ -1347,6 +1347,54 @@ label {
   margin-top: 14px;
 }
 
+.unit-variants {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.unit-variants .rail-label {
+  margin: 0;
+  flex: 0 0 auto;
+}
+
+.unit-variant-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.unit-variant-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 5px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: #fffdf8;
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.unit-variant-chip:hover {
+  background: rgba(28, 26, 22, 0.06);
+}
+
+.unit-variant-chip.is-active,
+.unit-variant-chip[aria-pressed="true"] {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--paper-light);
+}
+
 .offers-head {
   display: flex;
   align-items: baseline;

@@ -388,6 +388,43 @@
     return nameIncludesSize(name, label) ? "" : label;
   }
 
+  // ── Unit-family variants ────────────────────────────────────────────────
+  function unitVariants(item) {
+    const raw = Array.isArray(item?.unit_variants) ? item.unit_variants : [];
+    return raw.filter(
+      (variant) =>
+        variant &&
+        typeof variant.slug === "string" &&
+        variant.slug.trim()
+    );
+  }
+
+  function unitVariantCount(item) {
+    return unitVariants(item).length;
+  }
+
+  function unitVariantLabel(variant) {
+    const unit = canonicalSizeUnit(variant?.default_unit || "each") || "each";
+    return `per ${unit}`;
+  }
+
+  function unitVariantSelectorMarkup(item, activeSlug) {
+    const variants = unitVariants(item);
+    if (variants.length < 2) return "";
+    return `<div class="unit-variants">
+      <span class="rail-label">Pack unit</span>
+      <div class="unit-variant-list" role="group" aria-label="Compare pack units">
+        ${variants
+          .map((variant) => {
+            const active = variant.slug === activeSlug;
+            const label = unitVariantLabel(variant);
+            return `<button type="button" class="unit-variant-chip ${active ? "is-active" : ""}" data-action="select-unit-variant" data-slug="${esc(variant.slug)}" aria-pressed="${active}" title="${esc(variant.name || label)}">${esc(label)}</button>`;
+          })
+          .join("")}
+      </div>
+    </div>`;
+  }
+
   // ── Storage and state ───────────────────────────────────────────────────
   const storage = {
     get(key) {
@@ -888,10 +925,41 @@
     };
   }
 
+  function findKnownUnitVariants(slug) {
+    const candidates = [
+      getItem(slug),
+      ...(Array.isArray(state.items) ? state.items : []),
+      ...state.dialogItems.values()
+    ];
+    for (const candidate of candidates) {
+      const variants = unitVariants(candidate);
+      if (variants.length > 1 && variants.some((variant) => variant.slug === slug)) {
+        return variants;
+      }
+    }
+    return [];
+  }
+
+  function mergeUnitVariantsFromPriceData(slug, data) {
+    const responseVariants = unitVariants(data?.group);
+    const variants = responseVariants.length > 1 ? responseVariants : findKnownUnitVariants(slug);
+    if (variants.length < 2) return;
+    const existing = getItem(slug);
+    if (existing) {
+      existing.unit_variants = variants;
+      return;
+    }
+    const group = data?.group;
+    if (group && group.slug === slug) {
+      state.dialogItems.set(slug, normalizeGroup({ ...group, unit_variants: variants }));
+    }
+  }
+
   function groupQueryString(offset = 0) {
     const params = new URLSearchParams({
       limit: String(state.groupPageSize),
-      offset: String(offset)
+      offset: String(offset),
+      collapse_units: "true"
     });
     if (state.query.trim()) params.set("q", state.query.trim());
     if (state.category && state.category !== "all") params.set("category", state.category);
@@ -1056,6 +1124,7 @@
     const promise = api(`/v1/groups/${encodeURIComponent(slug)}/prices`)
       .then((data) => {
         if (epoch !== state.cacheEpoch) return;
+        mergeUnitVariantsFromPriceData(slug, data);
         state.priceCache.set(slug, { status: "ready", data });
         state.pricePromises.delete(slug);
         afterPriceChange(slug);
@@ -1132,6 +1201,7 @@
     const mapped = Number(item.mapped_offer_count) || 0;
     const comparable = Number(item.offer_count ?? mapped) || 0;
     const similar = Number(item.similar_count) || 0;
+    const variantCount = unitVariantCount(item);
     const emoji = EMOJI[item.slug] || "🛒";
     const badge = comparable ? `${comparable} comparable` : similar ? `${similar} similar` : "No prices";
     const label = comparable
@@ -1151,7 +1221,7 @@
       </span>
       ${art}
       <span class="item-card__name">${esc(item.name)}</span>
-      <span class="item-card__unit">per ${esc(item.default_unit)} · ${item.source === "curated" ? "curated group" : "auto group"}</span>
+      <span class="item-card__unit">per ${esc(item.default_unit)} · ${variantCount > 1 ? `${variantCount} units` : item.source === "curated" ? "curated group" : "auto group"}</span>
       <span class="item-card__price" data-price-slug="${esc(item.slug)}">${priceSlotMarkup(item.slug, mapped)}</span>
     </button>`;
   }
@@ -1693,6 +1763,7 @@
 
     const watching = watchFor(slug);
     const watchButton = `<button type="button" class="btn btn-outline" data-action="watch-item" data-slug="${esc(slug)}" data-name="${esc(item.name)}">${watching ? `Watching ≤ ${money(watching.targetCents)}` : "Watch price"}</button>`;
+    const unitSelector = unitVariantSelectorMarkup(item, slug);
     const dialogImage =
       item.cheapest?.image_url ||
       (cached?.data?.offers || []).find((offer) => safeExternalUrl(offer.image_url))?.image_url ||
@@ -1712,6 +1783,7 @@
             : similar
               ? `${plural(similar, "similar product")} found, but confidence is too low to treat them as equivalent. They are listed for reference only.`
               : "This product group has no retailer offers yet."}</p>
+          ${unitSelector}
           <div class="item-sheet-actions">
             <button type="button" class="btn ${inList ? "btn-ink" : "btn-outline"}" data-action="toggle-list" data-slug="${esc(slug)}" aria-pressed="${inList}">${listToggleLabel(slug)}</button>
             ${watchButton}
@@ -1740,6 +1812,7 @@
         state.dialogItems.set(slug, normalizeGroup(group));
         state.priceCache.set(slug, { status: "ready", data });
         state.pricePromises.delete(slug);
+        mergeUnitVariantsFromPriceData(slug, data);
       } catch (error) {
         if (state.currentItemSlug !== slug) return;
         if (error instanceof AuthError) {
@@ -1765,6 +1838,22 @@
       const cached = state.priceCache.get(slug);
       if (!cached || cached.status === "idle") ensurePrice(slug);
     }
+  }
+
+  function selectUnitVariant(slug) {
+    if (!slug || slug === state.currentItemSlug) return;
+    state.variantFilters = {};
+    const hash = `#/item/${encodeURIComponent(slug)}`;
+    if (location.hash !== hash) {
+      try {
+        history.replaceState(history.state, "", hash);
+      } catch {
+        location.hash = hash;
+        return;
+      }
+    }
+    state.route = parseRoute();
+    openItemDialog(slug);
   }
 
   function historySparklineMarkup(points, baseUnit) {
@@ -3327,6 +3416,12 @@
         const hash = `#/product/${encodeURIComponent(publicId)}`;
         if (location.hash === hash) handleHashChange();
         else location.hash = hash;
+        break;
+      }
+      case "select-unit-variant": {
+        event.preventDefault();
+        const slug = actionEl.getAttribute("data-slug");
+        if (slug) selectUnitVariant(slug);
         break;
       }
       case "watch-item": {

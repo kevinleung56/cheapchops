@@ -333,6 +333,127 @@ def test_pwa_pack_size_fallback_wiring():
     assert "white-space: normal;" in styles
 
 
+def test_pwa_unit_family_selector_contract():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+
+    # Default catalogue requests collapse unit families into one representative card.
+    group_query = app_js.split("function groupQueryString", 1)[1].split("async function fetchGroupsPage", 1)[0]
+    assert 'collapse_units: "true"' in group_query
+    assert "/v1/groups?${groupQueryString" in app_js
+    assert "/v1/groups?${groupQueryString(0)}" in app_js
+
+    # Cards show a compact multi-unit cue without nesting buttons.
+    card = app_js.split("function itemCardMarkup", 1)[1].split("function heroMarkup", 1)[0]
+    assert "unitVariantCount(item)" in card
+    assert "variantCount > 1" in card
+    assert "${variantCount} units" in card
+    assert "<button" not in card.split("return `<button", 1)[1].split("</button>`", 1)[0]
+    assert 'class="item-card__unit"' in card
+
+    # Group sheet renders a unit selector near the header and keeps active slug via aria-pressed.
+    selector_js = app_js.split("function unitVariantSelectorMarkup", 1)[1].split("// ── Storage and state", 1)[0]
+    assert "unitVariants(item)" in selector_js
+    assert "variants.length < 2" in selector_js
+    assert 'return "";' in selector_js
+    assert 'data-action="select-unit-variant"' in selector_js
+    assert 'data-slug="${esc(variant.slug)}"' in selector_js
+    assert 'aria-pressed="${active}"' in selector_js
+    assert "unitVariantLabel(variant)" in selector_js
+    assert 'return `per ${unit}`;' in app_js
+
+    sheet = app_js.split("function renderItemDialogBody", 1)[1].split("async function openItemDialog", 1)[0]
+    assert "unitVariantSelectorMarkup(item, slug)" in sheet
+    assert "${unitSelector}" in sheet
+    assert "data-action=\"toggle-list\" data-slug=\"${esc(slug)}\"" in sheet
+    assert "data-action=\"watch-item\" data-slug=\"${esc(slug)}\"" in sheet
+
+    # Price responses and direct links merge unit_variants into dialog items.
+    assert "function mergeUnitVariantsFromPriceData" in app_js
+    ensure_price = app_js.split("function ensurePrice", 1)[1].split("let priceObserver", 1)[0]
+    assert "mergeUnitVariantsFromPriceData(slug, data)" in ensure_price
+    open_item = app_js.split("async function openItemDialog", 1)[1].split("function selectUnitVariant", 1)[0]
+    assert "mergeUnitVariantsFromPriceData(slug, data)" in open_item
+    assert "normalizeGroup(group)" in open_item
+
+    # Variant switches clear filters, replace the item hash (preserving return/back), and reuse openItemDialog.
+    select = app_js.split("function selectUnitVariant", 1)[1].split("function historySparklineMarkup", 1)[0]
+    assert "state.variantFilters = {}" in select
+    assert "history.replaceState" in select
+    assert "state.route = parseRoute()" in select
+    assert "#/item/${encodeURIComponent(slug)}" in select
+    assert "openItemDialog(slug)" in select
+    assert 'case "select-unit-variant"' in app_js
+    assert "selectUnitVariant(slug)" in app_js
+
+    for selector in [".unit-variants", ".unit-variant-list", ".unit-variant-chip", '[aria-pressed="true"]']:
+        assert selector in styles, selector
+
+
+def _unit_variant_helper_source(app_js: str) -> str:
+    start = app_js.index("// ── Pack size formatting")
+    end = app_js.index("// ── Storage and state", start)
+    return app_js[start:end]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is needed to run the JS unit-variant helpers")
+def test_pwa_unit_variant_helpers_labels_selector_and_fallback():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    helpers = _unit_variant_helper_source(app_js)
+    script = f"""
+const source = {json.dumps(helpers)};
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[ch]));
+const api = new Function("esc", source + "\\nreturn {{ unitVariants, unitVariantCount, unitVariantLabel, unitVariantSelectorMarkup }};");
+const helpers = api(esc);
+const family = {{
+  slug: "bread",
+  name: "Bread",
+  default_unit: "kg",
+  unit_variants: [
+    {{ slug: "bread", name: "Bread", default_unit: "kg", comparable_offer_count: 3, member_count: 4 }},
+    {{ slug: "bread-each", name: "Bread (each)", default_unit: "each", comparable_offer_count: 2, member_count: 2 }}
+  ]
+}};
+const result = {{
+  labels: [
+    helpers.unitVariantLabel({{ default_unit: "kg" }}),
+    helpers.unitVariantLabel({{ default_unit: "L" }}),
+    helpers.unitVariantLabel({{ default_unit: "l" }}),
+    helpers.unitVariantLabel({{ default_unit: "each" }}),
+    helpers.unitVariantLabel({{}})
+  ],
+  counts: [
+    helpers.unitVariantCount(family),
+    helpers.unitVariantCount({{}}),
+    helpers.unitVariantCount({{ unit_variants: [null, {{ slug: "" }}, {{ slug: "a" }}] }})
+  ],
+  selector: helpers.unitVariantSelectorMarkup(family, "bread-each"),
+  noVariants: helpers.unitVariantSelectorMarkup({{ slug: "x" }}, "x"),
+  singleVariant: helpers.unitVariantSelectorMarkup({{ unit_variants: [{{ slug: "a", default_unit: "kg" }}] }}, "a")
+}};
+process.stdout.write(JSON.stringify(result));
+"""
+    completed = subprocess.run(
+        ["node", "-e", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    result = json.loads(completed.stdout)
+    assert result["labels"] == ["per kg", "per L", "per L", "per each", "per each"]
+    assert result["counts"] == [2, 0, 1]
+    selector = result["selector"]
+    assert 'class="unit-variants"' in selector
+    assert 'class="unit-variant-chip " data-action="select-unit-variant" data-slug="bread" aria-pressed="false"' in selector
+    assert 'class="unit-variant-chip is-active" data-action="select-unit-variant" data-slug="bread-each" aria-pressed="true"' in selector
+    assert ">per kg</button>" in selector
+    assert ">per each</button>" in selector
+    assert 'title="Bread (each)"' in selector
+    assert selector.count('aria-pressed="true"') == 1
+    assert result["noVariants"] == ""
+    assert result["singleVariant"] == ""
+
+
 def test_resolve_web_dir_works_from_foreign_cwd(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     settings = Settings(raw_data_dir=tmp_path / "raw", config_dir=tmp_path / "config")
