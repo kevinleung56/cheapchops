@@ -126,6 +126,7 @@ def _build_coles_session(
             ),
             headless=bool(session.get("headless", False)),
             binary_location=session.get("binary_location"),
+            isolate=True,
         )
     return ColesSessionClient(
         settings=settings,

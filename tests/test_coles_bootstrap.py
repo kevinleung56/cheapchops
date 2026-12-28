@@ -501,3 +501,38 @@ def test_bootstrapper_wraps_unexpected_import_exception(monkeypatch):
 
     with pytest.raises(BootstrapError, match="seleniumbase import failed.*native dependency failed"):
         SeleniumBaseBootstrapper().bootstrap()
+
+
+@pytest.mark.skipif(
+    "fork" not in __import__("multiprocessing").get_all_start_methods(),
+    reason="isolated bootstrap needs fork",
+)
+def test_isolated_bootstrapper_returns_cookies_from_child(monkeypatch):
+    cdp = FakeCDP(cookies=[COLES_COOKIE, EVIL_COOKIE])
+    install_fake_sb(monkeypatch, pages=[REAL_PAGE], cdp=cdp)
+    bootstrapper = SeleniumBaseBootstrapper(timeout_seconds=5, isolate=True)
+
+    assert bootstrapper.bootstrap() == [COLES_COOKIE]
+
+
+@pytest.mark.skipif(
+    "fork" not in __import__("multiprocessing").get_all_start_methods(),
+    reason="isolated bootstrap needs fork",
+)
+def test_isolated_bootstrapper_kills_hung_browser_and_times_out(monkeypatch):
+    import time as real_time
+
+    install_fake_sb(monkeypatch, pages=[REAL_PAGE], cdp=FakeCDP(cookies=[COLES_COOKIE]))
+    monkeypatch.setattr(bootstrap_module, "LAUNCH_GRACE_SECONDS", 0)
+    monkeypatch.setattr(
+        SeleniumBaseBootstrapper,
+        "_run_browser",
+        lambda self, sb_class: real_time.sleep(30),
+    )
+    bootstrapper = SeleniumBaseBootstrapper(timeout_seconds=1, isolate=True)
+    started = real_time.monotonic()
+
+    with pytest.raises(BootstrapError, match="timed out"):
+        bootstrapper.bootstrap()
+
+    assert real_time.monotonic() - started < 5

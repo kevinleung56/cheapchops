@@ -50,6 +50,7 @@ def test_build_coles_session_enabled_and_bootstrap_switch(tmp_path, monkeypatch)
     assert isinstance(client.bootstrap, SeleniumBaseBootstrapper)
     assert client.bootstrap.timeout_seconds == 90
     assert client.bootstrap.headless is False
+    assert client.bootstrap.isolate is True
 
     no_bootstrap_entry = {
         "config": {"session": {"enabled": True, "bootstrap": False}},

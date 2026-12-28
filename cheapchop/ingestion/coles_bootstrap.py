@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import multiprocessing
+import os
+import signal
 import time
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -77,6 +80,34 @@ def normalise_browser_cookies(cookies: Iterable[Any]) -> list[dict[str, Any]]:
     return records
 
 
+LAUNCH_GRACE_SECONDS = 60
+ISOLATION_POLL_SECONDS = 0.2
+
+
+def _bootstrap_child(
+    connection: Any, options: dict[str, Any]
+) -> None:
+    """Run the browser in a separate process group so it can be killed."""
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    try:
+        bootstrapper = SeleniumBaseBootstrapper(**options, isolate=False)
+        cookies = bootstrapper._bootstrap_in_process()
+        connection.send(("ok", cookies))
+    except BaseException as exc:  # noqa: BLE001 - forwarded to the parent
+        try:
+            connection.send(("error", f"{type(exc).__name__}: {exc}"))
+        except Exception:
+            pass
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+
 class SeleniumBaseBootstrapper:
     def __init__(
         self,
@@ -85,13 +116,28 @@ class SeleniumBaseBootstrapper:
         timeout_seconds: int = 90,
         headless: bool = False,
         binary_location: str | None = None,
+        isolate: bool = False,
     ):
         self.homepage_url = homepage_url
         self.timeout_seconds = timeout_seconds
         self.headless = headless
         self.binary_location = binary_location
+        self.isolate = isolate
+
+    def _options(self) -> dict[str, Any]:
+        return {
+            "homepage_url": self.homepage_url,
+            "timeout_seconds": self.timeout_seconds,
+            "headless": self.headless,
+            "binary_location": self.binary_location,
+        }
 
     def bootstrap(self) -> list[dict[str, Any]]:
+        if self.isolate:
+            return self._bootstrap_isolated()
+        return self._bootstrap_in_process()
+
+    def _bootstrap_in_process(self) -> list[dict[str, Any]]:
         try:
             from seleniumbase import SB
         except Exception as exc:
@@ -103,6 +149,67 @@ class SeleniumBaseBootstrapper:
             raise
         except Exception as exc:
             raise BootstrapError(f"{type(exc).__name__}: {exc}") from exc
+
+    def _bootstrap_isolated(self) -> list[dict[str, Any]]:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            return self._bootstrap_in_process()
+        context = multiprocessing.get_context("fork")
+        parent_connection, child_connection = context.Pipe(duplex=False)
+        process = context.Process(
+            target=_bootstrap_child,
+            args=(child_connection, self._options()),
+            daemon=True,
+        )
+        process.start()
+        child_connection.close()
+        budget = max(1, self.timeout_seconds) + LAUNCH_GRACE_SECONDS
+        deadline = time.monotonic() + budget
+        result: tuple[str, Any] | None = None
+        timed_out = False
+        try:
+            while time.monotonic() < deadline:
+                if parent_connection.poll(ISOLATION_POLL_SECONDS):
+                    result = parent_connection.recv()
+                    break
+                if not process.is_alive():
+                    if parent_connection.poll(0):
+                        result = parent_connection.recv()
+                    break
+            else:
+                timed_out = True
+        finally:
+            try:
+                parent_connection.close()
+            except Exception:
+                pass
+            if process.is_alive():
+                self._terminate_process_group(process)
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+        if result is None:
+            if timed_out:
+                raise BootstrapError(
+                    f"browser bootstrap timed out after {budget}s"
+                )
+            raise BootstrapError(
+                f"browser bootstrap exited without a result (code {process.exitcode})"
+            )
+        status, payload = result
+        if status == "ok":
+            return payload
+        raise BootstrapError(str(payload))
+
+    @staticmethod
+    def _terminate_process_group(process: Any) -> None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.kill()
+            except Exception:
+                pass
 
     def _run_browser(self, sb_class: Any) -> list[dict[str, Any]]:
         sb_kwargs: dict[str, Any] = {
