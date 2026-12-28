@@ -7,8 +7,7 @@ sources:
     adapter: coles
     # Enabled for the adaptive scheduler: at most one request per due tick on
     # robots-allowed paths. Requests use the curl_cffi session below; a
-    # challenge page triggers at most one SeleniumBase browser bootstrap + retry
-    # per run, otherwise the run stops and starts the persisted cooldown
+    # challenge page stops the run and starts the persisted cooldown
     # (4h -> 12h -> 24h -> 48h). No login/paywall/CAPTCHA solving or /search/.
     # Live checks have both passed and been challenged intermittently.
     enabled: true
@@ -55,12 +54,15 @@ sources:
       enable_search: false
       search_queries: []
       store_context: network_default
-      # Browser-grade curl_cffi session with persisted cookies; the SeleniumBase
-      # UC bootstrap runs at most once per run and only after a challenge page.
+      # Browser-grade curl_cffi session with persisted cookies. The SeleniumBase
+      # UC bootstrap is disabled in production: on the AMD micro VM its browser
+      # launch stalls past the timeout, so a challenge fails safe as blocked and
+      # enters the persisted cooldown instead. The code path remains available
+      # via bootstrap: true (isolated and hard-timed) where a browser can start.
       session:
         enabled: true
         impersonate: chrome
-        bootstrap: true
+        bootstrap: false
         bootstrap_timeout_seconds: 90
     schedule:
       mode: adaptive

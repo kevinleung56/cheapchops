@@ -118,7 +118,7 @@ def _build_coles_session(
     bootstrap = None
     bootstrap_enabled = session.get("bootstrap")
     if bootstrap_enabled is None:
-        bootstrap_enabled = True
+        bootstrap_enabled = False
     if bootstrap_enabled:
         bootstrap = SeleniumBaseBootstrapper(
             timeout_seconds=_bootstrap_timeout_seconds(

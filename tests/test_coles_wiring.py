@@ -19,7 +19,7 @@ def test_checked_in_coles_config_enables_session():
     session = data["sources"]["coles"]["config"]["session"]
 
     assert session["enabled"] is True
-    assert session["bootstrap"] is True
+    assert session["bootstrap"] is False
     assert session["impersonate"] == "chrome"
     assert session["bootstrap_timeout_seconds"] == 90
 
@@ -84,7 +84,7 @@ def test_build_coles_session_enabled_and_bootstrap_switch(tmp_path, monkeypatch)
     assert options_client.bootstrap.binary_location == "/usr/bin/chromium"
 
 
-def test_build_coles_session_treats_explicit_null_bootstrap_as_default_true(tmp_path):
+def test_build_coles_session_treats_explicit_null_bootstrap_as_default_false(tmp_path):
     settings = Settings(config_dir=tmp_path, state_dir=tmp_path / "state")
     entry = {
         "config": {
@@ -99,8 +99,7 @@ def test_build_coles_session_treats_explicit_null_bootstrap_as_default_true(tmp_
     client = _build_coles_session(settings, entry)
 
     assert client is not None
-    assert isinstance(client.bootstrap, SeleniumBaseBootstrapper)
-    assert client.bootstrap.timeout_seconds == 12
+    assert client.bootstrap is None
 
 
 def test_build_coles_session_treats_explicit_null_timeout_as_default_90(tmp_path):
