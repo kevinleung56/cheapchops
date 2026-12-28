@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -73,6 +74,8 @@ class Fetched:
     request: FetchRequest
     response: RawResponse | None
     error: str | None
+    note: str | None = None
+    blocked_hint: bool = False
 
 
 @dataclass
@@ -146,6 +149,7 @@ class IngestionService:
         settings: Settings | None = None,
         blob_store: LocalBlobStore | None = None,
         http_client: httpx.Client | None = None,
+        session_clients: Mapping[str, Any] | None = None,
         sleep=time.sleep,
         clock: Callable[[], datetime] = utcnow,
     ):
@@ -153,6 +157,7 @@ class IngestionService:
         self.settings = settings or Settings()
         self.blob_store = blob_store or LocalBlobStore(self.settings.raw_data_dir)
         self.http_client = http_client
+        self.session_clients = dict(session_clients or {})
         self.sleep = sleep
         self.clock = clock
         self.adapters: dict[str, SourceAdapter] = {}
@@ -182,6 +187,17 @@ class IngestionService:
                     fetched_at=self.clock(),
                 ),
                 error=None,
+            )
+
+        if self.http_client is None and adapter.source_id in self.session_clients:
+            client = self.session_clients[adapter.source_id]
+            result = client.fetch(request)
+            return Fetched(
+                request=request,
+                response=result.response,
+                error=result.error,
+                note=result.note,
+                blocked_hint=result.blocked_hint,
             )
 
         headers = {
@@ -283,7 +299,10 @@ class IngestionService:
             outcome.error_text = _truncate("; ".join(exc.errors) or str(exc))
             outcome.parse_status = "partial" if raw_offers else "failed"
         except SourceBlockedError as exc:
-            outcome.error_text = _truncate(str(exc))
+            message = str(exc)
+            if fetched.note:
+                message = f"{message} ({fetched.note})"
+            outcome.error_text = _truncate(message)
             outcome.parse_status = "blocked"
             return outcome
         except ParseError as exc:
@@ -869,6 +888,11 @@ class IngestionService:
         max_requests = int(
             (self.source_configs.get(source_id) or {}).get("max_requests") or 1000
         )
+        session_client = (
+            self.session_clients.get(source_id) if self.http_client is None else None
+        )
+        if session_client is not None:
+            session_client.begin_run()
         seen_keys = {request.key for request in requests}
         seen_urls = {request.url for request in requests}
         index = 0
@@ -879,6 +903,9 @@ class IngestionService:
                 self.sleep(self.settings.fetch_min_delay_seconds)
             item = self._fetch_one(adapter, request)
             fetched.append(item)
+            if item.blocked_hint:
+                del requests[index:]
+                break
             if item.response is None or item.error is not None:
                 continue
             request_limit = int(
