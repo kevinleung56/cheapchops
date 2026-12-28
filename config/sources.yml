@@ -110,6 +110,9 @@ sources:
     schedule:
       mode: interval
       interval_minutes: 240
+      # Full runs are ~120 requests (~5 min); hold the claim longer than that
+      # so a slow tick cannot overlap another full ALDI run.
+      claim_lease_minutes: 20
       failure_backoff_minutes: [15, 30, 60, 120, 360]
       jitter_ratio: 0.1
   igashop:
