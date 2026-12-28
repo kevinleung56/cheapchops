@@ -14,12 +14,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md alembic.ini ./
+# Install third-party dependencies in their own cached layer so source/config
+# changes do not force a full wheel build on the small VM.
+RUN python -c "import subprocess, tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call(['pip', 'install', '--no-cache-dir', *deps])"
+
 COPY cheapchop ./cheapchop
 COPY migrations ./migrations
 COPY config ./config
 COPY web ./web
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir --no-deps .
 
 EXPOSE 8000
 
