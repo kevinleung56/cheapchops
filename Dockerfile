@@ -9,7 +9,7 @@ WORKDIR /app
 
 # Chromium + matching chromedriver + Xvfb for the Coles SeleniumBase bootstrap.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    chromium chromium-driver xvfb fonts-liberation ca-certificates \
+    chromium chromium-driver xvfb xauth x11-utils fonts-liberation ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md alembic.ini ./
