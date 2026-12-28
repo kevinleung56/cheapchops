@@ -8,8 +8,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Chromium + matching chromedriver + Xvfb for the Coles SeleniumBase bootstrap.
+# tk supplies libtk/libpython tkinter, needed by SeleniumBase's MouseInfo import.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    chromium chromium-driver xvfb xauth x11-utils fonts-liberation ca-certificates \
+    chromium chromium-driver xvfb xauth x11-utils tk fonts-liberation ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md alembic.ini ./
