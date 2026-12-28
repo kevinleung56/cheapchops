@@ -437,6 +437,7 @@ def create_app(
     app.state.session_factory = session_factory
     read_cache: dict[Any, tuple[float, Any]] = {}
     read_cache_lock = Lock()
+    scope_build_lock = Lock()
     cache_ttl_seconds = 30.0
 
     def cache_get(key: Any) -> Any:
@@ -469,13 +470,18 @@ def create_app(
         key = ("group_scope", needle, collapse_units)
         scope = cache_get(key)
         if scope is None:
-            if collapse_units:
-                built = build_group_scope(
-                    session, q=needle or None, collapse_units=True
-                )
-            else:
-                built = build_group_scope(session, q=needle or None)
-            scope = cache_set(key, built)
+            # Serialise cold scope builds so a cache expiry cannot trigger
+            # several identical full-catalogue queries at once.
+            with scope_build_lock:
+                scope = cache_get(key)
+                if scope is None:
+                    if collapse_units:
+                        built = build_group_scope(
+                            session, q=needle or None, collapse_units=True
+                        )
+                    else:
+                        built = build_group_scope(session, q=needle or None)
+                    scope = cache_set(key, built)
         return scope
 
     if settings.api_token:

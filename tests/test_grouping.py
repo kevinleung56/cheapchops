@@ -2538,3 +2538,60 @@ def test_round4_packaged_each_packs_do_not_create_unit_suffix_variants(session):
         ).all()
         assert {group.slug for group in groups} == expected_slugs, family
         assert {group.default_unit for group in groups} == {"kg", "each"}, family
+
+
+def test_full_rebuild_prunes_orphaned_inactive_auto_groups(session):
+    from decimal import Decimal as _Decimal
+
+    from sqlalchemy import select
+
+    from cheapchop.models import ProductGroup, ProductGroupMembership
+    from .helpers import add_offer, ensure_group
+
+    sku, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="prune-sku",
+        name="Prune Probe 500g",
+        price_cents=300,
+    )
+    orphan = ensure_group(session, "orphan-auto", name="Orphan Auto")
+    orphan.source = "auto"
+    orphan.active = False
+    merged = ensure_group(session, "merged-auto", name="Merged Auto")
+    merged.source = "auto"
+    merged.active = False
+    merged.attributes = {"merged_into": "somewhere"}
+    manual = ensure_group(session, "manual-auto", name="Manual Auto")
+    manual.source = "auto"
+    manual.active = False
+    curated = ensure_group(session, "curated-empty", name="Curated Empty")
+    curated.source = "curated"
+    curated.active = False
+    session.flush()
+    for group, source in ((orphan, "auto"), (merged, "auto"), (manual, "manual")):
+        session.add(
+            ProductGroupMembership(
+                group_id=group.id,
+                retailer_sku_id=sku.id,
+                base_quantity=_Decimal("1"),
+                base_unit="each",
+                confidence=_Decimal("0.8"),
+                source=source,
+                active=False,
+            )
+        )
+    session.commit()
+
+    rebuild_groups(session)
+    session.commit()
+
+    remaining = set(session.scalars(select(ProductGroup.slug)).all())
+    assert "orphan-auto" not in remaining
+    assert {"merged-auto", "manual-auto", "curated-empty"} <= remaining
+    orphan_memberships = session.scalars(
+        select(ProductGroupMembership).where(
+            ProductGroupMembership.group_id == orphan.id
+        )
+    ).all()
+    assert orphan_memberships == []

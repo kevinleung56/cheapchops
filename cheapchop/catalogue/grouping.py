@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from cheapchop.models import (
@@ -5043,7 +5043,46 @@ def rebuild_groups(
             group.active = wanted
             builder.summary.groups_updated += 1
     session.flush()
+    prune_inactive_auto_groups(session)
     return builder.summary
+
+
+def prune_inactive_auto_groups(session: Session) -> dict[str, int]:
+    """Remove orphaned auto groups left behind as products move between families.
+
+    Full rebuilds can turn thousands of one-off auto groups inactive. They are
+    never listed or searchable, but keeping them (and their inactive
+    memberships) bloats the group tables and slows every catalogue scan.
+    Curated groups, merged tombstones, and groups with active or manual/canonical
+    memberships are retained.
+    """
+    prune_condition = (
+        ProductGroup.active.is_(False),
+        ProductGroup.source == "auto",
+        ProductGroup.attributes["merged_into"].astext.is_(None),
+        ~select(ProductGroupMembership.id)
+        .where(
+            ProductGroupMembership.group_id == ProductGroup.id,
+            or_(
+                ProductGroupMembership.active.is_(True),
+                ProductGroupMembership.source.in_(("manual", "canonical")),
+            ),
+        )
+        .exists(),
+    )
+    inactive_ids = select(ProductGroup.id).where(*prune_condition)
+    membership_result = session.execute(
+        delete(ProductGroupMembership).where(
+            ProductGroupMembership.group_id.in_(inactive_ids),
+            ProductGroupMembership.active.is_(False),
+        )
+    )
+    group_result = session.execute(delete(ProductGroup).where(*prune_condition))
+    session.flush()
+    return {
+        "groups_removed": int(group_result.rowcount or 0),
+        "memberships_removed": int(membership_result.rowcount or 0),
+    }
 
 
 def _sku_by_public_id(session: Session, public_id: str) -> RetailerSku:

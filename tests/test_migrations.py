@@ -65,6 +65,11 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 "ix_retailer_skus_name_trgm",
                 "ix_retailer_skus_retailer_id_name",
                 "ix_source_schedules_next_attempt_at",
+                "ix_product_groups_active",
+                "ix_product_group_memberships_active_measured",
+                "ix_product_group_memberships_active_sku",
+                "ix_retailer_skus_active_id",
+                "ix_locations_default",
             } <= indexes
             schedule_columns = {
                 row[0]
