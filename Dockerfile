@@ -2,9 +2,15 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    CHEAPCHOP_RAW_DATA_DIR=/data/raw
+    CHEAPCHOP_RAW_DATA_DIR=/data/raw \
+    CHEAPCHOP_STATE_DIR=/data/state
 
 WORKDIR /app
+
+# Chromium + matching chromedriver + Xvfb for the Coles SeleniumBase bootstrap.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    chromium chromium-driver xvfb fonts-liberation ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md alembic.ini ./
 COPY cheapchop ./cheapchop

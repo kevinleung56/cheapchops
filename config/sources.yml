@@ -6,8 +6,10 @@ sources:
   coles:
     adapter: coles
     # Enabled for the adaptive scheduler: at most one request per due tick on
-    # robots-allowed paths. A challenge page stops the attempt and triggers a
-    # persisted cooldown (4h -> 12h -> 24h -> 48h); no challenge is bypassed.
+    # robots-allowed paths. Requests use the curl_cffi session below; a
+    # challenge page triggers at most one SeleniumBase browser bootstrap + retry
+    # per run, otherwise the run stops and starts the persisted cooldown
+    # (4h -> 12h -> 24h -> 48h). No login/paywall/CAPTCHA solving or /search/.
     # Live checks have both passed and been challenged intermittently.
     enabled: true
     # Full-catalogue browse pages were discovered from Coles' robots-allowed

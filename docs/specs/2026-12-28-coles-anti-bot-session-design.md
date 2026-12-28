@@ -128,7 +128,8 @@ Offline only:
 
 ## Risks / open items
 
-- **VM memory headroom:** Chrome during bootstrap could OOM the small AMD micro alongside Postgres/API. Measure in a live spike (`docker stats`); if needed, add host swap or tune flags/disable images during warm-up. This is an implementation gate.
+- **Measured VM facts (plan time, 2026-12-28):** the Oracle VM's root filesystem is 48 GB with 35 GB free; RAM is 951 MB; 2 GB of swap is present with 369 MB used; the existing `cheapchop-api` image is 334 MB. The larger image (Chromium/chromedriver/Xvfb + curl-cffi/SeleniumBase) and peak Chrome memory during a bootstrap still need a live `docker stats`/image-size check on the VM during the gated deployment step; no rebuild or deployment has been performed yet.
+- **VM memory headroom:** Chrome during bootstrap could OOM the small AMD micro alongside Postgres/API. Measure in a live spike (`docker stats`); if needed, tune flags/disable images during warm-up (swap is already present: 2 GB, 369 MB used at plan time). This is an implementation gate.
 - **Datacenter IP trust:** staying on the Oracle VM means no residential IP fallback. A browser-minted session may still be re-challenged or hard-blocked by Imperva; we will test during implementation, and if it fails, record `blocked` and revisit with the user rather than changing egress.
 - **Live smoke:** verification requires a single live Coles request from the VM after deployment (user approval needed before deploy; repo rule: do not deploy/touch production without checking).
 - **Cooldown state:** Coles is currently cooling down until 2026-12-28 21:24 AEDT; deployment/verification should happen after that or account for it.
