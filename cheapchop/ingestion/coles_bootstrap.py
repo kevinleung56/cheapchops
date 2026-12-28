@@ -5,7 +5,13 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from cheapchop.ingestion.challenges import looks_like_imperva_challenge
-from cheapchop.ingestion.coles_session import BootstrapError, COOKIE_RECORD_FIELDS, is_coles_cookie_domain
+from cheapchop.ingestion.coles_session import (
+    BootstrapError,
+    COOKIE_RECORD_FIELDS,
+    coerce_cookie_bool,
+    is_coles_cookie_domain,
+    normalise_cookie_expiry,
+)
 
 REAL_PAGE_MARKER = "__next_data__"
 INTERACTIVE_VERIFICATION_MARKERS = (
@@ -17,26 +23,55 @@ INTERACTIVE_VERIFICATION_MARKERS = (
 POLL_INTERVAL_SECONDS = 0.5
 
 
-def normalise_browser_cookies(cookies: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _cookie_field(cookie: Any, *names: str, default: Any = None) -> Any:
+    if isinstance(cookie, Mapping):
+        for name in names:
+            if name in cookie and cookie[name] is not None:
+                return cookie[name]
+        return default
+    for name in names:
+        if hasattr(cookie, name):
+            value = getattr(cookie, name)
+            if value is not None:
+                return value
+    return default
+
+
+def normalise_browser_cookies(cookies: Iterable[Any]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for cookie in cookies:
-        if not isinstance(cookie, Mapping):
+        if isinstance(cookie, Mapping):
+            source = cookie
+        elif hasattr(cookie, "name") and hasattr(cookie, "value") and hasattr(cookie, "domain"):
+            source = cookie
+        else:
             continue
-        if not all(isinstance(cookie.get(key), str) for key in ("name", "value", "domain")):
+        name = _cookie_field(source, "name")
+        value = _cookie_field(source, "value")
+        domain = _cookie_field(source, "domain")
+        if not all(isinstance(field, str) for field in (name, value, domain)):
             continue
-        if not is_coles_cookie_domain(cookie["domain"]):
+        if not is_coles_cookie_domain(domain):
             continue
-        expires = cookie.get("expires")
-        if expires is None:
-            expires = cookie.get("expiry")
+        path = _cookie_field(source, "path", default="/")
+        if not isinstance(path, str) or not path:
+            path = "/"
+        expiry_raw = _cookie_field(source, "expires", "expiry")
+        valid_expiry, expires = normalise_cookie_expiry(expiry_raw)
+        if not valid_expiry:
+            expires = None
+        if coerce_cookie_bool(_cookie_field(source, "session", default=False)):
+            expires = None
         record = {
-            "name": cookie["name"],
-            "value": cookie["value"],
-            "domain": cookie["domain"],
-            "path": cookie.get("path") or "/",
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": path,
             "expires": expires,
-            "secure": bool(cookie.get("secure", False)),
-            "httpOnly": bool(cookie.get("httpOnly", False)),
+            "secure": coerce_cookie_bool(_cookie_field(source, "secure", default=False)),
+            "httpOnly": coerce_cookie_bool(
+                _cookie_field(source, "httpOnly", "http_only", "httponly", default=False)
+            ),
         }
         records.append({field: record[field] for field in COOKIE_RECORD_FIELDS})
     return records
@@ -81,9 +116,8 @@ class SeleniumBaseBootstrapper:
         with sb_class(**sb_kwargs) as sb:
             sb.activate_cdp_mode(self.homepage_url)
             self._wait_for_homepage(sb)
-            raw_cookies = self._harvest_cookies(sb)
+            cookies = self._harvest_cookies(sb)
 
-        cookies = normalise_browser_cookies(raw_cookies)
         if not cookies:
             raise BootstrapError("no Coles cookies obtained from browser")
         return cookies
@@ -101,13 +135,14 @@ class SeleniumBaseBootstrapper:
                 raise BootstrapError("timed out waiting for Coles homepage")
             time.sleep(POLL_INTERVAL_SECONDS)
 
-    def _harvest_cookies(self, sb: Any) -> Any:
+    def _harvest_cookies(self, sb: Any) -> list[dict[str, Any]]:
         cdp = getattr(sb, "cdp", None)
         if cdp is not None and hasattr(cdp, "get_all_cookies"):
             try:
-                cookies = cdp.get_all_cookies()
+                cdp_cookies = cdp.get_all_cookies()
             except Exception:
-                cookies = None
-            if cookies:
-                return cookies
-        return sb.get_cookies()
+                cdp_cookies = None
+            records = normalise_browser_cookies(cdp_cookies or [])
+            if records:
+                return records
+        return normalise_browser_cookies(sb.get_cookies() or [])

@@ -94,6 +94,20 @@ def _load_sources(settings: Settings) -> dict[str, Any]:
     return data.get("sources") or {}
 
 
+def _bootstrap_timeout_seconds(value: Any) -> int:
+    if value is None:
+        return 90
+    if isinstance(value, bool):
+        raise ValueError("bootstrap_timeout_seconds must be a positive integer")
+    try:
+        timeout = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("bootstrap_timeout_seconds must be a positive integer") from exc
+    if timeout <= 0 or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError("bootstrap_timeout_seconds must be a positive integer")
+    return timeout
+
+
 def _build_coles_session(
     settings: Settings, entry: Mapping[str, Any]
 ) -> ColesSessionClient | None:
@@ -102,9 +116,14 @@ def _build_coles_session(
     if not session.get("enabled"):
         return None
     bootstrap = None
-    if session.get("bootstrap", True):
+    bootstrap_enabled = session.get("bootstrap")
+    if bootstrap_enabled is None:
+        bootstrap_enabled = True
+    if bootstrap_enabled:
         bootstrap = SeleniumBaseBootstrapper(
-            timeout_seconds=int(session.get("bootstrap_timeout_seconds", 90)),
+            timeout_seconds=_bootstrap_timeout_seconds(
+                session.get("bootstrap_timeout_seconds")
+            ),
             headless=bool(session.get("headless", False)),
             binary_location=session.get("binary_location"),
         )

@@ -207,6 +207,52 @@ def test_blocked_hint_stops_remaining_requests(session_factory, tmp_path):
         assert session.scalar(select(func.count()).select_from(RawDocument)) == 1
 
 
+def test_mid_run_block_stops_before_follow_up_requests(session_factory, tmp_path):
+    seed_default_location(session_factory)
+    req1 = FetchRequest(
+        key="specials", url="https://example.test/specials", kind="specials"
+    )
+    req2 = FetchRequest(
+        key="second", url="https://example.test/second", kind="specials"
+    )
+    follow_up = FetchRequest(
+        key="followup", url="https://example.test/followup", kind="specials"
+    )
+    adapter = FakeAdapter(
+        requests=[req1, req2],
+        blocked={"second"},
+        include_product_refresh=False,
+    )
+    adapter.follow_up_requests = (
+        lambda response, request: [follow_up] if request.key == "specials" else []
+    )
+    fake = FakeSessionClient(
+        results={
+            "second": SessionFetchResult(
+                response=make_raw_response(
+                    req2, status_code=403, body=b"<html>_Incapsula_Resource</html>"
+                ),
+                blocked_hint=True,
+                note="challenge not cleared: BootstrapError: chrome missing",
+            )
+        }
+    )
+    service = IngestionService(
+        session_factory,
+        settings=make_settings(tmp_path),
+        session_clients={"fake": fake},
+    )
+    service.register(adapter)
+
+    report = service.run_source("fake")
+
+    assert report.request_count == 2
+    assert report.blocked is True
+    assert fake.fetch_calls == 2
+    assert [request.key for request in fake.fetched_requests] == ["specials", "second"]
+    assert "followup" not in [request.key for request in fake.fetched_requests]
+
+
 def test_session_blocked_reaches_scheduler_cooldown(session_factory, tmp_path):
     clock = FakeClock()
     seed_default_location(session_factory)

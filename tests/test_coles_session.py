@@ -1,7 +1,14 @@
 import http.cookiejar
+import json
+import os
 import stat
+import tempfile
+import urllib.request
 from datetime import datetime, timezone
 
+import pytest
+
+from cheapchop.ingestion import coles_session as coles_session_module
 from cheapchop.ingestion.coles_session import (
     BootstrapError,
     ColesSessionClient,
@@ -111,6 +118,20 @@ def _client(tmp_path, session, *, bootstrap=None, settings=None, sleep=None):
 
 def _cookie_names(jar):
     return [cookie.name for cookie in jar]
+
+
+def _record(name="incap_ses_1", **overrides):
+    record = {
+        "name": name,
+        "value": "v",
+        "domain": ".coles.com.au",
+        "path": "/",
+        "expires": None,
+        "secure": True,
+        "httpOnly": True,
+    }
+    record.update(overrides)
+    return record
 
 
 def test_cookie_records_roundtrip_jar_helpers():
@@ -382,3 +403,257 @@ def test_coles_cookie_domain_matching():
     assert not is_coles_cookie_domain("evilcoles.com.au")
     assert not is_coles_cookie_domain("coles.com.au.evil.com")
     assert not is_coles_cookie_domain(None)
+
+
+@pytest.mark.parametrize("expires", [-1, 0, -123.5])
+def test_load_cookie_records_treats_non_positive_expiry_as_session(expires):
+    jar = http.cookiejar.CookieJar()
+    load_cookie_records_into_jar(jar, [_record(expires=expires)])
+
+    cookies = list(jar)
+    assert len(cookies) == 1
+    assert cookies[0].expires is None
+    assert cookies[0].discard is True
+
+
+@pytest.mark.parametrize("expires", [-1, 0, None])
+def test_session_cookie_survives_curl_cffi_jar_and_is_sent(expires):
+    from curl_cffi import requests as curl_requests
+
+    session = curl_requests.Session(impersonate="chrome")
+    load_cookie_records_into_jar(
+        session.cookies.jar,
+        [
+            _record(name="incap_ses_1", value="v", expires=expires),
+            _record(name="reese84", value="tok", expires=1893456000.0),
+        ],
+    )
+
+    assert "incap_ses_1" in [cookie.name for cookie in session.cookies.jar]
+    req = urllib.request.Request("https://www.coles.com.au/")
+    session.cookies.jar.add_cookie_header(req)
+    header = req.get_header("Cookie") or ""
+    assert "incap_ses_1=v" in header
+    assert "reese84=tok" in header
+
+    morsels = session.cookies.get_cookies_for_curl(
+        urllib.request.Request("https://www.coles.com.au/")
+    )
+    assert "incap_ses_1" in [morsel.name for morsel in morsels]
+    assert "incap_ses_1" in [cookie.name for cookie in session.cookies.jar]
+
+
+@pytest.mark.parametrize(
+    "bad_record",
+    [
+        _record(name="bad-path-list", path=["/"]),
+        _record(name="bad-path-dict", path={"/": True}),
+        _record(name="bad-expiry-str", expires="tomorrow"),
+        _record(name="bad-expiry-list", expires=[1893456000]),
+        _record(name="bad-expiry-bool", expires=True),
+        _record(name="bad-expiry-nan", expires=float("nan")),
+        _record(name="bad-expiry-inf", expires=float("inf")),
+    ],
+    ids=[
+        "path-list",
+        "path-dict",
+        "expiry-str",
+        "expiry-list",
+        "expiry-bool",
+        "expiry-nan",
+        "expiry-inf",
+    ],
+)
+def test_corrupt_cookie_records_are_skipped_and_valid_sibling_loads(tmp_path, bad_record):
+    valid = _record(name="reese84", value="tok", expires=1893456000.0)
+    path = tmp_path / "state" / "coles_cookies.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps([bad_record, valid]))
+
+    loaded = CookieStore(path).load()
+
+    assert [record["name"] for record in loaded] == ["reese84"]
+    jar = http.cookiejar.CookieJar()
+    load_cookie_records_into_jar(jar, [bad_record, valid])
+    load_cookie_records_into_jar(jar, loaded)
+    assert {cookie.name for cookie in jar} == {"reese84"}
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected_secure", "expected_http_only"),
+    [
+        ({"secure": "true", "httpOnly": "false"}, True, False),
+        ({"secure": "False", "httpOnly": "True"}, False, True),
+        ({"secure": 1, "httpOnly": "yes"}, True, True),
+        ({"secure": [], "httpOnly": [1]}, False, True),
+    ],
+    ids=["strings", "strings-mixed-case", "truthy-values", "containers"],
+)
+def test_corrupt_cookie_boolean_flags_are_coerced(
+    tmp_path, flags, expected_secure, expected_http_only
+):
+    record = _record(name="reese84", **flags)
+    path = tmp_path / "coles_cookies.json"
+    path.write_text(json.dumps([record]))
+
+    loaded = CookieStore(path).load()
+
+    assert len(loaded) == 1
+    assert loaded[0]["secure"] is expected_secure
+    assert loaded[0]["httpOnly"] is expected_http_only
+    jar = http.cookiejar.CookieJar()
+    load_cookie_records_into_jar(jar, [record])
+    assert [cookie.name for cookie in jar] == ["reese84"]
+
+
+@pytest.mark.parametrize("http_only", [True, False])
+def test_cookie_records_from_jar_reads_curl_cffi_http_only_rest(http_only):
+    from curl_cffi.requests.cookies import CurlMorsel
+
+    jar = http.cookiejar.CookieJar()
+    cookie = CurlMorsel(
+        name="incap_ses_1",
+        value="v",
+        hostname=".coles.com.au",
+        subdomains=True,
+        path="/",
+        secure=True,
+        expires=1893456000,
+        http_only=http_only,
+    ).to_cookiejar_cookie()
+    jar.set_cookie(cookie)
+
+    records = cookie_records_from_jar(jar)
+
+    assert records[0]["httpOnly"] is http_only
+
+
+def test_cookie_store_save_failure_does_not_abort_fetch(tmp_path):
+    class FailingStore:
+        def __init__(self):
+            self.save_calls = 0
+
+        def load(self):
+            return []
+
+        def save(self, cookies):
+            self.save_calls += 1
+            raise OSError("disk full")
+
+    session = FakeSession([FakeResponse(body=REAL_BODY)])
+    client = _client(tmp_path, session)
+    store = FailingStore()
+    client._cookie_store = store
+
+    result = client.fetch(_request())
+
+    assert store.save_calls == 1
+    assert result.response is not None
+    assert result.response.body == REAL_BODY
+    assert result.error is None
+
+
+def test_cookie_store_save_failure_does_not_abort_bootstrap_retry(tmp_path):
+    class FailingStore:
+        def load(self):
+            return []
+
+        def save(self, cookies):
+            raise OSError("disk full")
+
+    session = FakeSession([FakeResponse(body=CHALLENGE_BODY), FakeResponse(body=REAL_BODY)])
+    bootstrap = FakeBootstrapper()
+    client = _client(tmp_path, session, bootstrap=bootstrap)
+    client._cookie_store = FailingStore()
+
+    result = client.fetch(_request())
+
+    assert bootstrap.calls == 1
+    assert len(session.calls) == 2
+    assert result.response is not None
+    assert result.response.body == REAL_BODY
+    assert result.error is None
+
+
+def test_cookie_store_save_closes_fd_when_fdopen_fails(tmp_path, monkeypatch):
+    store = CookieStore(tmp_path / "state" / "coles_cookies.json")
+    real_mkstemp = tempfile.mkstemp
+    fds = []
+
+    def tracking_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        fds.append(fd)
+        return fd, name
+
+    def broken_fdopen(fd, *args, **kwargs):
+        raise RuntimeError("fdopen failed")
+
+    monkeypatch.setattr(coles_session_module.tempfile, "mkstemp", tracking_mkstemp)
+    monkeypatch.setattr(coles_session_module.os, "fdopen", broken_fdopen)
+
+    with pytest.raises(RuntimeError, match="fdopen failed"):
+        store.save([_record()])
+
+    assert len(fds) == 1
+    with pytest.raises(OSError):
+        os.fstat(fds[0])
+    assert list((tmp_path / "state").iterdir()) == []
+
+
+def test_imperva_429_incident_body_is_blocked_without_retry(tmp_path):
+    session = FakeSession([FakeResponse(status_code=429, body=CHALLENGE_BODY)])
+    sleeps = []
+    client = _client(
+        tmp_path,
+        session,
+        bootstrap=None,
+        settings=Settings(fetch_max_retries=2),
+        sleep=sleeps.append,
+    )
+
+    result = client.fetch(_request())
+
+    assert len(session.calls) == 1
+    assert sleeps == []
+    assert result.response is not None
+    assert result.response.status_code == 429
+    assert result.error is None
+    assert result.blocked_hint is True
+
+
+def test_request_exception_retries_with_sleep_then_succeeds(tmp_path):
+    session = FakeSession([FakeRequestError("boom"), FakeResponse(body=REAL_BODY)])
+    sleeps = []
+    client = _client(
+        tmp_path,
+        session,
+        settings=Settings(fetch_max_retries=1),
+        sleep=sleeps.append,
+    )
+
+    result = client.fetch(_request())
+
+    assert len(session.calls) == 2
+    assert sleeps == [0.5]
+    assert result.response is not None
+    assert result.response.body == REAL_BODY
+    assert result.error is None
+
+
+def test_request_exception_retries_exhausted_returns_error(tmp_path):
+    session = FakeSession([FakeRequestError("first"), FakeRequestError("second")])
+    sleeps = []
+    client = _client(
+        tmp_path,
+        session,
+        settings=Settings(fetch_max_retries=1),
+        sleep=sleeps.append,
+    )
+
+    result = client.fetch(_request())
+
+    assert len(session.calls) == 2
+    assert sleeps == [0.5]
+    assert result.response is None
+    assert result.error is not None
+    assert "second" in result.error

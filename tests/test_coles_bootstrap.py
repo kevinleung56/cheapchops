@@ -1,6 +1,7 @@
 import builtins
 import sys
 import types
+from dataclasses import dataclass
 
 import pytest
 
@@ -28,6 +29,25 @@ EVIL_COOKIE = {
     "secure": False,
     "httpOnly": False,
 }
+
+
+@dataclass
+class FakeCDPCookie:
+    """Shape of mycdp.network.Cookie returned by SeleniumBase CDP get_all_cookies."""
+
+    name: str
+    value: str
+    domain: str
+    path: str
+    size: int = 0
+    http_only: bool = False
+    secure: bool = False
+    session: bool = False
+    priority: str = "Medium"
+    source_scheme: str = "Unset"
+    source_port: int = 443
+    expires: float | None = None
+    same_site: str | None = None
 
 
 class FakeClock:
@@ -186,6 +206,128 @@ def test_normalise_browser_cookies_filters_domains_and_maps_fields():
         "secure": False,
         "httpOnly": False,
     }
+
+
+def test_normalise_browser_cookies_accepts_attribute_based_cdp_cookies():
+    cookie = FakeCDPCookie(
+        name="reese84",
+        value="token-value",
+        domain=".coles.com.au",
+        path="/",
+        size=30,
+        http_only=True,
+        secure=True,
+        session=False,
+        expires=1893456000.0,
+    )
+
+    result = normalise_browser_cookies([cookie, object()])
+
+    assert result == [
+        {
+            "name": "reese84",
+            "value": "token-value",
+            "domain": ".coles.com.au",
+            "path": "/",
+            "expires": 1893456000.0,
+            "secure": True,
+            "httpOnly": True,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "cookie",
+    [
+        {
+            "name": "incap_ses_1",
+            "value": "v",
+            "domain": ".coles.com.au",
+            "expires": -1,
+        },
+        {
+            "name": "incap_ses_1",
+            "value": "v",
+            "domain": ".coles.com.au",
+            "expires": 0,
+        },
+        FakeCDPCookie(
+            name="incap_ses_1",
+            value="v",
+            domain=".coles.com.au",
+            path="/",
+            expires=1893456000.0,
+            session=True,
+        ),
+        FakeCDPCookie(
+            name="incap_ses_1",
+            value="v",
+            domain=".coles.com.au",
+            path="/",
+            expires=-1.0,
+            session=False,
+        ),
+    ],
+    ids=["expires-minus-one", "expires-zero", "session-flag", "cdp-minus-one"],
+)
+def test_normalise_browser_cookies_converts_non_positive_or_session_expiry_to_none(cookie):
+    result = normalise_browser_cookies([cookie])
+
+    assert len(result) == 1
+    assert result[0]["expires"] is None
+
+
+def test_bootstrapper_harvests_attribute_based_cdp_cookies(monkeypatch):
+    install_fake_clock(monkeypatch)
+    cdp_cookie = FakeCDPCookie(
+        name="reese84",
+        value="token",
+        domain=".coles.com.au",
+        path="/",
+        http_only=True,
+        secure=True,
+        expires=1893456000.0,
+    )
+    cdp = FakeCDP(cookies=[cdp_cookie])
+    created = install_fake_sb(
+        monkeypatch,
+        pages=[REAL_PAGE],
+        cdp=cdp,
+        get_cookies_value=[],
+    )
+
+    cookies = SeleniumBaseBootstrapper(timeout_seconds=5).bootstrap()
+
+    assert cookies == [COLES_COOKIE]
+    assert cdp.calls == 1
+    assert created[0].get_cookies_calls == 0
+
+
+@pytest.mark.parametrize(
+    "cdp_cookies",
+    [
+        [object()],
+        [{"unexpected": "shape"}],
+        [EVIL_COOKIE],
+    ],
+    ids=["unknown-object", "unrecognised-dict", "foreign-domain-only"],
+)
+def test_bootstrapper_falls_back_to_get_cookies_when_cdp_normalises_to_nothing(
+    monkeypatch, cdp_cookies
+):
+    install_fake_clock(monkeypatch)
+    cdp = FakeCDP(cookies=cdp_cookies)
+    created = install_fake_sb(
+        monkeypatch,
+        pages=[REAL_PAGE],
+        cdp=cdp,
+        get_cookies_value=[COLES_COOKIE],
+    )
+
+    assert SeleniumBaseBootstrapper(timeout_seconds=5).bootstrap() == [COLES_COOKIE]
+    assert cdp.calls == 1
+    assert created[0].get_cookies_calls == 1
+    assert created[0].closed is True
 
 
 def test_bootstrapper_missing_seleniumbase_raises_bootstrap_error(monkeypatch):

@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from cheapchop.cli import _build_coles_session, _build_service
@@ -80,6 +81,61 @@ def test_build_coles_session_enabled_and_bootstrap_switch(tmp_path, monkeypatch)
     assert options_client.bootstrap.timeout_seconds == 12
     assert options_client.bootstrap.headless is True
     assert options_client.bootstrap.binary_location == "/usr/bin/chromium"
+
+
+def test_build_coles_session_treats_explicit_null_bootstrap_as_default_true(tmp_path):
+    settings = Settings(config_dir=tmp_path, state_dir=tmp_path / "state")
+    entry = {
+        "config": {
+            "session": {
+                "enabled": True,
+                "bootstrap": None,
+                "bootstrap_timeout_seconds": 12,
+            }
+        }
+    }
+
+    client = _build_coles_session(settings, entry)
+
+    assert client is not None
+    assert isinstance(client.bootstrap, SeleniumBaseBootstrapper)
+    assert client.bootstrap.timeout_seconds == 12
+
+
+def test_build_coles_session_treats_explicit_null_timeout_as_default_90(tmp_path):
+    settings = Settings(config_dir=tmp_path, state_dir=tmp_path / "state")
+    entry = {
+        "config": {
+            "session": {
+                "enabled": True,
+                "bootstrap": True,
+                "bootstrap_timeout_seconds": None,
+            }
+        }
+    }
+
+    client = _build_coles_session(settings, entry)
+
+    assert client is not None
+    assert isinstance(client.bootstrap, SeleniumBaseBootstrapper)
+    assert client.bootstrap.timeout_seconds == 90
+
+
+@pytest.mark.parametrize("timeout", [0, -5, "ninety", True, 12.5])
+def test_build_coles_session_rejects_invalid_bootstrap_timeout(tmp_path, timeout):
+    settings = Settings(config_dir=tmp_path, state_dir=tmp_path / "state")
+    entry = {
+        "config": {
+            "session": {
+                "enabled": True,
+                "bootstrap": True,
+                "bootstrap_timeout_seconds": timeout,
+            }
+        }
+    }
+
+    with pytest.raises(ValueError, match="bootstrap_timeout_seconds"):
+        _build_coles_session(settings, entry)
 
 
 def _write_sources(settings: Settings, session_enabled: bool) -> None:

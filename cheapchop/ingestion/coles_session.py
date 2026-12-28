@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import logging
+import math
 import os
 import tempfile
 import time
@@ -17,9 +19,46 @@ from cheapchop.ingestion.schemas import FetchRequest
 from cheapchop.settings import Settings
 from cheapchop.timeutil import utcnow
 
+logger = logging.getLogger(__name__)
+
 COLES_COOKIE_FILENAME = "coles_cookies.json"
 COOKIE_RECORD_FIELDS = ("name", "value", "domain", "path", "expires", "secure", "httpOnly")
 COLES_DOMAIN = "coles.com.au"
+
+
+def coerce_cookie_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip().lower()
+        if stripped in ("true", "1", "yes"):
+            return True
+        if stripped in ("false", "0", "no", ""):
+            return False
+        return bool(stripped)
+    return bool(value)
+
+
+def normalise_cookie_expiry(value: Any) -> tuple[bool, float | None]:
+    """Validate a cookie expiry and convert session/non-positive values to None.
+
+    Returns (is_valid, expires). Non-numeric/non-finite values are invalid;
+    numeric values <= 0 (including CDP's -1 for session cookies) become None
+    so the cookie survives cookie-jar expiry sweeps.
+    """
+    if value is None:
+        return True, None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False, None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return False, None
+    if not math.isfinite(number):
+        return False, None
+    if number <= 0:
+        return True, None
+    return True, number
 
 
 def is_coles_cookie_domain(domain: str | None) -> bool:
@@ -30,18 +69,28 @@ def is_coles_cookie_domain(domain: str | None) -> bool:
 
 
 def _project_record(cookie: Mapping[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(cookie, Mapping):
+        return None
     if not all(isinstance(cookie.get(key), str) for key in ("name", "value", "domain")):
         return None
     if not is_coles_cookie_domain(cookie["domain"]):
+        return None
+    path = cookie.get("path")
+    if path is None or path == "":
+        path = "/"
+    elif not isinstance(path, str):
+        return None
+    valid_expiry, expires = normalise_cookie_expiry(cookie.get("expires"))
+    if not valid_expiry:
         return None
     return {
         "name": cookie["name"],
         "value": cookie["value"],
         "domain": cookie["domain"],
-        "path": cookie.get("path") or "/",
-        "expires": cookie.get("expires"),
-        "secure": bool(cookie.get("secure", False)),
-        "httpOnly": bool(cookie.get("httpOnly", False)),
+        "path": path,
+        "expires": expires,
+        "secure": coerce_cookie_bool(cookie.get("secure", False)),
+        "httpOnly": coerce_cookie_bool(cookie.get("httpOnly", False)),
     }
 
 
@@ -71,8 +120,13 @@ class CookieStore:
         os.chmod(self.path.parent, 0o700)
         fd, tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.")
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            try:
+                os.fchmod(fd, 0o600)
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
                 json.dump(records, handle)
             os.replace(tmp_name, self.path)
         except BaseException:
@@ -86,7 +140,9 @@ class CookieStore:
 def _cookie_http_only(cookie: Any) -> bool:
     rest = getattr(cookie, "_rest", None)
     if isinstance(rest, dict):
-        return bool(rest.get("HttpOnly") or rest.get("httponly"))
+        for key in ("HttpOnly", "httponly", "http_only"):
+            if key in rest and coerce_cookie_bool(rest[key]):
+                return True
     checker = getattr(cookie, "has_nonstandard_attr", None)
     if callable(checker):
         try:
@@ -130,27 +186,33 @@ def load_cookie_records_into_jar(
                 expires = float(expires)
             except (TypeError, ValueError):
                 expires = None
+            else:
+                if not math.isfinite(expires) or expires <= 0:
+                    expires = None
         rest = {"HttpOnly": True} if record["httpOnly"] else {}
-        cookie = http.cookiejar.Cookie(
-            version=0,
-            name=record["name"],
-            value=record["value"],
-            port=None,
-            port_specified=False,
-            domain=domain,
-            domain_specified=domain.startswith("."),
-            domain_initial_dot=domain.startswith("."),
-            path=record["path"],
-            path_specified=bool(record["path"]),
-            secure=record["secure"],
-            expires=expires,
-            discard=expires is None,
-            comment=None,
-            comment_url=None,
-            rest=rest,
-            rfc2109=False,
-        )
-        jar.set_cookie(cookie)
+        try:
+            cookie = http.cookiejar.Cookie(
+                version=0,
+                name=record["name"],
+                value=record["value"],
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=domain.startswith("."),
+                domain_initial_dot=domain.startswith("."),
+                path=record["path"],
+                path_specified=bool(record["path"]),
+                secure=record["secure"],
+                expires=expires,
+                discard=expires is None,
+                comment=None,
+                comment_url=None,
+                rest=rest,
+                rfc2109=False,
+            )
+            jar.set_cookie(cookie)
+        except (TypeError, ValueError, AttributeError):
+            continue
 
 
 class BootstrapError(Exception):
@@ -213,7 +275,12 @@ class ColesSessionClient:
         return session, jar
 
     def _save_jar(self, jar: Any) -> None:
-        self._cookie_store.save(cookie_records_from_jar(jar))
+        try:
+            self._cookie_store.save(cookie_records_from_jar(jar))
+        except OSError as exc:
+            logger.warning(
+                "Could not persist Coles cookie state: %s", type(exc).__name__
+            )
 
     def _headers(self, request: FetchRequest) -> dict[str, str]:
         return {"Accept-Language": "en-AU,en;q=0.9", **request.headers}
@@ -263,10 +330,6 @@ class ColesSessionClient:
             if response.status_code >= 400:
                 return SessionFetchResult(response=raw, error=f"HTTP {response.status_code}")
             return SessionFetchResult(response=raw)
-
-        if last_raw is not None:
-            return SessionFetchResult(response=last_raw, error=last_error or "request failed")
-        return SessionFetchResult(response=None, error=last_error or "request failed")
 
     def _handle_challenge(
         self,
