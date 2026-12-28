@@ -10,6 +10,7 @@ from cheapchop.catalogue.queries import (
     build_group_scope,
     catalogue_summary,
     compare_items,
+    get_group_prices,
     get_item_prices,
     group_category_counts,
     list_groups_page,
@@ -1034,3 +1035,48 @@ def test_group_search_similar_only_unit_family_remains_findable_when_collapsed(s
     assert groups[0].slug == "toilet-paper"
     assert groups[0].comparable is False
     assert groups[0].unit_variants[0]["slug"] == "toilet-paper"
+
+
+def test_source_health_window_uses_retailer_even_when_source_id_differs(session):
+    from datetime import datetime, timezone
+
+    from cheapchop.models import SourceHealth
+
+    from .helpers import ensure_retailer
+
+    now = datetime(2026, 12, 26, 2, 0, tzinfo=timezone.utc)
+    ensure_retailer(session, "iga")
+    session.add(
+        SourceHealth(
+            source_id="igashop",
+            retailer_id="iga",
+            last_status="succeeded",
+            last_attempt_at=now,
+            last_success_at=now,
+            stale_after_minutes=1080,
+        )
+    )
+    checked = now - timedelta(hours=20)
+    sku, _ = add_offer(
+        session,
+        retailer_id="iga",
+        external_sku="iga-window",
+        name="Milk 2L",
+        price_cents=320,
+        observed_at=checked,
+        last_checked_at=checked,
+    )
+    group = ensure_group(session, "milk", name="Milk", category="dairy")
+    group.source = "curated"
+    session.commit()
+    link_group(session, group, sku, confidence=Decimal("1.0"))
+
+    result = get_group_prices(
+        session, "milk", settings=Settings(), now=now
+    )
+    assert result is not None
+    offer = next(o for o in result.offers if o.public_id == "iga_iga-window")
+    # 20h old: stale under IGA's configured 18h window, even though the
+    # global fallback window is 30h and the source id is "igashop".
+    assert offer.freshness == "stale"
+    assert offer.is_comparable is False

@@ -16,10 +16,11 @@ sources:
     # /browse category tree (22 top-level aisles, 33,498 products, 48/page).
     # Page counts measured 2026-12-26 and refreshed daily from /browse index;
     # the adaptive scheduler refreshes each page on browse_refresh_minutes and
-    # prioritises /on-special + mapped SKUs. A 21-day source freshness window
-    # covers the crawl; catalogue-tier offers older than 7 days stay visible
-    # with provenance but are excluded from cheapest comparisons.
-    stale_after_minutes: 30240
+    # prioritises /on-special + mapped SKUs. Coles pacing stays at one request
+    # per hour, so a full 709-page sweep takes ~50-60 days; the 7-day freshness
+    # window matches the catalogue comparison cap (older offers are still
+    # returned with provenance but are stale and excluded from comparisons).
+    stale_after_minutes: 10080
     config:
       base_url: https://www.coles.com.au
       browse_scope: coles:browse:all
@@ -85,7 +86,9 @@ sources:
   aldi:
     adapter: aldi
     enabled: true
-    stale_after_minutes: 2160
+    # Full runs take ~4.5 minutes (120 requests); 4-hour interval and 8-hour
+    # stale window keep prices within ~4h while leaving room for one retry.
+    stale_after_minutes: 480
     config:
       base_url: https://www.aldi.com.au
       category_paths:
@@ -104,7 +107,7 @@ sources:
       store_context: catalogue
     schedule:
       mode: interval
-      interval_minutes: 720
+      interval_minutes: 240
       failure_backoff_minutes: [15, 30, 60, 120, 360]
       jitter_ratio: 0.1
   igashop:
@@ -113,7 +116,10 @@ sources:
     # Store-specific IGA Shop Online feed pinned to Locali by Romeo's IGA,
     # 388 George St, Sydney 2000 (retailerStoreId 82212). Public storefront API
     # is robots-allowed on www.igashop.com.au; ~9,971 items at 100/page = 100 pages.
-    stale_after_minutes: 5760
+    # Sweeping 100 pages at one request per 5-minute cron tick takes ~8.3h;
+    # 12-hour refresh keeps every offer <=~12h old and the 18h window tolerates
+    # one missed tick/failure retry.
+    stale_after_minutes: 1080
     config:
       base_url: https://www.igashop.com.au
       api_prefix: /api/storefront
@@ -129,11 +135,14 @@ sources:
       mode: adaptive
       discovery_interval_minutes: 720
       product_refresh_after_minutes: 1440
-      browse_refresh_minutes: 4320
+      browse_refresh_minutes: 720
       browse_backfill_spacing_minutes: 1
-      min_spacing_minutes: 10
+      # Allow the next 5-minute cron tick after a ~15s request (spacing is
+      # measured from request completion); effective cadence stays 5 minutes.
+      min_spacing_minutes: 4
       withdraw_after_missing_sweeps: 2
-      sweep_max_age_minutes: 28800
+      # A 100-page sweep takes ~8.3h; abort/restart a stalled sweep after 3d.
+      sweep_max_age_minutes: 4320
       cooldown_minutes: [240, 720, 1440, 2880]
       failure_backoff_minutes: [15, 30, 60, 120, 360]
       jitter_ratio: 0.1

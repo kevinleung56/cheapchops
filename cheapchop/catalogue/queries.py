@@ -275,11 +275,25 @@ def _item_view(item: CanonicalItem, mapped_offer_count: int = 0) -> ItemView:
     )
 
 
-def _health_windows(session: Session) -> dict[tuple[str, str], int | None]:
+def _health_windows(session: Session) -> dict[str, int]:
+    """Latest configured source freshness window keyed by retailer.
+
+    Offers carry a retailer, not a source id, and source ids can differ from
+    retailer ids (e.g. ``igashop`` -> ``iga``). Ignore null windows (manual)
+    and keep the widest automated window when a retailer has multiple rows.
+    """
     rows = session.execute(
-        select(SourceHealth.source_id, SourceHealth.retailer_id, SourceHealth.stale_after_minutes)
+        select(SourceHealth.retailer_id, SourceHealth.stale_after_minutes)
     ).all()
-    return {(row[0], row[1]): row[2] for row in rows}
+    windows: dict[str, int] = {}
+    for retailer_id, stale_after_minutes in rows:
+        if stale_after_minutes is None:
+            continue
+        value = int(stale_after_minutes)
+        current = windows.get(retailer_id)
+        if current is None or value > current:
+            windows[retailer_id] = value
+    return windows
 
 
 def _freshness_for(
@@ -291,7 +305,7 @@ def _freshness_for(
     valid_until: date | None,
     now: datetime,
     retailer_id: str,
-    health: dict[tuple[str, str], int | None],
+    health: dict[str, int],
     settings: Settings,
     tracked: bool = False,
     today: date | None = None,
@@ -301,7 +315,7 @@ def _freshness_for(
     elif tracked:
         window = settings.stale_after_minutes
     else:
-        window = health.get((retailer_id, retailer_id))
+        window = health.get(retailer_id)
         if window is None:
             window = settings.stale_after_minutes
     return compute_freshness(
@@ -628,7 +642,7 @@ def _product_current_price(
     *,
     now: datetime,
     settings: Settings,
-    health: dict[tuple[str, str], int | None],
+    health: dict[str, int],
     tracked: bool = False,
 ) -> ProductPriceView | None:
     location = session.scalars(
@@ -1324,7 +1338,7 @@ def _offer_from_group_row(
     *,
     settings: Settings,
     now: datetime,
-    health: dict[tuple[str, str], int | None],
+    health: dict[str, int],
     tracked: bool = False,
     today: date | None = None,
 ) -> OfferView:

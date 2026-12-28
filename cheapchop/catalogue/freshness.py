@@ -39,7 +39,7 @@ def compute_freshness(
     - unavailable stock / missing offer -> unavailable
     - valid_until before today in Sydney -> expired
     - manual offers age from observed_at (or explicit valid_until), never import time
-    - automated offers age from last_checked_at using the source window (36 h default)
+    - automated offers age from last_checked_at using the source window (30 h default)
     """
     tz = _zone(timezone_name)
     now = _aware(now)
