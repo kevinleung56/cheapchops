@@ -104,6 +104,15 @@ def test_challenge_page_raises_source_blocked():
         adapter.parse(_response("challenge.html", request, request.url), request)
 
 
+def test_coles_parser_raises_blocked_for_imperva_check_page():
+    adapter = ColesAdapter()
+    request = FetchRequest(key="browse:/browse/fruit-vegetables", url=f"{BASE}/browse/fruit-vegetables", kind="browse")
+    body = b'<html><head><script src="/_Incapsula_Resource"></script></head><body></body></html>'
+    response = RawResponse(request=request, url=request.url, status_code=200, content_type="text/html", body=body, fetched_at=FETCHED)
+    with pytest.raises(SourceBlockedError):
+        adapter.parse(response, request)
+
+
 def test_blocked_coles_run_is_reported_failed(session_factory, tmp_path):
     seed_path = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
     with session_factory() as session:

@@ -15,6 +15,7 @@ from cheapchop.ingestion.adapters.base import (
     SourceAdapter,
     SourceBlockedError,
 )
+from cheapchop.ingestion.challenges import looks_like_imperva_challenge
 from cheapchop.ingestion.packsize import parse_pack_size
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
 
@@ -47,7 +48,7 @@ def _extract_next_data(text: str) -> dict[str, Any]:
             "bot-check",
             "unusual traffic",
         )
-        if any(marker in lowered for marker in challenge_markers):
+        if any(marker in lowered for marker in challenge_markers) or looks_like_imperva_challenge(text):
             raise SourceBlockedError("Coles bot-check/challenge page (no product data)")
         raise ParseError("Coles page missing __NEXT_DATA__ (unexpected page shape)")
     try:
