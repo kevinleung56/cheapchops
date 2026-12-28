@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import os
 import tempfile
-from collections.abc import Iterable, Mapping
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
+
+from cheapchop.ingestion.adapters.base import RawResponse
+from cheapchop.ingestion.challenges import looks_like_imperva_challenge
+from cheapchop.ingestion.schemas import FetchRequest
+from cheapchop.settings import Settings
+from cheapchop.timeutil import utcnow
 
 COLES_COOKIE_FILENAME = "coles_cookies.json"
 COOKIE_RECORD_FIELDS = ("name", "value", "domain", "path", "expires", "secure", "httpOnly")
@@ -71,3 +81,238 @@ class CookieStore:
             except FileNotFoundError:
                 pass
             raise
+
+
+def _cookie_http_only(cookie: Any) -> bool:
+    rest = getattr(cookie, "_rest", None)
+    if isinstance(rest, dict):
+        return bool(rest.get("HttpOnly") or rest.get("httponly"))
+    checker = getattr(cookie, "has_nonstandard_attr", None)
+    if callable(checker):
+        try:
+            return bool(checker("HttpOnly"))
+        except Exception:
+            return False
+    return False
+
+
+def cookie_records_from_jar(jar: http.cookiejar.CookieJar) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for cookie in jar:
+        records.append(
+            {
+                "name": cookie.name,
+                "value": cookie.value,
+                "domain": cookie.domain,
+                "path": cookie.path or "/",
+                "expires": cookie.expires,
+                "secure": bool(cookie.secure),
+                "httpOnly": _cookie_http_only(cookie),
+            }
+        )
+    return records
+
+
+def load_cookie_records_into_jar(
+    jar: http.cookiejar.CookieJar,
+    records: Iterable[Mapping[str, Any]],
+) -> None:
+    for raw in records:
+        if not isinstance(raw, Mapping):
+            continue
+        record = _project_record(raw)
+        if record is None:
+            continue
+        domain = record["domain"]
+        expires = record["expires"]
+        if expires is not None:
+            try:
+                expires = float(expires)
+            except (TypeError, ValueError):
+                expires = None
+        rest = {"HttpOnly": True} if record["httpOnly"] else {}
+        cookie = http.cookiejar.Cookie(
+            version=0,
+            name=record["name"],
+            value=record["value"],
+            port=None,
+            port_specified=False,
+            domain=domain,
+            domain_specified=domain.startswith("."),
+            domain_initial_dot=domain.startswith("."),
+            path=record["path"],
+            path_specified=bool(record["path"]),
+            secure=record["secure"],
+            expires=expires,
+            discard=expires is None,
+            comment=None,
+            comment_url=None,
+            rest=rest,
+            rfc2109=False,
+        )
+        jar.set_cookie(cookie)
+
+
+class BootstrapError(Exception):
+    """The browser bootstrap failed to clear an Imperva challenge."""
+
+
+class SessionBootstrapper(Protocol):
+    def bootstrap(self) -> list[dict[str, Any]]: ...
+
+
+@dataclass
+class SessionFetchResult:
+    response: RawResponse | None
+    error: str | None = None
+    note: str | None = None
+    blocked_hint: bool = False
+
+
+class ColesSessionClient:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        state_path: Path,
+        impersonate: str = "chrome",
+        bootstrap: SessionBootstrapper | None = None,
+        session_factory: Callable[[], Any] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], datetime] = utcnow,
+    ):
+        self.settings = settings
+        self.state_path = state_path
+        self.impersonate = impersonate
+        self.bootstrap = bootstrap
+        self.session_factory = session_factory
+        self.sleep = sleep
+        self.clock = clock
+        self._cookie_store = CookieStore(state_path)
+        self._session: Any = None
+        self._cookies_loaded = False
+        self._bootstraps_this_run = 0
+
+    def begin_run(self) -> None:
+        self._bootstraps_this_run = 0
+
+    def _default_session_factory(self) -> Any:
+        from curl_cffi import requests as curl_requests
+
+        return curl_requests.Session(impersonate=self.impersonate)
+
+    def _get_session_and_jar(self) -> tuple[Any, Any]:
+        if self._session is None:
+            factory = self.session_factory or self._default_session_factory
+            self._session = factory()
+        session = self._session
+        jar = getattr(session.cookies, "jar", session.cookies)
+        if not self._cookies_loaded:
+            load_cookie_records_into_jar(jar, self._cookie_store.load())
+            self._cookies_loaded = True
+        return session, jar
+
+    def _save_jar(self, jar: Any) -> None:
+        self._cookie_store.save(cookie_records_from_jar(jar))
+
+    def _headers(self, request: FetchRequest) -> dict[str, str]:
+        return {"Accept-Language": "en-AU,en;q=0.9", **request.headers}
+
+    def _raw_response(self, request: FetchRequest, response: Any) -> RawResponse:
+        return RawResponse(
+            request=request,
+            url=str(response.url),
+            status_code=response.status_code,
+            content_type=response.headers.get("content-type"),
+            body=response.content,
+            fetched_at=self.clock(),
+        )
+
+    def fetch(self, request: FetchRequest) -> SessionFetchResult:
+        session, jar = self._get_session_and_jar()
+        headers = self._headers(request)
+        max_retries = max(0, self.settings.fetch_max_retries)
+        last_error: str | None = None
+        last_raw: RawResponse | None = None
+
+        for attempt in range(max_retries + 1):
+            try:
+                response = session.get(
+                    request.url,
+                    headers=headers,
+                    timeout=self.settings.fetch_timeout_seconds,
+                )
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                last_raw = None
+                if attempt < max_retries:
+                    self.sleep(min(5.0, 0.5 * (2**attempt)))
+                    continue
+                return SessionFetchResult(response=None, error=last_error)
+            self._save_jar(jar)
+            raw = self._raw_response(request, response)
+            if looks_like_imperva_challenge(response.content):
+                return self._handle_challenge(session, jar, request, raw)
+            if response.status_code >= 500 or response.status_code == 429:
+                last_error = f"HTTP {response.status_code}"
+                last_raw = raw
+                if attempt < max_retries:
+                    self.sleep(min(5.0, 0.5 * (2**attempt)))
+                    continue
+                return SessionFetchResult(response=last_raw, error=last_error)
+            if response.status_code >= 400:
+                return SessionFetchResult(response=raw, error=f"HTTP {response.status_code}")
+            return SessionFetchResult(response=raw)
+
+        if last_raw is not None:
+            return SessionFetchResult(response=last_raw, error=last_error or "request failed")
+        return SessionFetchResult(response=None, error=last_error or "request failed")
+
+    def _handle_challenge(
+        self,
+        session: Any,
+        jar: Any,
+        request: FetchRequest,
+        challenge: RawResponse,
+    ) -> SessionFetchResult:
+        if self.bootstrap is None:
+            return SessionFetchResult(response=challenge, error=None, blocked_hint=True, note=None)
+        if self._bootstraps_this_run >= 1:
+            return SessionFetchResult(
+                response=challenge,
+                error=None,
+                blocked_hint=True,
+                note="browser bootstrap already attempted this run",
+            )
+        self._bootstraps_this_run += 1
+        try:
+            cookies = self.bootstrap.bootstrap()
+        except Exception as exc:
+            note = f"challenge not cleared: {type(exc).__name__}: {exc}"
+            return SessionFetchResult(
+                response=challenge,
+                error=None,
+                blocked_hint=True,
+                note=note[:300],
+            )
+        load_cookie_records_into_jar(jar, cookies or [])
+        self._save_jar(jar)
+        try:
+            response = session.get(
+                request.url,
+                headers=self._headers(request),
+                timeout=self.settings.fetch_timeout_seconds,
+            )
+        except Exception as exc:
+            return SessionFetchResult(response=None, error=f"{type(exc).__name__}: {exc}")
+        self._save_jar(jar)
+        retry_raw = self._raw_response(request, response)
+        if looks_like_imperva_challenge(response.content):
+            return SessionFetchResult(
+                response=retry_raw,
+                error=None,
+                blocked_hint=True,
+                note="challenge persisted after browser bootstrap",
+            )
+        error = f"HTTP {response.status_code}" if response.status_code >= 400 else None
+        return SessionFetchResult(response=retry_raw, error=error)
