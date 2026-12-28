@@ -11,6 +11,7 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://cheapchop:cheapchop@localhost:5432/cheapchop"
     raw_data_dir: Path = Path("data/raw")
+    state_dir: Path = Path("data/state")
     config_dir: Path = Path("config")
     web_dir: Path = Path("web")
     schedule_timezone: str = "Australia/Sydney"

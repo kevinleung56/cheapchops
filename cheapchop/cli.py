@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime
 from decimal import Decimal
@@ -36,6 +37,8 @@ from cheapchop.catalogue.seed import load_seed
 from cheapchop.catalogue.recipes import load_recipes_seed
 from cheapchop.db import create_db_engine, create_session_factory
 from cheapchop.ingestion.blob import LocalBlobStore
+from cheapchop.ingestion.coles_bootstrap import SeleniumBaseBootstrapper
+from cheapchop.ingestion.coles_session import COLES_COOKIE_FILENAME, ColesSessionClient
 from cheapchop.ingestion.runner import IngestionService, RunReport
 from cheapchop.maintenance import run_maintenance
 from cheapchop.ingestion.scheduler import IngestionScheduler, SchedulePolicy, TickResult
@@ -91,6 +94,28 @@ def _load_sources(settings: Settings) -> dict[str, Any]:
     return data.get("sources") or {}
 
 
+def _build_coles_session(
+    settings: Settings, entry: Mapping[str, Any]
+) -> ColesSessionClient | None:
+    config = entry.get("config") or {}
+    session = config.get("session") or {}
+    if not session.get("enabled"):
+        return None
+    bootstrap = None
+    if session.get("bootstrap", True):
+        bootstrap = SeleniumBaseBootstrapper(
+            timeout_seconds=int(session.get("bootstrap_timeout_seconds", 90)),
+            headless=bool(session.get("headless", False)),
+            binary_location=session.get("binary_location"),
+        )
+    return ColesSessionClient(
+        settings=settings,
+        state_path=settings.state_dir / COLES_COOKIE_FILENAME,
+        impersonate=str(session.get("impersonate") or "chrome"),
+        bootstrap=bootstrap,
+    )
+
+
 def _build_service(settings: Settings, session_factory) -> IngestionService:
     service = IngestionService(session_factory, settings=settings)
     service.register(ManualAdapter(settings.manual_prices_path))
@@ -106,6 +131,10 @@ def _build_service(settings: Settings, session_factory) -> IngestionService:
         if entry.get("stale_after_minutes") is not None:
             adapter.stale_after_minutes = int(entry["stale_after_minutes"])
         service.register(adapter, config=entry.get("config") or {})
+        if source_id == "coles":
+            client = _build_coles_session(settings, entry)
+            if client is not None:
+                service.session_clients["coles"] = client
     return service
 
 

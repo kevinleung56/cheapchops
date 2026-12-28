@@ -1,6 +1,7 @@
 .env
 .venv/
 data/raw/
+data/state/
 .superpowers/
 __pycache__/
 *.pyc

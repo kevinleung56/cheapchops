@@ -52,6 +52,13 @@ sources:
       enable_search: false
       search_queries: []
       store_context: network_default
+      # Browser-grade curl_cffi session with persisted cookies; the SeleniumBase
+      # UC bootstrap runs at most once per run and only after a challenge page.
+      session:
+        enabled: true
+        impersonate: chrome
+        bootstrap: true
+        bootstrap_timeout_seconds: 90
     schedule:
       mode: adaptive
       discovery_interval_minutes: 720
