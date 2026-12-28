@@ -59,7 +59,7 @@ class SeleniumBaseBootstrapper:
     def bootstrap(self) -> list[dict[str, Any]]:
         try:
             from seleniumbase import SB
-        except ImportError as exc:
+        except Exception as exc:
             raise BootstrapError(f"seleniumbase import failed: {exc}") from exc
 
         try:
