@@ -2595,3 +2595,241 @@ def test_full_rebuild_prunes_orphaned_inactive_auto_groups(session):
         )
     ).all()
     assert orphan_memberships == []
+
+
+def test_pet_products_never_join_grocery_groups():
+    cases = [
+        (
+            "Adult 1+ Years Dry Cat Food Chicken & Rabbit Flavour",
+            "Pet > Cat & Kitten > Dry Cat Food",
+            400,
+            "g",
+        ),
+        (
+            "Beef Basted Rawhide Chews Beef Dog Treats",
+            "Pet > Dog & Puppy > Dog Treats & Milk",
+            200,
+            "g",
+        ),
+        (
+            "Chicken & Rice Dog Food 2kg",
+            "Pantry > Dog Food",
+            2,
+            "kg",
+        ),
+    ]
+    for name, path, qty, unit in cases:
+        assert semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        ) is None, name
+
+
+def test_non_food_aisles_never_produce_comparable_grocery_families():
+    cases = [
+        (
+            "Age Perfect Cell Renewal Day Revitalising Cream",
+            "Health & Beauty > Skin Care > Face Moisturiser",
+            50,
+            "mL",
+            "cream",
+        ),
+        (
+            "Electric Scented Oil Refill Sheer Vanilla Embrace",
+            "Cleaning & Laundry > Air Fresheners & Home Fragrance > Plug Ins & Refills",
+            24,
+            "mL",
+            "cooking-oil",
+        ),
+        (
+            "Aerosol-free Automatic Spray Refill Apple Blossom & Fresh Cotton",
+            "Cleaning & Laundry > Air Fresheners & Home Fragrance > Automatic Dispensers & Refills",
+            175,
+            "g",
+            "apples",
+        ),
+        (
+            "4.8% Bourbon & Cola Can 375ml (6 Pack)",
+            "Liquorland > Premixed Drinks > Bourbon Premix",
+            6,
+            "each",
+            "soft-drink",
+        ),
+    ]
+    for name, path, qty, unit, forbidden_slug in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assertive = spec is None or (
+            spec.category == "other"
+            and spec.confidence < Decimal("0.75")
+            and spec.slug != forbidden_slug
+        )
+        assert assertive, (name, spec)
+
+
+def test_non_food_titles_in_grocery_aisles_do_not_become_comparable_food_groups():
+    cases = [
+        (
+            "Certified Organic Rose Hip Oil",
+            "Grocery > Health Foods > Healthy Cooking",
+            50,
+            "mL",
+            "cooking-oil",
+        ),
+        (
+            "Revitalising Night Cream",
+            "Other",
+            50,
+            "mL",
+            "cream",
+        ),
+    ]
+    for name, path, qty, unit, forbidden_slug in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assertive = spec is None or (
+            spec.category == "other"
+            and spec.confidence < Decimal("0.75")
+            and spec.slug != forbidden_slug
+        )
+        assert assertive, (name, spec)
+
+
+def test_explicit_food_families_in_health_aisles_remain_comparable():
+    cases = [
+        (
+            "Protein Bars & Balls Chocolate",
+            "Grocery > Health and Beauty > Sports and Diet Nutrition > Protein Bars",
+            200,
+            "g",
+            "protein-bars",
+        ),
+        (
+            "Tea Bags 50 Pack",
+            "Health & Beauty > Tea",
+            1,
+            "each",
+            "tea-bags",
+        ),
+        (
+            "Perform Mixed Berry 175g",
+            "Health & Beauty > Sports Nutrition",
+            175,
+            "g",
+            "sports-nutrition",
+        ),
+    ]
+    for name, path, qty, unit, expected_slug in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec)
+        assert spec.category == "pantry", (name, spec)
+        assert spec.confidence >= Decimal("0.75"), (name, spec)
+
+
+def test_low_confidence_other_family_cannot_merge_into_food_group(session):
+    from sqlalchemy import select
+
+    from cheapchop.models import ProductGroup, ProductGroupMembership, RetailerSku
+
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="cream-food",
+        name="Thickened Cream 300mL",
+        price_cents=329,
+        pack_quantity=300,
+        pack_unit="mL",
+        category_path="Dairy, Eggs & Fridge > Cream & Custard > Cream",
+    )
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="cream-nonfood",
+        name="Shaving Cream 300mL",
+        price_cents=800,
+        pack_quantity=300,
+        pack_unit="mL",
+        category_path="Health & Beauty > Skin Care > Cream",
+    )
+    rebuild_groups(session)
+    session.commit()
+
+    group = session.scalars(select(ProductGroup).where(ProductGroup.slug == "cream")).one()
+    assert group.category == "dairy"
+    members = session.scalars(
+        select(ProductGroupMembership).where(
+            ProductGroupMembership.group_id == group.id,
+            ProductGroupMembership.active.is_(True),
+        )
+    ).all()
+    assert len(members) == 1
+    nonfood = session.scalars(
+        select(RetailerSku).where(RetailerSku.external_sku == "cream-nonfood")
+    ).one()
+    assert all(m.retailer_sku_id != nonfood.id for m in members)
+
+
+def test_prepared_rice_and_pasta_dishes_do_not_join_ingredient_families():
+    cases = [
+        (
+            "Thai Red Chicken Curry & Rice",
+            "Dairy, Eggs & Fridge > Ready To Eat Meals > Asian Meals",
+            350,
+            "g",
+            "ready-meals",
+        ),
+        (
+            "Frozen Super Protein Satay Chicken With Quinoa, Chickpea & Wild Rice Mix Wellness Bowl",
+            "Frozen > Frozen Meals > Convenience Meals",
+            350,
+            "g",
+            "ready-meals",
+        ),
+        (
+            "La Zuppa Chicken & Veg with Rice",
+            "Grocery > Pantry > Soups > Packet and Instant Soup",
+            500,
+            "g",
+            "soup",
+        ),
+        (
+            "Tuna & Pasta Sicilian Style",
+            "Pantry > Canned Food, Soups & Noodles > Fish & Seafood",
+            425,
+            "g",
+            "canned-seafood",
+        ),
+        (
+            "Pasta Fresca & Gnocchi 00 Multipurpose Flour",
+            "Pantry > Baking > Flour",
+            1,
+            "kg",
+            "flour",
+        ),
+    ]
+    for name, path, qty, unit, expected_slug in cases:
+        spec = semantic_spec(
+            name=name,
+            category_path=path,
+            pack_quantity=qty,
+            pack_unit=unit,
+        )
+        assert spec is not None, name
+        assert spec.slug == expected_slug, (name, spec)
+        assert spec.confidence >= Decimal("0.75"), (name, spec)

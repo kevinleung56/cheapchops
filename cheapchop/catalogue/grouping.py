@@ -1452,20 +1452,141 @@ _PRODUCE_BLOCKED_TYPES = frozenset(
 _NON_FOOD_LEAF_HINTS = (
     "health and beauty",
     "household",
+    "cleaning",
+    "laundry",
     "clothing",
     "stationery",
     "kitchen",
     "home improvement",
+    "home and garden",
+    "homewares",
     "automotive",
     "garden",
     "pets",
     "baby",
     "toys",
     "skincare",
+    "skin care",
     "hair care",
     "oral care",
+    "dental care",
     "cosmetics",
+    "makeup",
+    "make up",
+    "fragrance",
+    "personal care",
+    "personal-care",
+    "shaving",
+    "shower and bath",
+    "sun protection",
+    "deodorant",
+    "liquorland",
 )
+
+_PET_PATH_RE = re.compile(r"\bpets?\b")
+_PET_TITLE_RE = re.compile(
+    r"\b(?:pet food|pet treats?|dog food|cat food|dog treats?|cat treats?|"
+    r"kitten|puppy|dog chews?|cat litter|dog biscuits?|cat biscuits?|"
+    r"pet milk|dog milk|cat milk|dog roll|cat roll|dog mince|cat mince|"
+    r"dog accessories?|cat accessories?)\b",
+    re.IGNORECASE,
+)
+
+# Explicit food families that retailers occasionally shelve under a
+# health/supplement aisle. These remain comparable despite the mapped aisle.
+_FOOD_AISLE_EXCEPTION_LEAVES = (
+    "protein bar",
+    "snack bar",
+    "cereal bar",
+    "breakfast cereal",
+    "sports nutrition",
+    "protein powder",
+    "muesli",
+    "tea",
+    "coffee",
+)
+
+_NON_FOOD_TITLE_WORDS = frozenset(
+    {
+        "shampoo",
+        "conditioner",
+        "deodorant",
+        "antiperspirant",
+        "moisturiser",
+        "moisturizer",
+        "cleanser",
+        "sunscreen",
+        "sunblock",
+        "serum",
+        "lotion",
+        "mascara",
+        "lipstick",
+        "foundation",
+        "concealer",
+        "makeup",
+        "perfume",
+        "cologne",
+        "detergent",
+        "bleach",
+        "sanitiser",
+        "sanitizer",
+        "disinfectant",
+    }
+)
+_NON_FOOD_TITLE_PHRASES = (
+    "face cream",
+    "hand cream",
+    "body cream",
+    "night cream",
+    "day cream",
+    "eye cream",
+    "moisturising cream",
+    "moisturizing cream",
+    "anti age",
+    "anti-age",
+    "shaving cream",
+    "sun cream",
+    "face wash",
+    "hand wash",
+    "body wash",
+    "hair oil",
+    "rose hip oil",
+    "rosehip oil",
+    "essential oil",
+    "massage oil",
+    "body oil",
+    "baby oil",
+    "scented oil",
+    "cuticle oil",
+    "air freshener",
+    "room spray",
+    "fabric spray",
+    "bar soap",
+    "hand soap",
+    "body lotion",
+    "hand lotion",
+)
+
+
+def _normalize_category_path(category_path: str | None) -> str:
+    lowered = (category_path or "").lower().replace("&", " and ")
+    return re.sub(r"\s+", " ", lowered).strip()
+
+
+def _is_non_food_path(path_lower: str) -> bool:
+    return any(hint in path_lower for hint in _NON_FOOD_LEAF_HINTS)
+
+
+def _is_food_aisle_exception(leaf: str) -> bool:
+    normalized = re.sub(r"\s+", " ", leaf.strip())
+    return normalized.startswith(_FOOD_AISLE_EXCEPTION_LEAVES)
+
+
+def _is_non_food_title(raw_name: str) -> bool:
+    lowered = (raw_name or "").lower().replace("-", " ")
+    if any(phrase in lowered for phrase in _NON_FOOD_TITLE_PHRASES):
+        return True
+    return bool(set(_tokens(lowered)) & _NON_FOOD_TITLE_WORDS)
 
 _NAME_MEASURE_BLOCKED_HINTS = _NON_FOOD_LEAF_HINTS + (
     "household",
@@ -1555,13 +1676,18 @@ def _leaf_text(category_path: str | None) -> str:
     return parts[-1].lower() if parts else ""
 
 
-def _infer_category(category_path: str | None, tokens: set[str]) -> str:
+def _infer_category(
+    category_path: str | None,
+    tokens: set[str],
+    *,
+    non_food_path: bool = False,
+) -> str:
     from_path = _category_from_path(category_path)
     if from_path:
         return from_path
     if category_path:
-        lowered = category_path.lower()
-        if any(k in lowered for k in _NON_FOOD_LEAF_HINTS):
+        lowered = _normalize_category_path(category_path)
+        if non_food_path:
             return "other"
         if any(
             k in lowered
@@ -1777,6 +1903,17 @@ def semantic_spec(
     raw_tokens = set(_tokens(working))
     tokens = _tokens(working)
 
+    leaf = _leaf_text(category_path)
+    path_lower = _normalize_category_path(category_path)
+    if _PET_PATH_RE.search(path_lower) or _PET_TITLE_RE.search(raw_name):
+        return None
+    raw_non_food_path = _is_non_food_path(path_lower)
+    food_aisle_exception = raw_non_food_path and _is_food_aisle_exception(leaf)
+    non_food_path = raw_non_food_path and not food_aisle_exception
+    hard_non_food_path = non_food_path
+    if not raw_non_food_path and _is_non_food_title(raw_name):
+        return None
+
     brand_tokens = _tokens(brand or "")
     removable_brand_tokens = tuple(
         token for token in brand_tokens if token not in _TYPE_WORD_SET
@@ -1784,9 +1921,11 @@ def semantic_spec(
     if removable_brand_tokens:
         tokens, _ = _remove_phrase_tokens(tokens, removable_brand_tokens)
 
-    leaf = _leaf_text(category_path)
-    path_lower = (category_path or "").lower()
-    category = _infer_category(category_path, set(tokens) | set(_tokens(raw_name)))
+    category = _infer_category(
+        category_path,
+        set(tokens) | set(_tokens(raw_name)),
+        non_food_path=non_food_path,
+    )
     title_food_cue = bool(set(tokens) & _FOOD_MEASURE_TITLE_TOKENS)
     name_measure_allowed = (category != "other" or title_food_cue) and not (
         any(hint in path_lower for hint in _NAME_MEASURE_BLOCKED_HINTS)
@@ -1874,6 +2013,8 @@ def semantic_spec(
             family_category
             or _FAMILY_CATEGORY_OVERRIDES.get(_slugify(slug), category)
         )
+        if hard_non_food_path:
+            family_cat = "other"
         variants: dict[str, Any] = {}
         slug_parts = set(_slugify(slug).split("-"))
 
@@ -1919,6 +2060,8 @@ def semantic_spec(
         conf = confidence if confidence is not None else (
             AUTO_CONFIDENCE if family_cat != "other" else LOW_CONFIDENCE
         )
+        if hard_non_food_path:
+            conf = LOW_CONFIDENCE
         display_name = display
         search_bits = [
             display_name,
@@ -1954,7 +2097,6 @@ def semantic_spec(
             variant=variants,
         )
 
-    non_food_path = any(key in path_lower for key in _NON_FOOD_LEAF_HINTS)
     snack_flavor_tokens = {
         token for token in tokens if token in _FLAVOR_NON_TYPE_WORDS
     }
@@ -2698,21 +2840,72 @@ def semantic_spec(
     if not non_food_path:
         ready_meal_leaf = any(
             key in leaf for key in ("ready", "frozen meal", "ready meal")
+        ) or any(
+            key in path_lower
+            for key in (
+                "ready to eat",
+                "ready meal",
+                "frozen meal",
+                "convenience meal",
+                "chilled meal",
+            )
         )
         prepared_pasta = (
             ready_meal_leaf
             or "soup" in tokens
-            or any(key in leaf for key in ("sauce", "dressing", "salad", "canned", "meal"))
+            or "canned" in path_lower
+            or "herbs and spices" in path_lower
+            or "seasoning" in path_lower
+            or any(
+                key in leaf
+                for key in (
+                    "sauce",
+                    "dressing",
+                    "salad",
+                    "meal",
+                    "soup",
+                    "convenience",
+                    "herb",
+                    "spice",
+                    "seasoning",
+                )
+            )
             or any(
                 word in tokens
-                for word in ("sauce", "salad", "tomato", "canned", "baked")
+                for word in (
+                    "sauce",
+                    "salad",
+                    "tomato",
+                    "canned",
+                    "baked",
+                    "curry",
+                    "meal",
+                    "bowl",
+                    "stew",
+                    "casserole",
+                    "seasoning",
+                    "seasoned",
+                )
             )
         )
-        if not prepared_pasta and (
-            type_tokens in _PASTA_TYPES
-            or any(word in tokens for word in _PASTA_TYPES)
-        ):
+        pasta_type = type_tokens in _PASTA_TYPES or (
+            type_tokens is None and any(word in tokens for word in _PASTA_TYPES)
+        )
+        if pasta_type and not prepared_pasta:
             return finish("pasta", "Pasta", family_category="pantry")
+        if pasta_type and prepared_pasta:
+            if "soup" in tokens or "soup" in leaf:
+                return finish("soup", "Soup", family_category="pantry")
+            if "canned" in path_lower or "tinned" in path_lower:
+                if any(
+                    word in tokens
+                    for word in ("tuna", "salmon", "fish", "seafood", "sardine", "sardines", "mackerel")
+                ):
+                    return finish("canned-seafood", "Canned Seafood", family_category="pantry")
+            elif ready_meal_leaf or any(
+                word in tokens for word in ("curry", "meal", "bowl", "stew", "casserole")
+            ):
+                return finish("ready-meals", "Ready Meals", family_category="pantry")
         if (
             "noodle" in tokens
             or "noodles" in tokens
@@ -3231,7 +3424,45 @@ def semantic_spec(
 
         # 6b) Chilled desserts, malted drinks and soft drinks before
         # chocolate/milk flavors.
-        if type_tokens == "rice" and not any(
+        prepared_rice = (
+            "canned" in path_lower
+            or any(
+                key in path_lower
+                for key in (
+                    "ready to eat",
+                    "ready meal",
+                    "frozen meal",
+                    "convenience meal",
+                    "chilled meal",
+                )
+            )
+            or any(
+                key in leaf
+                for key in (
+                    "ready",
+                    "frozen meal",
+                    "ready meal",
+                    "convenience",
+                    "soup",
+                    "meal",
+                )
+            )
+            or any(
+                word in tokens
+                for word in (
+                    "curry",
+                    "soup",
+                    "stew",
+                    "casserole",
+                    "meal",
+                    "bowl",
+                    "salad",
+                    "pasta",
+                    "noodles",
+                )
+            )
+        )
+        if type_tokens == "rice" and not prepared_rice and not any(
             word in tokens
             for word in (
                 "vinegar",
@@ -3253,6 +3484,17 @@ def semantic_spec(
             )
         ):
             return finish("rice", "Rice", family_category="pantry")
+        if type_tokens == "rice" and prepared_rice:
+            if "soup" in tokens or "soup" in leaf:
+                return finish("soup", "Soup", family_category="pantry")
+            if "canned" in path_lower or "tinned" in path_lower:
+                if any(
+                    word in tokens
+                    for word in ("tuna", "salmon", "fish", "seafood", "sardine", "sardines", "mackerel")
+                ):
+                    return finish("canned-seafood", "Canned Seafood", family_category="pantry")
+            else:
+                return finish("ready-meals", "Ready Meals", family_category="pantry")
         if type_tokens in ("mousse", "mousses"):
             return finish("mousse", "Mousse")
         if type_tokens in ("pudding", "puddings"):
@@ -4474,6 +4716,14 @@ class _GroupBuilder:
         slug = base_slug
         name = spec.name
         group = self._lookup_slug(base_slug)
+        if (
+            group is not None
+            and group.category != spec.category
+            and (group.category == "other" or spec.category == "other")
+        ):
+            # Never fold low-confidence/non-grocery families into a comparable
+            # grocery family that happens to share a slug.
+            return None
         if group is not None and group.default_unit != spec.default_unit:
             non_comparable = (
                 spec.category == "other"
