@@ -103,7 +103,12 @@ def _settings() -> Settings:
     return Settings()
 
 
+_SESSION_FACTORY_OVERRIDE = None
+
+
 def _session_factory(settings: Settings):
+    if _SESSION_FACTORY_OVERRIDE is not None:
+        return _SESSION_FACTORY_OVERRIDE
     engine = create_db_engine(settings.database_url)
     return create_session_factory(engine)
 

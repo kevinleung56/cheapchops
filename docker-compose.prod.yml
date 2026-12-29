@@ -47,6 +47,9 @@ services:
       CHEAPCHOP_FETCH_MAX_RETRIES: ${CHEAPCHOP_FETCH_MAX_RETRIES:-2}
       CHEAPCHOP_READ_CACHE_WARMER: "true"
       CHEAPCHOP_READ_CACHE_DIR: /data/cache
+      # 10 minutes halves background refresh CPU vs 5 minutes while staying
+      # well inside the 15-minute Coles price-refresh cadence expectation.
+      CHEAPCHOP_READ_CACHE_TTL_SECONDS: ${CHEAPCHOP_READ_CACHE_TTL_SECONDS:-600}
       TZ: Australia/Sydney
     volumes:
       - cheapchop_data:/data
@@ -65,6 +68,31 @@ services:
       retries: 3
       start_period: 15s
     # Inherits Dockerfile CMD: cheapchop serve --host 0.0.0.0 --port 8000
+
+  worker:
+    image: cheapchop-api:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      CHEAPCHOP_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-cheapchop}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-cheapchop}
+      CHEAPCHOP_RAW_DATA_DIR: /data/raw
+      CHEAPCHOP_STATE_DIR: /data/state
+      CHEAPCHOP_CONFIG_DIR: /app/config
+      CHEAPCHOP_FETCH_MIN_DELAY_SECONDS: ${CHEAPCHOP_FETCH_MIN_DELAY_SECONDS:-1.5}
+      CHEAPCHOP_FETCH_MAX_RETRIES: ${CHEAPCHOP_FETCH_MAX_RETRIES:-2}
+      TZ: Australia/Sydney
+    volumes:
+      - cheapchop_data:/data
+    # Long-lived scheduler: imports Python/SQLAlchemy once and yields CPU to
+    # the API via nice.
+    command: ["nice", "-n", "19", "python", "-m", "cheapchop.worker"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   caddy:
     image: caddy:2-alpine

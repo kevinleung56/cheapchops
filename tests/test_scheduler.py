@@ -965,3 +965,71 @@ def test_manual_schedule_mode_skips_without_fetching(session_factory, tmp_path):
     assert result.message == "manual schedule"
     assert transport.urls == []
     assert SchedulePolicy.from_dict({"mode": "manual"}).mode == "manual"
+
+
+def test_worker_runs_jobs_only_in_their_scheduled_minute_slots():
+    from datetime import datetime, timezone
+
+    from cheapchop.worker import tick_once
+
+    calls = []
+    slots = {}
+
+    def run(label):
+        calls.append(label)
+
+    # 06:07 UTC -> only the 15-minute price slot fires.
+    tick_once(
+        datetime(2026, 12, 29, 6, 7, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: run("tick"),
+        run_prices=lambda: run("prices"),
+        run_catalogue=lambda: run("catalogue"),
+    )
+    assert calls == ["prices"]
+
+    # Repeating within the same minute does not duplicate the job.
+    tick_once(
+        datetime(2026, 12, 29, 6, 7, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: run("tick"),
+        run_prices=lambda: run("prices"),
+        run_catalogue=lambda: run("catalogue"),
+    )
+    assert calls == ["prices"]
+
+    # 06:10 is a 5-minute tick slot.
+    tick_once(
+        datetime(2026, 12, 29, 6, 10, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: run("tick"),
+        run_prices=lambda: run("prices"),
+        run_catalogue=lambda: run("catalogue"),
+    )
+    assert calls == ["prices", "tick"]
+
+    # 15:13 UTC runs the daily catalogue job.
+    tick_once(
+        datetime(2026, 12, 29, 15, 13, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: run("tick"),
+        run_prices=lambda: run("prices"),
+        run_catalogue=lambda: run("catalogue"),
+    )
+    assert calls == ["prices", "tick", "catalogue"]
+
+
+def test_worker_job_failure_is_logged_and_loop_continues(caplog):
+    from datetime import datetime, timezone
+
+    from cheapchop.worker import _run_job
+
+    calls = []
+
+    def boom():
+        raise RuntimeError("boom")
+
+    _run_job("broken", boom)
+    _run_job("ok", lambda: calls.append(1))
+    assert calls == [1]
+    assert "broken failed" in caplog.text

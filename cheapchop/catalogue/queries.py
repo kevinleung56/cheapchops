@@ -8,7 +8,7 @@ from typing import Any, Sequence
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import String, and_, case, false, func, or_, select, text, tuple_
+from sqlalchemy import and_, case, false, func, or_, select, text, tuple_
 from sqlalchemy.orm import Session
 
 from .constants import COMPARABLE_CONFIDENCE
@@ -958,7 +958,7 @@ def get_product_history(
     if sku is None:
         return None
     cutoff = now - timedelta(days=days)
-    from .grouping import base_measure
+    from cheapchop.units import base_measure
 
     base_quantity, base_unit = base_measure(sku.pack_quantity, sku.pack_unit)
     rows = session.execute(
@@ -1394,23 +1394,37 @@ def group_unit_variants(session: Session, group: Any) -> list[dict[str, Any]]:
     if base_group is None:
         return []
     family_key = unit_family_key(base_group.category, base_group.name)
-    member_counts = _member_counts_subquery()
-    comparable_counts = _comparable_counts_subquery()
+    width = len(_GROUP_COLUMNS)
     rows = session.execute(
         select(
             *_GROUP_COLUMNS,
-            func.coalesce(member_counts.c.member_count, 0).label("member_count"),
-            func.coalesce(
-                comparable_counts.c.comparable_offer_count, 0
-            ).label("comparable_offer_count"),
-        )
-        .outerjoin(member_counts, member_counts.c.group_id == ProductGroup.id)
-        .outerjoin(comparable_counts, comparable_counts.c.group_id == ProductGroup.id)
-        .where(
+            ProductGroup.member_count,
+            ProductGroup.comparable_offer_count,
+        ).where(
             ProductGroup.active.is_(True),
             ProductGroup.category == base_group.category,
         )
     ).all()
+    if any(row[width] is None or row[width + 1] is None for row in rows):
+        member_counts = _member_counts_subquery()
+        comparable_counts = _comparable_counts_subquery()
+        rows = session.execute(
+            select(
+                *_GROUP_COLUMNS,
+                func.coalesce(member_counts.c.member_count, 0).label("member_count"),
+                func.coalesce(
+                    comparable_counts.c.comparable_offer_count, 0
+                ).label("comparable_offer_count"),
+            )
+            .outerjoin(member_counts, member_counts.c.group_id == ProductGroup.id)
+            .outerjoin(
+                comparable_counts, comparable_counts.c.group_id == ProductGroup.id
+            )
+            .where(
+                ProductGroup.active.is_(True),
+                ProductGroup.category == base_group.category,
+            )
+        ).all()
     candidates: list[GroupScopeRow] = []
     included_base = False
     for row in rows:
@@ -1658,9 +1672,8 @@ def _group_prices_map(
     else:
         stmt = stmt.where(Location.is_default.is_(True))
 
-    health = _health_windows(session)
+    health, mapped_ids = _freshness_metadata(session)
     rows = session.execute(stmt).all()
-    mapped_ids = _mapped_sku_ids(session, [row[5] for row in rows])
     today = local_today(now, settings.schedule_timezone)
     offers_by_group: dict[UUID, list[OfferView]] = {gid: [] for gid in by_id}
     similar_by_group: dict[UUID, list[OfferView]] = {gid: [] for gid in by_id}
@@ -2062,7 +2075,7 @@ def _group_summaries_map(
     settings: Settings,
     now: datetime,
 ) -> dict[UUID, GroupView]:
-    """Build list-page group summaries in one SQL aggregate/rank pass."""
+    """Build list-page group summaries without constructing every offer."""
     if not groups:
         return {}
     by_id = {group.id: group for group in groups}
@@ -2083,33 +2096,20 @@ def _group_summaries_map(
         today=today,
         require_comparable=True,
     )
-    comparable_confidence = ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE
-    valid_special = and_(comparable_confidence, fresh_expr, comparable_expr)
-    retailer_rank = case(
-        (RetailerSku.retailer_id == "coles", 0),
-        (RetailerSku.retailer_id == "aldi", 1),
-        (RetailerSku.retailer_id == "woolworths", 2),
-        (RetailerSku.retailer_id == "iga", 3),
-        else_=99,
-    )
-    base = (
+    stmt = (
         select(
-            ProductGroupMembership.group_id.label("group_id"),
-            ProductGroupMembership.confidence.label("confidence"),
-            RetailerSku.id.label("sku_id"),
-            CurrentPrice.location_id.label("location_id"),
-            valid_special.label("valid_special"),
-            func.round(
-                CurrentPrice.current_price_cents / ProductGroupMembership.base_quantity,
-                4,
-            ).label("unit_price"),
-            CurrentPrice.current_price_cents.label("price_cents"),
-            retailer_rank.label("retailer_rank"),
-            func.concat(
-                RetailerSku.retailer_id, "_", RetailerSku.external_sku
-            ).label("public_id"),
+            ProductGroupMembership.group_id,
+            ProductGroupMembership.base_quantity,
+            ProductGroupMembership.base_unit,
+            ProductGroupMembership.confidence,
+            ProductGroupMembership.retailer_sku_id,
+            RetailerSku.external_sku,
+            RetailerSku.retailer_id,
+            CurrentPrice.current_price_cents,
+            fresh_expr.label("is_fresh"),
+            comparable_expr.label("is_comparable"),
+            CurrentPrice.location_id,
         )
-        .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
         .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
         .join(Retailer, RetailerSku.retailer_id == Retailer.id)
         .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
@@ -2118,104 +2118,57 @@ def _group_summaries_map(
             ProductGroupMembership.group_id.in_(list(by_id)),
             ProductGroupMembership.active.is_(True),
             ProductGroupMembership.base_quantity.is_not(None),
-            ProductGroupMembership.base_unit == ProductGroup.default_unit,
             RetailerSku.active.is_(True),
             Retailer.active.is_(True),
             Location.is_default.is_(True),
         )
-        .subquery()
     )
-    ranked = select(
-        base.c.group_id,
-        base.c.confidence,
-        base.c.valid_special,
-        base.c.sku_id,
-        base.c.location_id,
-        func.row_number()
-        .over(
-            partition_by=base.c.group_id,
-            order_by=(
-                case((base.c.valid_special, 0), else_=1),
-                base.c.unit_price,
-                base.c.price_cents,
-                base.c.retailer_rank,
-                base.c.public_id,
-            ),
-        )
-        .label("rn"),
-    ).subquery()
-    summary_rows = session.execute(
-        select(
-            ranked.c.group_id,
-            func.count().filter(ranked.c.confidence >= COMPARABLE_CONFIDENCE).label("offer_count"),
-            func.count()
-            .filter(
-                and_(
-                    ranked.c.confidence >= COMPARABLE_CONFIDENCE,
-                    ranked.c.valid_special.is_(True),
-                )
-            )
-            .label("fresh_offer_count"),
-            func.count()
-            .filter(ranked.c.confidence < COMPARABLE_CONFIDENCE)
-            .label("similar_count"),
-            func.max(
-                case(
-                    (
-                        and_(
-                            ranked.c.rn == 1,
-                            ranked.c.valid_special.is_(True),
-                            ranked.c.confidence >= COMPARABLE_CONFIDENCE,
-                        ),
-                        ranked.c.sku_id.cast(String),
-                    )
-                )
-            ).label("cheapest_sku_id"),
-            func.max(
-                case(
-                    (
-                        and_(
-                            ranked.c.rn == 1,
-                            ranked.c.valid_special.is_(True),
-                            ranked.c.confidence >= COMPARABLE_CONFIDENCE,
-                        ),
-                        ranked.c.location_id.cast(String),
-                    )
-                )
-            ).label("cheapest_location_id"),
-        ).group_by(ranked.c.group_id)
-    ).all()
+    rows = session.execute(stmt).all()
 
-    winner_ids: dict[UUID, tuple[UUID, UUID]] = {}
-    counts: dict[UUID, tuple[int, int, int]] = {}
-    for (
-        group_id,
-        offer_count,
-        fresh_offer_count,
-        similar_count,
-        cheapest_sku_id,
-        cheapest_location_id,
-    ) in summary_rows:
-        counts[group_id] = (
-            int(offer_count or 0),
-            int(fresh_offer_count or 0),
-            int(similar_count or 0),
+    counts: dict[UUID, list[int]] = {gid: [0, 0, 0] for gid in by_id}
+    best: dict[UUID, tuple[tuple, tuple[UUID, UUID, UUID]]] = {}
+    for row in rows:
+        (
+            group_id,
+            base_quantity,
+            base_unit,
+            confidence,
+            sku_id,
+            external_sku,
+            retailer_id,
+            price_cents,
+            is_fresh,
+            is_comparable,
+            location_id,
+        ) = row
+        group = by_id.get(group_id)
+        if group is None or base_unit != group.default_unit:
+            continue
+        if confidence < COMPARABLE_CONFIDENCE:
+            counts[group_id][2] += 1
+            continue
+        counts[group_id][0] += 1
+        if not is_fresh:
+            continue
+        counts[group_id][1] += 1
+        if not is_comparable:
+            continue
+        unit_price = round(price_cents / float(base_quantity), 4)
+        sort_key = (
+            unit_price,
+            price_cents,
+            _retailer_rank(retailer_id),
+            f"{retailer_id}_{external_sku}",
         )
-        if cheapest_sku_id and cheapest_location_id:
-            winner_ids[group_id] = (
-                UUID(str(cheapest_sku_id)),
-                UUID(str(cheapest_location_id)),
-            )
+        if group_id not in best or sort_key < best[group_id][0]:
+            best[group_id] = (sort_key, (group_id, sku_id, location_id))
 
     cheapest_by_id: dict[tuple[UUID, UUID, UUID], OfferView] = {}
-    if winner_ids:
-        wanted = {
-            (group_id, sku_id, location_id)
-            for group_id, (sku_id, location_id) in winner_ids.items()
-        }
-        wanted_skus = list({sku_id for _, sku_id, _ in wanted})
-        wanted_groups = list({group_id for group_id, _, _ in wanted})
-        wanted_locations = list({location_id for _, _, location_id in wanted})
+    if best:
+        wanted = {identity for _, identity in best.values()}
+        winner_sku_ids = list({identity[1] for identity in wanted})
+        winner_group_ids = list({identity[0] for identity in wanted})
+        winner_location_ids = list({identity[2] for identity in wanted})
         full_stmt = (
             select(*_OFFER_COLUMNS)
             .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
@@ -2229,12 +2182,12 @@ def _group_summaries_map(
             .where(
                 ProductGroupMembership.active.is_(True),
                 ProductGroupMembership.base_quantity.is_not(None),
-                ProductGroupMembership.group_id.in_(wanted_groups),
-                RetailerSku.id.in_(wanted_skus),
+                ProductGroupMembership.group_id.in_(winner_group_ids),
+                RetailerSku.id.in_(winner_sku_ids),
                 RetailerSku.active.is_(True),
                 Retailer.active.is_(True),
                 Location.is_default.is_(True),
-                CurrentPrice.location_id.in_(wanted_locations),
+                CurrentPrice.location_id.in_(winner_location_ids),
             )
         )
         for row in session.execute(full_stmt).all():
@@ -2261,11 +2214,8 @@ def _group_summaries_map(
 
     result: dict[UUID, GroupView] = {}
     for group in groups:
-        offer_count, fresh_offer_count, similar_count = counts.get(
-            group.id, (0, 0, 0)
-        )
-        winner = winner_ids.get(group.id)
-        identity = (group.id, winner[0], winner[1]) if winner else None
+        offer_count, fresh_offer_count, similar_count = counts[group.id]
+        identity = best[group.id][1] if group.id in best else None
         result[group.id] = GroupView(
             id=group.id,
             slug=group.slug,
@@ -2283,6 +2233,7 @@ def _group_summaries_map(
             cheapest=cheapest_by_id.get(identity) if identity else None,
         )
     return result
+
 
 def list_groups_page(
     session: Session,

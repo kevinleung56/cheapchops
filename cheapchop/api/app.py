@@ -1057,7 +1057,7 @@ def create_app(
         return _product_json(detail)
 
     @app.get("/health")
-    def health() -> dict[str, str]:
+    async def health() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.get("/v1/sources")
