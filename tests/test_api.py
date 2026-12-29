@@ -319,7 +319,7 @@ def test_groups_and_product_search_endpoints(seeded_client, session_factory):
 def test_groups_endpoint_caches_shared_scope_across_requests(
     seeded_client, session_factory, monkeypatch
 ):
-    from cheapchop.api import app as app_module
+    from cheapchop.catalogue import queries as queries_module
     from cheapchop.catalogue.grouping import rebuild_groups
 
     with session_factory() as session:
@@ -328,8 +328,8 @@ def test_groups_endpoint_caches_shared_scope_across_requests(
 
     calls = []
     base_calls = []
-    original = app_module.build_group_scope_from_base
-    original_base = app_module.build_group_scope_base
+    original = queries_module.build_group_scope_from_base
+    original_base = queries_module.build_group_scope_base
 
     def counting_build_group_scope_from_base(
         session, base, *, q=None, collapse_units=False
@@ -342,9 +342,13 @@ def test_groups_endpoint_caches_shared_scope_across_requests(
         return original_base(session)
 
     monkeypatch.setattr(
-        app_module, "build_group_scope_from_base", counting_build_group_scope_from_base
+        queries_module,
+        "build_group_scope_from_base",
+        counting_build_group_scope_from_base,
     )
-    monkeypatch.setattr(app_module, "build_group_scope_base", counting_build_group_scope_base)
+    monkeypatch.setattr(
+        queries_module, "build_group_scope_base", counting_build_group_scope_base
+    )
 
     default = seeded_client.get("/v1/groups").json()
     assert calls == [None]

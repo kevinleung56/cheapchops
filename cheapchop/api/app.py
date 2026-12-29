@@ -9,54 +9,43 @@ from decimal import Decimal
 from pathlib import Path
 from threading import Lock, Thread
 from time import monotonic, monotonic_ns, time as wall_time
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from cheapchop.catalogue.queries import (
-    GroupPrices,
-    GroupView,
-    ItemComparison,
-    ItemView,
-    OfferView,
-    ProductDetail,
-    ProductPriceView,
-    ProductSummary,
-    SpecialView,
-    build_group_scope_base,
-    build_group_scope_from_base,
-    catalogue_summary,
-    compare_items,
-    current_inventory,
-    get_group_prices,
-    get_item_prices,
-    get_product,
-    get_product_history,
-    group_category_counts,
-    list_groups_page,
-    list_items,
-    list_products,
-    list_specials_page,
-    normalize_specials_sort,
-)
-from cheapchop.catalogue.recipes import (
-    RecipeFeaturedView,
-    RecipeIngredientView,
-    RecipeView,
-    get_recipe,
-    list_recipes,
-)
-from cheapchop.db import create_db_engine, create_session_factory
-from cheapchop.models import CatalogSweep, IngestionRun, SourceHealth, SourceSchedule
 from cheapchop.settings import Settings, get_settings
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from cheapchop.catalogue.queries import (
+        GroupPrices,
+        GroupView,
+        ItemComparison,
+        ItemView,
+        OfferView,
+        ProductDetail,
+        ProductPriceView,
+        ProductSummary,
+        SpecialView,
+    )
+    from cheapchop.catalogue.recipes import (
+        RecipeFeaturedView,
+        RecipeIngredientView,
+        RecipeView,
+    )
+    from cheapchop.models import (
+        CatalogSweep,
+        IngestionRun,
+        SourceHealth,
+        SourceSchedule,
+    )
 
 
 def _dt(value: datetime | None) -> str | None:
@@ -409,12 +398,6 @@ def _source_json(
     }
 
 
-def get_session(request: Request) -> Iterator[Session]:
-    factory: sessionmaker[Session] = request.app.state.session_factory
-    with factory() as session:
-        yield session
-
-
 class RevalidatingStaticFiles(StaticFiles):
     """StaticFiles with ETag revalidation so service-worker/update deploys aren't stale."""
 
@@ -442,9 +425,6 @@ def create_app(
     session_factory: sessionmaker[Session] | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
-    if session_factory is None:
-        engine = create_db_engine(settings.database_url)
-        session_factory = create_session_factory(engine)
 
     warm_runner = None
 
@@ -468,6 +448,20 @@ def create_app(
     )
     app.state.settings = settings
     app.state.session_factory = session_factory
+    session_factory_lock = Lock()
+
+    def get_session_factory():
+        factory = app.state.session_factory
+        if factory is not None:
+            return factory
+        with session_factory_lock:
+            if app.state.session_factory is None:
+                from cheapchop.db import create_db_engine, create_session_factory
+
+                app.state.session_factory = create_session_factory(
+                    create_db_engine(settings.database_url)
+                )
+            return app.state.session_factory
     read_cache_ttl_seconds = max(0.0, float(settings.read_cache_ttl_seconds))
     read_cache_max_entries = max(16, int(settings.read_cache_max_entries))
     cache_dir = settings.read_cache_dir
@@ -570,7 +564,7 @@ def create_app(
                 entry = read_cache.get(key)
                 if entry is not None and entry[0] > monotonic():
                     return
-            with session_factory() as refresh_session:
+            with get_session_factory()() as refresh_session:
                 payload = builder(refresh_session)
             _store_encoded(key, _json_bytes(payload))
 
@@ -583,7 +577,7 @@ def create_app(
             with read_cache_lock:
                 stale_refreshing.discard(key)
 
-    def cached_json(key: Any, builder, session: Session) -> Response:
+    def cached_json(key: Any, builder) -> Response:
         """Return cached JSON bytes; serve stale immediately and refresh behind it."""
         now_mono = monotonic()
         serve: bytes | None = None
@@ -613,7 +607,8 @@ def create_app(
                 entry = read_cache.get(key)
                 if entry is not None and entry[0] > monotonic():
                     return _json_response(entry[1])
-            payload = builder(session)
+            with get_session_factory()() as session:
+                payload = builder(session)
             encoded = _json_bytes(payload)
             _store_encoded(key, encoded)
             return _json_response(encoded)
@@ -629,6 +624,11 @@ def create_app(
             with scope_build_lock:
                 scope = cache_get(key)
                 if scope is None:
+                    from cheapchop.catalogue.queries import (
+                        build_group_scope_base,
+                        build_group_scope_from_base,
+                    )
+
                     base = cache_get(("group_scope_base",))
                     if base is None:
                         base = build_group_scope_base(session)
@@ -690,6 +690,16 @@ def create_app(
         )
 
     def build_sources(session: Session) -> dict[str, Any]:
+        from sqlalchemy import select
+
+        from cheapchop.catalogue.queries import current_inventory
+        from cheapchop.models import (
+            CatalogSweep,
+            IngestionRun,
+            SourceHealth,
+            SourceSchedule,
+        )
+
         rows = session.scalars(
             select(SourceHealth).order_by(SourceHealth.source_id, SourceHealth.retailer_id)
         ).all()
@@ -746,6 +756,8 @@ def create_app(
         limit: int,
         offset: int,
     ) -> dict[str, Any]:
+        from cheapchop.catalogue.queries import list_items
+
         all_items = list_items(session, category=category, q=q)
         page = all_items[offset : offset + limit]
         return {
@@ -757,6 +769,8 @@ def create_app(
     def build_item_prices(
         session: Session, slug: str, location_id: UUID | None
     ) -> dict[str, Any]:
+        from cheapchop.catalogue.queries import get_item_prices
+
         result = get_item_prices(
             session, slug, location_id=location_id, settings=settings
         )
@@ -773,6 +787,8 @@ def create_app(
         include_stale: bool,
         location_id: UUID | None,
     ) -> dict[str, Any]:
+        from cheapchop.catalogue.queries import compare_items
+
         results = compare_items(
             session,
             slugs,
@@ -786,10 +802,14 @@ def create_app(
         }
 
     def build_recipes(session: Session, retailer: str | None) -> dict[str, Any]:
+        from cheapchop.catalogue.recipes import list_recipes
+
         rows = list_recipes(session, retailer_id=retailer, settings=settings)
         return {"recipes": [_recipe_json(row) for row in rows], "count": len(rows)}
 
     def build_recipe(session: Session, slug: str) -> dict[str, Any]:
+        from cheapchop.catalogue.recipes import get_recipe
+
         result = get_recipe(session, slug, settings=settings)
         if result is None:
             raise HTTPException(status_code=404, detail=f"recipe not found: {slug}")
@@ -805,6 +825,8 @@ def create_app(
         limit: int,
         offset: int,
     ) -> dict[str, Any]:
+        from cheapchop.catalogue.queries import list_specials_page
+
         result = list_specials_page(
             session,
             retailer_id=retailer,
@@ -850,6 +872,12 @@ def create_app(
         offset: int,
         collapse_units: bool,
     ) -> dict[str, Any]:
+        from cheapchop.catalogue.queries import (
+            catalogue_summary,
+            group_category_counts,
+            list_groups_page,
+        )
+
         scope = cached_group_scope(session, needle, collapse_units)
         page, total = list_groups_page(
             session,
@@ -891,6 +919,8 @@ def create_app(
     def build_group_prices(
         session: Session, slug: str, location_id: UUID | None
     ) -> dict[str, Any]:
+        from cheapchop.catalogue.queries import get_group_prices
+
         result = get_group_prices(
             session,
             slug,
@@ -909,6 +939,8 @@ def create_app(
         limit: int,
         offset: int,
     ) -> dict[str, Any]:
+        from cheapchop.catalogue.queries import list_products
+
         rows, total = list_products(
             session,
             q=q,
@@ -926,6 +958,8 @@ def create_app(
     def build_product_history(
         session: Session, public_id: str, days: int
     ) -> dict[str, Any]:
+        from cheapchop.catalogue.queries import get_product, get_product_history
+
         detail = get_product(session, public_id, settings=settings)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
@@ -958,6 +992,8 @@ def create_app(
         }
 
     def build_product(session: Session, public_id: str) -> dict[str, Any]:
+        from cheapchop.catalogue.queries import get_product
+
         detail = get_product(session, public_id, settings=settings)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
@@ -969,9 +1005,9 @@ def create_app(
 
     @app.get("/v1/sources")
     def sources(
-        request: Request, session: Session = Depends(get_session)
+        request: Request
     ) -> Response:
-        return cached_json("sources", build_sources, session)
+        return cached_json("sources", build_sources)
 
     @app.get("/v1/items")
     def items(
@@ -980,7 +1016,6 @@ def create_app(
         q: str | None = None,
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-        session: Session = Depends(get_session),
     ) -> Response:
         cache_key = ("items", category, q, limit, offset)
         return cached_json(
@@ -988,7 +1023,6 @@ def create_app(
             lambda s: build_items(
                 s, category=category, q=q, limit=limit, offset=offset
             ),
-            session,
         )
 
     @app.get("/v1/items/{slug}/prices")
@@ -996,13 +1030,11 @@ def create_app(
         slug: str,
         request: Request,
         location_id: UUID | None = None,
-        session: Session = Depends(get_session),
     ) -> Response:
         cache_key = ("item_prices", slug, location_id)
         return cached_json(
             cache_key,
             lambda s: build_item_prices(s, slug, location_id),
-            session,
         )
 
     @app.get("/v1/compare")
@@ -1011,7 +1043,6 @@ def create_app(
         items: str = Query(..., description="Comma-separated canonical item slugs"),
         include_stale: bool = False,
         location_id: UUID | None = None,
-        session: Session = Depends(get_session),
     ) -> Response:
         slugs = [s.strip() for s in items.split(",") if s.strip()]
         if not slugs:
@@ -1020,31 +1051,26 @@ def create_app(
         return cached_json(
             cache_key,
             lambda s: build_compare(s, slugs, include_stale, location_id),
-            session,
         )
 
     @app.get("/v1/recipes")
     def recipes(
         request: Request,
         retailer: str | None = None,
-        session: Session = Depends(get_session),
     ) -> Response:
         return cached_json(
             ("recipes", retailer),
             lambda s: build_recipes(s, retailer),
-            session,
         )
 
     @app.get("/v1/recipes/{slug}")
     def recipe(
         slug: str,
         request: Request,
-        session: Session = Depends(get_session),
     ) -> Response:
         return cached_json(
             ("recipe", slug),
             lambda s: build_recipe(s, slug),
-            session,
         )
 
     @app.get("/v1/specials")
@@ -1056,10 +1082,9 @@ def create_app(
         sort: str = "discount",
         limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
-        session: Session = Depends(get_session),
     ) -> Response:
         needle = q.strip() if q else ""
-        sort_name = normalize_specials_sort(sort)
+        sort_name = sort if sort in ("discount", "unit", "ending") else "discount"
         page_cache_key = (
             "specials:page",
             retailer,
@@ -1080,7 +1105,6 @@ def create_app(
                 limit=limit,
                 offset=offset,
             ),
-            session,
         )
 
     @app.get("/v1/groups")
@@ -1091,7 +1115,6 @@ def create_app(
         collapse_units: bool = False,
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-        session: Session = Depends(get_session),
     ) -> Response:
         needle = q.strip() if q else ""
         cache_key = (
@@ -1112,7 +1135,6 @@ def create_app(
                 offset=offset,
                 collapse_units=collapse_units,
             ),
-            session,
         )
 
     @app.get("/v1/groups/{slug}/prices")
@@ -1120,13 +1142,11 @@ def create_app(
         slug: str,
         request: Request,
         location_id: UUID | None = None,
-        session: Session = Depends(get_session),
     ) -> Response:
         cache_key = ("group_prices", slug, location_id)
         return cached_json(
             cache_key,
             lambda s: build_group_prices(s, slug, location_id),
-            session,
         )
 
     @app.get("/v1/products")
@@ -1136,7 +1156,6 @@ def create_app(
         retailer: str | None = None,
         limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-        session: Session = Depends(get_session),
     ) -> Response:
         cache_key = ("products", q, retailer, limit, offset)
         return cached_json(
@@ -1144,7 +1163,6 @@ def create_app(
             lambda s: build_products(
                 s, q=q, retailer=retailer, limit=limit, offset=offset
             ),
-            session,
         )
 
     @app.get("/v1/products/{public_id}/history")
@@ -1152,26 +1170,22 @@ def create_app(
         public_id: str,
         request: Request,
         days: int = Query(default=180, ge=1, le=730),
-        session: Session = Depends(get_session),
     ) -> Response:
         cache_key = ("product_history", public_id, days)
         return cached_json(
             cache_key,
             lambda s: build_product_history(s, public_id, days),
-            session,
         )
 
     @app.get("/v1/products/{public_id}")
     def product(
         public_id: str,
         request: Request,
-        session: Session = Depends(get_session),
     ) -> Response:
         cache_key = ("product", public_id)
         return cached_json(
             cache_key,
             lambda s: build_product(s, public_id),
-            session,
         )
 
     if settings.read_cache_warmer:
@@ -1216,7 +1230,7 @@ def create_app(
             # Persisted group payloads skip the groups job above; still warm the
             # shared base/scope counts so the first category or search is fast.
             try:
-                with session_factory() as warm_scope_session:
+                with get_session_factory()() as warm_scope_session:
                     cached_group_scope(warm_scope_session, "", True)
             except Exception:
                 pass
