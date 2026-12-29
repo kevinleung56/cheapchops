@@ -81,13 +81,13 @@ def test_ingest_tick_skips_when_schedule_not_due(cli_env, session):
     assert payload[0]["action"] == "skipped"
     assert payload[0]["message"] == "next attempt not due"
 
-    # Adaptive source: active cooldown skips even though its schedule is due.
+    # Coles uses manual scheduling (GraphQL catalogue/price crons), so tick
+    # skips it without consuming the legacy adaptive schedule state.
     coles = cli_env.invoke(app, ["ingest", "tick", "--source", "coles", "--json"])
     assert coles.exit_code == 0, coles.output
     payload = json.loads(coles.output)
     assert payload[0]["action"] == "skipped"
-    assert payload[0]["message"] == "cooldown active"
-    assert payload[0]["cooldown_level"] == 1
+    assert payload[0]["message"] == "manual schedule"
 
     bad = cli_env.invoke(app, ["ingest", "tick", "--source", "unknown"])
     assert bad.exit_code == 2

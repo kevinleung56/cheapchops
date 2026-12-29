@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from sqlalchemy import func, select
@@ -22,6 +24,7 @@ CATALOGUE_PAGE_SIZE = 500
 CATALOGUE_SPLIT_THRESHOLD = 4000
 # searchProducts costs 20 complexity per alias; the gateway limit is 100.
 CATALOGUE_PROBE_ALIAS_LIMIT = 5
+COLES_RUNTIME_STATE_FILENAME = "coles_runtime.json"
 PROMO_CATEGORY_TOKENS = {
     "bonus-credit-products",
     "deliver-more-range",
@@ -344,6 +347,37 @@ def extract_coles_runtime_config(html: str) -> ColesRuntimeConfig:
         subscription_key=key_match.group(1) if key_match else None,
         store_id=f"COL:{store_match.group(1)}" if store_match else None,
     )
+
+
+def save_coles_runtime_config(path: Path, runtime: ColesRuntimeConfig) -> None:
+    if not runtime.subscription_key or not runtime.store_id:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(
+        json.dumps(
+            {
+                "subscription_key": runtime.subscription_key,
+                "store_id": runtime.store_id,
+            }
+        )
+    )
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_coles_runtime_config(path: Path) -> ColesRuntimeConfig | None:
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    key = payload.get("subscription_key")
+    store = payload.get("store_id")
+    if not isinstance(key, str) or not key or not isinstance(store, str) or not store:
+        return None
+    return ColesRuntimeConfig(subscription_key=key, store_id=store)
 
 
 def build_products_info_query(product_ids: list[str]) -> str:

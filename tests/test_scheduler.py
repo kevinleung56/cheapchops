@@ -942,3 +942,26 @@ def test_adaptive_verification_uses_adapter_verification_url(session_factory, tm
     assert result.request_kind == "verify"
     assert result.request_key == "verify:verify-me"
     assert transport.urls == ["https://example.test/api/verify/verify-me"]
+
+
+def test_manual_schedule_mode_skips_without_fetching(session_factory, tmp_path):
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    adapter = FakeAdapter(
+        requests=[FetchRequest(key="specials", url=f"{BASE}/on-special", kind="specials")],
+    )
+    service, transport = make_service(session_factory, tmp_path, adapter, clock)
+    scheduler = make_scheduler(
+        session_factory,
+        service,
+        {"fake": {"mode": "manual"}},
+        clock,
+    )
+
+    result = scheduler.tick_source("fake")
+
+    assert result.action == "skipped"
+    assert result.mode == "manual"
+    assert result.message == "manual schedule"
+    assert transport.urls == []
+    assert SchedulePolicy.from_dict({"mode": "manual"}).mode == "manual"

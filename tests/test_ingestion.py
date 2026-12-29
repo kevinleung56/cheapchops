@@ -579,3 +579,102 @@ def test_run_counts_catalogue_tracked_and_manual_offers(session_factory, tmp_pat
         assert run.tracked_offer_count == 1
         assert run.catalogue_offer_count == 1
         assert run.manual_offer_count == 0
+
+
+def test_batched_persistence_flushes_new_skus_before_observations(
+    session_factory, tmp_path, monkeypatch
+):
+    from cheapchop.ingestion import runner as runner_module
+
+    seed_db(session_factory)
+    monkeypatch.setattr(runner_module, "PERSIST_BATCH_SIZE", 2)
+    payloads = [
+        coles_offer(
+            100 + index,
+            external_sku=f"batch-{index}",
+            name=f"Mango Batch {index}",
+            product_url=f"https://www.coles.com.au/product/mango-batch-{index}",
+        )
+        for index in range(3)
+    ]
+    adapter = FakeAdapter(payloads={"specials": payloads})
+    service = IngestionService(
+        session_factory,
+        settings=make_settings(tmp_path),
+        http_client=make_http_client(),
+    )
+    service.register(adapter)
+
+    first = service.run_source("fake")
+    assert (first.status, first.offer_count, first.observations_added) == (
+        "succeeded",
+        3,
+        3,
+    )
+    second = service.run_source("fake")
+    assert (second.status, second.observations_added) == ("succeeded", 0)
+
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(RetailerSku)) == 3
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == 3
+        assert session.scalar(select(func.count()).select_from(CurrentPrice)) == 3
+        assert {c.current_price_cents for c in session.scalars(select(CurrentPrice)).all()} == {
+            100,
+            101,
+            102,
+        }
+
+
+def test_reconcile_catalogue_absence_marks_missing_then_withdrawn(
+    session_factory, tmp_path
+):
+    seed_db(session_factory)
+    adapter = FakeAdapter(
+        payloads={
+            "specials": [
+                coles_offer(100, external_sku="keep-me", name="Mango Keep"),
+                coles_offer(200, external_sku="gone-me", name="Mango Gone"),
+            ]
+        }
+    )
+    service = IngestionService(
+        session_factory,
+        settings=make_settings(tmp_path),
+        http_client=make_http_client(),
+    )
+    service.register(adapter)
+    first = service.run_source("fake")
+    assert first.status == "succeeded"
+
+    adapter.payloads = {
+        "specials": [coles_offer(100, external_sku="keep-me", name="Mango Keep")]
+    }
+    second = service.run_source("fake")
+    assert second.status == "succeeded"
+    assert service.reconcile_catalogue_absence(
+        "fake", "coles", second.run_id
+    ) == (1, 0)
+    with session_factory() as session:
+        gone = session.scalars(
+            select(RetailerSku).where(RetailerSku.external_sku == "gone-me")
+        ).one()
+        assert gone.lifecycle_status == "missing"
+        assert gone.active is True
+        assert gone.missing_sweeps == 1
+        kept = session.scalars(
+            select(RetailerSku).where(RetailerSku.external_sku == "keep-me")
+        ).one()
+        assert kept.lifecycle_status == "active"
+
+    third = service.run_source("fake")
+    assert third.status == "succeeded"
+    assert service.reconcile_catalogue_absence(
+        "fake", "coles", third.run_id
+    ) == (0, 1)
+    with session_factory() as session:
+        gone = session.scalars(
+            select(RetailerSku).where(RetailerSku.external_sku == "gone-me")
+        ).one()
+        assert gone.lifecycle_status == "withdrawn"
+        assert gone.active is False
+        assert gone.removal_reason == "catalogue_absent"

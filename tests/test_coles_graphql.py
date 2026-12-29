@@ -334,3 +334,22 @@ def test_coles_adapter_parses_graphql_catalogue_payload():
         "https://www.coles.com.au/product/masterfoods-garlic-steak-seasoning-50g-6837509"
     )
     assert offer.image_url == "https://cdn.productimages.coles.com.au/productimages/6/6837509.jpg"
+
+
+def test_coles_runtime_state_roundtrip_and_permissions(tmp_path):
+    import stat
+
+    from cheapchop.ingestion.coles_graphql import (
+        load_coles_runtime_config,
+        save_coles_runtime_config,
+    )
+
+    path = tmp_path / "state" / "coles_runtime.json"
+    runtime = extract_coles_runtime_config(RUNTIME_HTML)
+
+    save_coles_runtime_config(path, runtime)
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert load_coles_runtime_config(path) == runtime
+    path.write_text("not json")
+    assert load_coles_runtime_config(path) is None

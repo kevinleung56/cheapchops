@@ -196,3 +196,16 @@ def test_cli_import_does_not_load_optional_session_dependencies():
         "assert 'curl_cffi' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_checked_in_coles_config_uses_manual_schedule_and_no_browse_crawl():
+    data = yaml.safe_load(Path("config/sources.yml").read_text())
+    coles = data["sources"]["coles"]
+
+    assert coles["enabled"] is True
+    assert coles["schedule"] == {"mode": "manual"}
+    config = coles["config"]
+    assert "browse_paths" not in config
+    assert "browse_index_path" not in config
+    assert "discovery_paths" not in config
+    assert config["max_requests"] >= 138

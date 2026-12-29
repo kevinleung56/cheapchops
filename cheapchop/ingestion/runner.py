@@ -43,6 +43,7 @@ from cheapchop.models import (
     RetailerSku,
     SkuMatch,
     SourceHealth,
+    new_uuid,
 )
 from cheapchop.settings import Settings
 from cheapchop.timeutil import ensure_aware, utcnow
@@ -50,6 +51,9 @@ from cheapchop.timeutil import ensure_aware, utcnow
 
 class OfferValidationError(Exception):
     pass
+
+
+PERSIST_BATCH_SIZE = 500
 
 
 @dataclass
@@ -89,6 +93,21 @@ class PreparedOffer:
     request_kind: str
     raw_document_id: UUID | None = None
     rank: int = 1
+
+
+@dataclass
+class _PersistContext:
+    """Per-run caches to avoid repeating lookups and flushes per offer."""
+
+    locations: dict[tuple[str, str | None], tuple[Retailer, Location]] = field(
+        default_factory=dict
+    )
+    skus: dict[tuple[str, str], RetailerSku] = field(default_factory=dict)
+    current_prices: dict[tuple[Any, Any], CurrentPrice] = field(default_factory=dict)
+    new_skus: list[RetailerSku] = field(default_factory=list)
+    pending_observations: list[
+        tuple[PriceObservation, CurrentPrice | None, tuple[Any, Any], datetime]
+    ] = field(default_factory=list)
 
 
 @dataclass
@@ -391,29 +410,50 @@ class IngestionService:
 
     # ── persistence helpers ────────────────────────────────────────────────
 
-    def _resolve_location(self, session: Session, offer: SourceOffer) -> tuple[Retailer, Location]:
-        retailer = session.get(Retailer, offer.retailer_id)
+    def _resolve_location_key(
+        self,
+        session: Session,
+        retailer_id: str,
+        location_external_id: str | None,
+        ctx: _PersistContext | None = None,
+    ) -> tuple[Retailer, Location]:
+        key = (retailer_id, location_external_id)
+        if ctx is not None and key in ctx.locations:
+            return ctx.locations[key]
+        retailer = session.get(Retailer, retailer_id)
         if retailer is None:
-            raise OfferValidationError(f"unknown retailer {offer.retailer_id!r}")
-        if offer.location_external_id:
+            raise OfferValidationError(f"unknown retailer {retailer_id!r}")
+        if location_external_id:
             location = session.scalars(
                 select(Location).where(
-                    Location.retailer_id == offer.retailer_id,
-                    Location.external_id == offer.location_external_id,
+                    Location.retailer_id == retailer_id,
+                    Location.external_id == location_external_id,
                 )
             ).first()
         else:
             location = session.scalars(
                 select(Location).where(
-                    Location.retailer_id == offer.retailer_id,
+                    Location.retailer_id == retailer_id,
                     Location.is_default.is_(True),
                 )
             ).first()
         if location is None:
             raise OfferValidationError(
-                f"unknown location {offer.location_external_id or 'default'!r} for {offer.retailer_id}"
+                f"unknown location {location_external_id or 'default'!r} for {retailer_id}"
             )
+        if ctx is not None:
+            ctx.locations[key] = (retailer, location)
         return retailer, location
+
+    def _resolve_location(
+        self,
+        session: Session,
+        offer: SourceOffer,
+        ctx: _PersistContext | None = None,
+    ) -> tuple[Retailer, Location]:
+        return self._resolve_location_key(
+            session, offer.retailer_id, offer.location_external_id, ctx
+        )
 
     def _upsert_sku(
         self,
@@ -421,14 +461,19 @@ class IngestionService:
         adapter: SourceAdapter,
         prepared: PreparedOffer,
         now: datetime,
+        ctx: _PersistContext | None = None,
     ) -> tuple[RetailerSku, int, str | None]:
         offer = prepared.offer
-        existing = session.scalars(
-            select(RetailerSku).where(
-                RetailerSku.retailer_id == offer.retailer_id,
-                RetailerSku.external_sku == offer.external_sku,
-            )
-        ).first()
+        sku_key = (offer.retailer_id, offer.external_sku)
+        if ctx is not None:
+            existing = ctx.skus.get(sku_key)
+        else:
+            existing = session.scalars(
+                select(RetailerSku).where(
+                    RetailerSku.retailer_id == offer.retailer_id,
+                    RetailerSku.external_sku == offer.external_sku,
+                )
+            ).first()
         incoming_ts = ensure_aware(prepared.raw_fetched_at)
         if existing is not None and incoming_ts < ensure_aware(existing.last_seen_at):
             # Older raw data (typically a replay) must never rewrite newer SKU metadata
@@ -470,6 +515,7 @@ class IngestionService:
             sku = existing
         else:
             sku = RetailerSku(
+                id=new_uuid(),
                 retailer_id=offer.retailer_id,
                 external_sku=offer.external_sku,
                 name=offer.name,
@@ -477,7 +523,11 @@ class IngestionService:
                 last_seen_at=prepared.raw_fetched_at,
                 attributes={},
             )
-            session.add(sku)
+            if ctx is not None:
+                ctx.skus[sku_key] = sku
+                ctx.new_skus.append(sku)
+            else:
+                session.add(sku)
             attrs = {}
 
         sku.name = offer.name
@@ -515,7 +565,8 @@ class IngestionService:
         sku.removal_reason = None
         if existing is not None:
             sku.last_seen_at = max(ensure_aware(existing.last_seen_at), incoming_ts)
-        session.flush()
+        if ctx is None:
+            session.flush()
 
         suspended = 0
         if pack_changed:
@@ -591,6 +642,107 @@ class IngestionService:
         )
         return new_key > old_key
 
+    def _build_persist_context(
+        self, session: Session, prepared: list[PreparedOffer]
+    ) -> _PersistContext:
+        ctx = _PersistContext()
+        keys_by_retailer: dict[str, set[str]] = {}
+        for item in prepared:
+            keys_by_retailer.setdefault(item.offer.retailer_id, set()).add(
+                item.offer.external_sku
+            )
+        for retailer_id, external_skus in keys_by_retailer.items():
+            ordered = sorted(external_skus)
+            for start in range(0, len(ordered), PERSIST_BATCH_SIZE):
+                chunk = ordered[start : start + PERSIST_BATCH_SIZE]
+                for sku in session.scalars(
+                    select(RetailerSku).where(
+                        RetailerSku.retailer_id == retailer_id,
+                        RetailerSku.external_sku.in_(chunk),
+                    )
+                ).all():
+                    ctx.skus[(sku.retailer_id, sku.external_sku)] = sku
+
+        location_keys = {
+            (item.offer.retailer_id, item.offer.location_external_id)
+            for item in prepared
+        }
+        for retailer_id, location_external_id in location_keys:
+            try:
+                self._resolve_location_key(
+                    session, retailer_id, location_external_id, ctx
+                )
+            except OfferValidationError:
+                continue
+
+        sku_ids = [sku.id for sku in ctx.skus.values()]
+        location_ids = [location.id for _retailer, location in ctx.locations.values()]
+        for location_id in location_ids:
+            for start in range(0, len(sku_ids), PERSIST_BATCH_SIZE):
+                chunk = sku_ids[start : start + PERSIST_BATCH_SIZE]
+                for current in session.scalars(
+                    select(CurrentPrice).where(
+                        CurrentPrice.location_id == location_id,
+                        CurrentPrice.retailer_sku_id.in_(chunk),
+                    )
+                ).all():
+                    ctx.current_prices[
+                        (current.retailer_sku_id, current.location_id)
+                    ] = current
+        return ctx
+
+    def _apply_pending_observations(
+        self, session: Session, ctx: _PersistContext, run: IngestionRun
+    ) -> None:
+        if not ctx.new_skus and not ctx.pending_observations:
+            return
+        new_skus = ctx.new_skus
+        ctx.new_skus = []
+        pending = ctx.pending_observations
+        ctx.pending_observations = []
+        if new_skus:
+            session.add_all(new_skus)
+            session.flush()
+        if not pending:
+            return
+        session.add_all([obs for obs, _current, _key, _checked in pending])
+        session.flush()
+        for obs, current, key, checked_at in pending:
+            if current is None:
+                current = CurrentPrice(
+                    retailer_sku_id=obs.retailer_sku_id,
+                    location_id=obs.location_id,
+                    last_observation_id=obs.id,
+                    last_run_id=run.id,
+                    current_price_cents=obs.price_cents,
+                    regular_price_cents=obs.regular_price_cents,
+                    currency=obs.currency,
+                    offer_kind=obs.offer_kind,
+                    promotion_type=obs.promotion_type,
+                    promotion_label=obs.promotion_label,
+                    valid_from=obs.valid_from,
+                    valid_until=obs.valid_until,
+                    availability=obs.availability,
+                    multibuy_quantity=obs.multibuy_quantity,
+                    multibuy_total_cents=obs.multibuy_total_cents,
+                    retailer_store_id=obs.retailer_store_id,
+                    store_context=obs.store_context,
+                    source_type=obs.source_type,
+                    observed_at=obs.observed_at,
+                    last_checked_at=checked_at,
+                    parser_version=obs.parser_version,
+                )
+                session.add(current)
+                ctx.current_prices[key] = current
+            elif self._observation_wins(session, obs, current):
+                self._mirror_current(current, obs)
+                current.last_checked_at = max(ensure_aware(current.last_checked_at), checked_at)
+                current.last_run_id = run.id
+            else:
+                # Keep older observations in history without regressing the current snapshot.
+                current.last_checked_at = max(ensure_aware(current.last_checked_at), checked_at)
+                current.last_run_id = run.id
+
     def _persist_live_offer(
         self,
         session: Session,
@@ -598,14 +750,19 @@ class IngestionService:
         run: IngestionRun,
         prepared: PreparedOffer,
         now: datetime,
+        ctx: _PersistContext | None = None,
     ) -> tuple[RetailerSku, bool, str | None]:
         offer = prepared.offer
-        _retailer, location = self._resolve_location(session, offer)
-        sku, _suspended, warning = self._upsert_sku(session, adapter, prepared, now)
+        _retailer, location = self._resolve_location(session, offer, ctx)
+        sku, _suspended, warning = self._upsert_sku(session, adapter, prepared, now, ctx)
         fields = _offer_fields(offer)
         observed_at = offer.observed_at if offer.observed_at is not None else prepared.raw_fetched_at
         checked_at = observed_at if adapter.source_type == "manual" else prepared.raw_fetched_at
-        current = session.get(CurrentPrice, (sku.id, location.id))
+        current_key = (sku.id, location.id)
+        if ctx is not None:
+            current = ctx.current_prices.get(current_key)
+        else:
+            current = session.get(CurrentPrice, current_key)
         if current is not None and self._current_matches(current, fields, adapter.source_type, observed_at):
             current.last_checked_at = max(ensure_aware(current.last_checked_at), checked_at)
             current.last_run_id = run.id
@@ -622,6 +779,14 @@ class IngestionService:
             attributes=offer.attributes or {},
             **fields,
         )
+        if ctx is not None:
+            ctx.pending_observations.append((obs, current, current_key, checked_at))
+            if (
+                len(ctx.pending_observations) >= PERSIST_BATCH_SIZE
+                or len(ctx.new_skus) >= PERSIST_BATCH_SIZE
+            ):
+                self._apply_pending_observations(session, ctx, run)
+            return sku, True, warning
         session.add(obs)
         session.flush()
         if current is None:
@@ -708,6 +873,65 @@ class IngestionService:
         return "succeeded"
 
     # ── live ingestion ─────────────────────────────────────────────────────
+
+    def reconcile_catalogue_absence(
+        self,
+        source_id: str,
+        retailer_id: str,
+        run_id: UUID | str,
+        *,
+        withdraw_after_runs: int = 2,
+    ) -> tuple[int, int]:
+        """Mark active SKUs absent from a complete catalogue run missing/withdrawn.
+
+        A catalogue discovery run fetches the retailer's whole searchable
+        catalogue in one run. Only a clean succeeded run is authoritative; any
+        SKU last seen before that run's start is considered absent. Absent SKUs
+        are marked missing first and withdrawn after repeated complete runs.
+        """
+        run_uuid = run_id if isinstance(run_id, UUID) else UUID(str(run_id))
+        with self.session_factory() as session:
+            run = session.get(IngestionRun, run_uuid)
+            if (
+                run is None
+                or run.source_id != source_id
+                or run.status != "succeeded"
+            ):
+                return 0, 0
+            cutoff = ensure_aware(run.started_at)
+            absent = session.scalars(
+                select(RetailerSku).where(
+                    RetailerSku.retailer_id == retailer_id,
+                    RetailerSku.lifecycle_status.in_(("active", "missing")),
+                    RetailerSku.last_seen_at < cutoff,
+                )
+            ).all()
+            if not absent:
+                return 0, 0
+            now = self.clock()
+            missing = 0
+            withdrawn = 0
+            for sku in absent:
+                sku.missing_sweeps = int(sku.missing_sweeps or 0) + 1
+                if sku.missing_since is None:
+                    sku.missing_since = now
+                if sku.missing_sweeps >= withdraw_after_runs:
+                    self._mark_sku_withdrawn(
+                        session,
+                        retailer_id,
+                        sku.external_sku,
+                        reason="catalogue_absent",
+                        now=now,
+                    )
+                    withdrawn += 1
+                else:
+                    sku.lifecycle_status = "missing"
+                    missing += 1
+            session.flush()
+            if withdrawn:
+                rebuild_groups(session)
+            session.commit()
+            return missing, withdrawn
 
     def plan_source_requests(self, source_id: str, session: Session) -> list[FetchRequest]:
         adapter = self.adapters.get(source_id)
@@ -1040,10 +1264,11 @@ class IngestionService:
             for item in prepared:
                 touched_retailers.add(item.offer.retailer_id)
             now = self.clock()
+            persist_ctx = self._build_persist_context(session, prepared)
             for item in prepared:
                 try:
                     _sku, added, warning = self._persist_live_offer(
-                        session, adapter, run, item, now
+                        session, adapter, run, item, now, persist_ctx
                     )
                 except (OfferValidationError, ValueError) as exc:
                     errors.append(f"{item.request_key}/{item.offer.external_sku}: {exc}")
@@ -1060,6 +1285,9 @@ class IngestionService:
                 touched_sku_ids.add(_sku.id)
                 if added:
                     obs_added += 1
+
+            self._apply_pending_observations(session, persist_ctx, run)
+            session.flush()
 
             verified_missing = 0
             sweep_completed = False

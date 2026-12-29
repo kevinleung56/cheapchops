@@ -42,10 +42,14 @@ from cheapchop.ingestion.adapters.base import ParseError
 from cheapchop.ingestion.coles_graphql import (
     CATALOGUE_PAGE_SIZE,
     CATALOGUE_SPLIT_THRESHOLD,
+    COLES_RUNTIME_STATE_FILENAME,
+    ColesRuntimeConfig,
     build_price_refresh_requests,
     due_coles_product_ids,
     extract_coles_runtime_config,
+    load_coles_runtime_config,
     plan_catalogue_requests,
+    save_coles_runtime_config,
 )
 from cheapchop.ingestion.coles_session import COLES_COOKIE_FILENAME, ColesSessionClient
 from cheapchop.ingestion.runner import IngestionService, RunReport
@@ -391,7 +395,10 @@ def ingest_tick(
         raise typer.Exit(1)
 
 
-def _load_coles_runtime(settings: Settings, factory):
+def _load_coles_runtime(
+    settings: Settings, factory
+) -> ColesRuntimeConfig | None:
+    runtime: ColesRuntimeConfig | None = None
     with factory() as session:
         raw_doc = session.execute(
             select(RawDocument.storage_key)
@@ -403,12 +410,24 @@ def _load_coles_runtime(settings: Settings, factory):
             .order_by(RawDocument.fetched_at.desc())
             .limit(1)
         ).first()
-    if raw_doc is None:
-        return None
-    html = LocalBlobStore(settings.raw_data_dir).read(raw_doc[0]).decode(
-        "utf-8", errors="replace"
-    )
-    return extract_coles_runtime_config(html)
+    runtime_path = settings.state_dir / COLES_RUNTIME_STATE_FILENAME
+    if raw_doc is not None:
+        html = LocalBlobStore(settings.raw_data_dir).read(raw_doc[0]).decode(
+            "utf-8", errors="replace"
+        )
+        candidate = extract_coles_runtime_config(html)
+        if candidate.subscription_key and candidate.store_id:
+            runtime = candidate
+            try:
+                save_coles_runtime_config(runtime_path, candidate)
+            except OSError as exc:
+                typer.echo(
+                    f"Could not persist Coles runtime config: {type(exc).__name__}",
+                    err=True,
+                )
+    if runtime is None:
+        runtime = load_coles_runtime_config(runtime_path)
+    return runtime
 
 
 @ingest_app.command("prices")
@@ -475,6 +494,11 @@ def ingest_catalogue(
         help="Split categories whose result count exceeds this threshold.",
     ),
     dry_run: bool = typer.Option(False, "--dry-run"),
+    reconcile: bool = typer.Option(
+        True,
+        "--reconcile/--no-reconcile",
+        help="Mark SKUs absent from a clean full run missing/withdrawn.",
+    ),
 ) -> None:
     """Discover the full Coles catalogue via GraphQL searchProducts and ingest it."""
     settings = _settings()
@@ -515,6 +539,20 @@ def ingest_catalogue(
     typer.echo(f"Planned {len(requests)} Coles catalogue requests.")
     report = service.run_requests("coles", requests, dry_run=dry_run)
     typer.echo(_report_line(report))
+    if (
+        reconcile
+        and not dry_run
+        and report.status == "succeeded"
+        and report.run_id is not None
+    ):
+        missing, withdrawn = service.reconcile_catalogue_absence(
+            "coles", "coles", report.run_id
+        )
+        if missing or withdrawn:
+            typer.echo(
+                f"Catalogue absence check: {missing} mark missing, "
+                f"{withdrawn} withdrawn."
+            )
     for error in report.errors[:10]:
         typer.echo(f"  - {error}", err=True)
     if report.status == "failed":

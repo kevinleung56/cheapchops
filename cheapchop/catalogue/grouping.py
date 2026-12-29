@@ -25,6 +25,7 @@ from cheapchop.models import (
     Retailer,
     RetailerSku,
     SkuMatch,
+    new_uuid,
 )
 
 AUTO_CONFIDENCE = Decimal("0.8000")
@@ -4532,6 +4533,7 @@ class _GroupBuilder:
                     slug = f"{slug}-{suffix}"
         if group is None:
             group = ProductGroup(
+                id=new_uuid(),
                 slug=slug,
                 name=name,
                 category=spec.category,
@@ -4542,7 +4544,6 @@ class _GroupBuilder:
                 active=True,
             )
             self.session.add(group)
-            self.session.flush()
             self.groups.append(group)
             self.by_slug[group.slug] = group
             self.by_id[group.id] = group
@@ -4579,6 +4580,7 @@ class _GroupBuilder:
         group = self._lookup_slug(slug)
         if group is None:
             group = ProductGroup(
+                id=new_uuid(),
                 slug=slug,
                 name=sku.name,
                 category=spec.category,
@@ -4591,7 +4593,6 @@ class _GroupBuilder:
                 active=True,
             )
             self.session.add(group)
-            self.session.flush()
             self.groups.append(group)
             self.by_slug[group.slug] = group
             self.by_id[group.id] = group
@@ -4629,9 +4630,10 @@ class _GroupBuilder:
         notes: str | None = None,
         attributes: dict[str, Any] | None = None,
         existing: ProductGroupMembership | None = None,
+        lookup_existing: bool = True,
     ) -> ProductGroupMembership:
         membership = existing
-        if membership is None:
+        if membership is None and lookup_existing:
             membership = self.session.scalars(
                 select(ProductGroupMembership).where(
                     ProductGroupMembership.group_id == group.id,
@@ -4650,12 +4652,12 @@ class _GroupBuilder:
         }
         if membership is None:
             membership = ProductGroupMembership(
+                id=new_uuid(),
                 group_id=group.id,
                 retailer_sku_id=sku.id,
                 **values,
             )
             self.session.add(membership)
-            self.session.flush()
             self.summary.memberships_created += 1
             return membership
         changed = False
@@ -4795,6 +4797,7 @@ def _rebuild_groups_incremental(
                 ),
                 None,
             ),
+            lookup_existing=False,
         )
         affected_groups.add(group.id)
 
@@ -4871,6 +4874,7 @@ def rebuild_groups(
         group = builder.by_slug.get(item.slug)
         if group is None:
             group = ProductGroup(
+                id=new_uuid(),
                 slug=item.slug,
                 name=item.name,
                 category=item.category,
@@ -4881,7 +4885,6 @@ def rebuild_groups(
                 active=True,
             )
             session.add(group)
-            session.flush()
             builder.groups.append(group)
             builder.by_slug[group.slug] = group
             builder.by_id[group.id] = group
@@ -5022,6 +5025,7 @@ def rebuild_groups(
                 ),
                 None,
             ),
+            lookup_existing=False,
         )
 
     session.flush()

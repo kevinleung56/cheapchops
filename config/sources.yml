@@ -5,60 +5,21 @@
 sources:
   coles:
     adapter: coles
-    # Enabled for the adaptive scheduler: at most one request per due tick on
-    # robots-allowed paths. Requests use the curl_cffi session below; a
-    # challenge page stops the run and starts the persisted cooldown
-    # (4h -> 12h -> 24h -> 48h). No login/paywall/CAPTCHA solving or /search/.
-    # Live checks have both passed and been challenged intermittently.
     enabled: true
-    # Full-catalogue browse pages were discovered from Coles' robots-allowed
-    # /browse category tree (22 top-level aisles, 33,498 products, 48/page).
-    # Page counts measured 2026-12-26 and refreshed daily from /browse index;
-    # the adaptive scheduler refreshes each page on browse_refresh_minutes and
-    # prioritises /on-special + mapped SKUs. Coles pacing stays at one request
-    # per hour, so a full 709-page sweep takes ~50-60 days; the 7-day freshness
-    # window matches the catalogue comparison cap (older offers are still
-    # returned with provenance but are stale and excluded from comparisons).
+    # Full-catalogue discovery and price refresh use Coles' public site GraphQL
+    # gateway via `cheapchop ingest catalogue` (daily cron) and
+    # `cheapchop ingest prices` (hourly cron). The adaptive HTML scheduler is
+    # manual so `ingest tick` never crawls /browse pages; the curl_cffi session
+    # and cookie bootstrap remain for GraphQL challenge handling. Requests stay
+    # on public site endpoints and never use /search/ or login/paywall paths.
     stale_after_minutes: 10080
     config:
       base_url: https://www.coles.com.au
-      browse_scope: coles:browse:all
-      browse_index_path: /browse
-      discovery_paths:
-        - /on-special
-      browse_paths:
-        - {path: /browse/fruit-vegetables, pages: 11}
-        - {path: /browse/dairy-eggs-fridge, pages: 48}
-        - {path: /browse/meat-seafood, pages: 13}
-        - {path: /browse/bakery, pages: 13}
-        - {path: /browse/pantry, pages: 128}
-        - {path: /browse/deli, pages: 10}
-        - {path: /browse/drinks, pages: 34}
-        - {path: /browse/frozen, pages: 27}
-        - {path: /browse/international-foods, pages: 29}
-        - {path: /browse/chips-chocolates-snacks, pages: 36}
-        - {path: /browse/health-beauty, pages: 95}
-        - {path: /browse/health-dietary, pages: 49}
-        - {path: /browse/cleaning-laundry, pages: 32}
-        - {path: /browse/home-garden, pages: 33}
-        - {path: /browse/pet, pages: 17}
-        - {path: /browse/baby, pages: 17}
-        - {path: /browse/lunchbox, pages: 14}
-        - {path: /browse/liquorland, pages: 48}
-        - {path: /browse/tobacco, pages: 6}
-        - {path: /browse/bonus-credit-products, pages: 31}
-        - {path: /browse/deliver-more-range, pages: 16}
-        - {path: /browse/big-pack-value, pages: 2}
-      # 709 browse pages + specials + mapped pages fit within this full-run cap.
+      # 138 GraphQL catalogue pages + probes + price batches fit comfortably.
       max_requests: 800
       enable_search: false
       search_queries: []
       store_context: network_default
-      # Browser-grade curl_cffi session with persisted cookies. On a challenge,
-      # a SeleniumBase UC browser runs headless via direct CDP open (avoiding
-      # WebDriver's get_current_url stall), harvests cookies over CDP only, and
-      # retries the request once. Runs in an isolated child process group with a
-      # hard timeout; interactive verification still fails safe as blocked.
       session:
         enabled: true
         impersonate: chrome
@@ -67,27 +28,7 @@ sources:
         # Browser challenge clear can take ~6 min under micro-VM contention.
         bootstrap_timeout_seconds: 360
     schedule:
-      mode: adaptive
-      discovery_interval_minutes: 720
-      product_refresh_after_minutes: 1440
-      browse_refresh_minutes: 20160
-      browse_index_interval_minutes: 1440
-      # At ~1 request/hour ~13-24 browse pages/day remain after priorities;
-      # a full 709-page sweep takes roughly 50-60 days. Keep sweeps alive long
-      # enough to complete instead of aborting/restarting them every 20 days.
-      sweep_max_age_minutes: 129600
-      # Controlled speed trial after the 2026-12-29 16:44 AEDT cooldown:
-      # 30-minute spacing (~2 requests/hour). Earlier tests were challenged at
-      # 5m after ~4 requests and 15m after ~5; revert to 60 if this blocks.
-      # Keep Coles steady (5m cron); do not set browse_backfill_spacing_minutes.
-      min_spacing_minutes: 30
-      withdraw_after_missing_sweeps: 2
-      # Repeated challenges escalate 4h -> 12h -> 24h -> 48h; the level only
-      # steps down after a 24h challenge-free period.
-      cooldown_minutes: [240, 720, 1440, 2880]
-      cooldown_step_down_minutes: 1440
-      failure_backoff_minutes: [15, 30, 60, 120, 360]
-      jitter_ratio: 0.1
+      mode: manual
   aldi:
     adapter: aldi
     enabled: true

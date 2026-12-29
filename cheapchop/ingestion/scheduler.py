@@ -32,7 +32,8 @@ DEFAULT_COOLDOWN_MINUTES = (240, 720, 1440, 2880)
 class SchedulePolicy:
     """Per-source cadence. Timings are in minutes so sources.yml stays readable."""
 
-    mode: str = "interval"  # "interval" (full run) or "adaptive" (one due request)
+    # "interval" (full run), "adaptive" (one due request), or "manual" (never scheduled)
+    mode: str = "interval"
     interval_minutes: int = 720
     discovery_interval_minutes: int = 720
     product_refresh_after_minutes: int = 1440
@@ -56,8 +57,10 @@ class SchedulePolicy:
     def from_dict(cls, data: Mapping[str, Any] | None) -> "SchedulePolicy":
         raw = dict(data or {})
         mode = str(raw.get("mode", "interval")).lower()
-        if mode not in ("interval", "adaptive"):
-            raise ValueError(f"schedule.mode must be 'interval' or 'adaptive', got {mode!r}")
+        if mode not in ("interval", "adaptive", "manual"):
+            raise ValueError(
+                f"schedule.mode must be 'interval', 'adaptive' or 'manual', got {mode!r}"
+            )
 
         def positive_int(key: str, default: int) -> int:
             value = raw.get(key)
@@ -299,6 +302,14 @@ class IngestionScheduler:
             raise KeyError(f"adapter not registered: {source_id}")
         policy = self.policy_for(source_id)
         now = ensure_aware(self.clock())
+        if policy.mode == "manual":
+            return TickResult(
+                source_id=source_id,
+                action="skipped",
+                status="skipped",
+                mode="manual",
+                message="manual schedule",
+            )
         if policy.mode == "adaptive":
             return self._tick_adaptive(source_id, policy, now)
         return self._tick_interval(source_id, policy, now)
