@@ -470,7 +470,6 @@ def create_app(
     cache_dir = settings.read_cache_dir
     read_cache: dict[Any, tuple[float, Any]] = {}
     read_cache_lock = Lock()
-    scope_build_lock = Lock()
     build_locks: dict[Any, Lock] = {}
     stale_refreshing: set[Any] = set()
     persisted_cache_names = {
@@ -672,33 +671,28 @@ def create_app(
     def cached_group_scope(
         session: Session, needle: str, collapse_units: bool = False
     ):
-        key = ("group_scope", needle, collapse_units)
-        scope = cache_get(key)
-        if scope is None:
-            # Serialise cold scope builds so a cache expiry cannot trigger
-            # several identical full-catalogue queries at once.
-            with scope_build_lock:
-                scope = cache_get(key)
-                if scope is None:
-                    from cheapchop.catalogue.queries import (
-                        build_group_scope_base,
-                        build_group_scope_from_base,
-                    )
+        from cheapchop.catalogue.queries import (
+            build_group_scope_base,
+            build_group_scope_from_base,
+        )
 
-                    base = cache_get(("group_scope_base",))
-                    if base is None:
-                        base = build_group_scope_base(session)
-                        cache_set(("group_scope_base",), base)
-                    scope = cache_set(
-                        key,
-                        build_group_scope_from_base(
-                            session,
-                            base,
-                            q=needle or None,
-                            collapse_units=collapse_units,
-                        ),
-                    )
-        return scope
+        def build_base(scope_session: Session):
+            return build_group_scope_base(scope_session)
+
+        cached_object(("group_scope_base",), build_base)
+
+        def build_scope(scope_session: Session):
+            base = cached_object(("group_scope_base",), build_base)
+            return build_group_scope_from_base(
+                scope_session,
+                base,
+                q=needle or None,
+                collapse_units=collapse_units,
+            )
+
+        return cached_object(
+            ("group_scope", needle, collapse_units), build_scope
+        )
 
     if settings.api_token:
         @app.middleware("http")

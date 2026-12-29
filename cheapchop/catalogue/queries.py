@@ -8,7 +8,7 @@ from typing import Any, Sequence
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, false, func, or_, select, tuple_
+from sqlalchemy import and_, case, false, func, or_, select, text, tuple_
 from sqlalchemy.orm import Session
 
 from .constants import COMPARABLE_CONFIDENCE
@@ -305,6 +305,36 @@ def _active_mapped_sku_ids(session: Session) -> set[UUID]:
     )
 
 
+def _freshness_metadata(session: Session) -> tuple[dict[str, int], set[UUID]]:
+    """Fetch health windows and tracked SKU ids in one round-trip."""
+    rows = session.execute(
+        text(
+            """
+            SELECT 'h' AS kind, retailer_id AS key, max(stale_after_minutes)::text AS value
+            FROM source_health
+            WHERE stale_after_minutes IS NOT NULL
+            GROUP BY retailer_id
+            UNION ALL
+            SELECT 'm' AS kind, retailer_sku_id::text AS key, NULL AS value
+            FROM sku_matches
+            WHERE active IS TRUE
+            """
+        )
+    ).all()
+    health: dict[str, int] = {}
+    mapped: set[UUID] = set()
+    for kind, key, value in rows:
+        if kind == "h":
+            if value is not None:
+                health[key] = int(value)
+        elif kind == "m":
+            try:
+                mapped.add(UUID(key))
+            except (TypeError, ValueError):
+                continue
+    return health, mapped
+
+
 def _offer_freshness_sql(
     *,
     now: datetime,
@@ -394,8 +424,7 @@ def current_inventory(
     """
     settings = settings or Settings()
     now = _aware(now or datetime.now(timezone.utc))
-    health = _health_windows(session)
-    tracked_ids = _active_mapped_sku_ids(session)
+    health, tracked_ids = _freshness_metadata(session)
     today = local_today(now, settings.schedule_timezone)
     fresh_expr = _offer_freshness_sql(
         now=now,
@@ -2037,8 +2066,7 @@ def _group_summaries_map(
     if not groups:
         return {}
     by_id = {group.id: group for group in groups}
-    health = _health_windows(session)
-    mapped_ids = _active_mapped_sku_ids(session)
+    health, mapped_ids = _freshness_metadata(session)
     today = local_today(now, settings.schedule_timezone)
     fresh_expr = _offer_freshness_sql(
         now=now,
@@ -2112,9 +2140,7 @@ def _group_summaries_map(
         counts[group_id][1] += 1
         if not is_comparable:
             continue
-        unit_price = float(
-            (Decimal(price_cents) / base_quantity).quantize(Decimal("0.0001"))
-        )
+        unit_price = round(price_cents / float(base_quantity), 4)
         sort_key = (
             unit_price,
             price_cents,
@@ -2281,6 +2307,7 @@ class SpecialsBase:
     health: dict[str, int] = field(default_factory=dict)
     tracked_ids: frozenset[UUID] = field(default_factory=frozenset)
     today: date | None = None
+    orders: dict[str, tuple[_SpecialCandidate, ...]] = field(default_factory=dict)
 
 
 def _special_filter_and_signal():
@@ -2320,8 +2347,7 @@ def build_specials_base(
     settings = settings or Settings()
     now = _aware(now or datetime.now(timezone.utc))
     special_filter = _special_filter_and_signal()
-    health = _health_windows(session)
-    mapped_ids = _active_mapped_sku_ids(session)
+    health, mapped_ids = _freshness_metadata(session)
     today = local_today(now, settings.schedule_timezone)
     fresh_expr = _offer_freshness_sql(
         now=now,
@@ -2474,6 +2500,21 @@ def build_specials_base(
         health=health,
         tracked_ids=frozenset(mapped_ids),
         today=today,
+        orders={
+            "discount": tuple(collapsed),
+            "unit": tuple(
+                sorted(
+                    collapsed,
+                    key=lambda item: _specials_card_sort_key(item, "unit"),
+                )
+            ),
+            "ending": tuple(
+                sorted(
+                    collapsed,
+                    key=lambda item: _specials_card_sort_key(item, "ending"),
+                )
+            ),
+        },
     )
 
 
@@ -2509,7 +2550,8 @@ def list_specials_page(
             all(token in blob for token in tokens) for blob in item.search_blobs
         )
 
-    matching = [item for item in base.candidates if matches_query(item)]
+    ordered_candidates = base.orders.get(sort_name, base.candidates)
+    matching = [item for item in ordered_candidates if matches_query(item)]
     retailer_counts: dict[str, tuple[str, int]] = {}
     category_counts: dict[str, int] = {}
     for item in matching:
@@ -2528,7 +2570,8 @@ def list_specials_page(
         if (not retailer_id or item.retailer_id == retailer_id)
         and (not category or item.group_category == category)
     ]
-    filtered.sort(key=lambda item: _specials_card_sort_key(item, sort_name))
+    if not base.orders:
+        filtered.sort(key=lambda item: _specials_card_sort_key(item, sort_name))
     total = len(filtered)
     if limit is None:
         page = filtered[offset:]
@@ -2852,9 +2895,16 @@ def list_products(
         )
     else:
         ordered = stmt.order_by(RetailerSku.retailer_id, RetailerSku.name)
-    rows = session.execute(
-        ordered.offset(offset).limit(limit)
-    ).all()
+    page_stmt = ordered.add_columns(
+        func.count().over().label("_total_count")
+    ).offset(offset).limit(limit)
+    page_rows = session.execute(page_stmt).all()
+    if page_rows:
+        total = int(page_rows[0][-1])
+        rows = [tuple(row[:-1]) for row in page_rows]
+    else:
+        total = (session.scalar(count_stmt) or 0) if offset else 0
+        rows = []
     sku_ids = [row[0] for row in rows]
     group_map: dict[UUID, tuple[str, str, Decimal]] = {}
     if sku_ids:
@@ -2878,8 +2928,7 @@ def list_products(
         ).all()
         for member_sku_id, slug, name, confidence in membership_rows:
             group_map.setdefault(member_sku_id, (slug, name, confidence))
-    health = _health_windows(session)
-    tracked_ids = _active_mapped_sku_ids(session)
+    health, tracked_ids = _freshness_metadata(session)
     results: list[ProductSummary] = []
     for (
         sku_id,

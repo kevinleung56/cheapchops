@@ -53,12 +53,12 @@ services:
     expose:
       - "8000"
     healthcheck:
+      # Lightweight bash TCP probe avoids spawning a Python interpreter every
+      # 30s on the micro VM (which costs measurable CPU there).
       test:
         [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'",
         ]
       interval: 30s
       timeout: 5s
