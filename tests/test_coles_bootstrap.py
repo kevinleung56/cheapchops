@@ -542,3 +542,15 @@ def test_isolated_bootstrapper_kills_hung_browser_and_times_out(monkeypatch):
         bootstrapper.bootstrap()
 
     assert real_time.monotonic() - started < 5
+
+
+def test_browser_user_agent_uses_major_chrome_version(monkeypatch):
+    class Result:
+        stdout = "Chromium 156.0.8078.159 built on Debian GNU/Linux 13 (trixie)"
+
+    monkeypatch.setattr(bootstrap_module.subprocess, "run", lambda *args, **kwargs: Result())
+
+    assert SeleniumBaseBootstrapper()._browser_user_agent() == (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+    )

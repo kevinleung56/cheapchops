@@ -244,11 +244,11 @@ class SeleniumBaseBootstrapper:
             ).stdout
         except Exception:
             output = ""
-        match = re.search(r"(\d+\.\d+\.\d+\.\d+)", output or "")
-        version = match.group(1) if match else "156.0.8078.159"
+        match = re.search(r"(\d+)\.\d+\.\d+\.\d+", output or "")
+        major = match.group(1) if match else "156"
         return (
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            f"(KHTML, like Gecko) Chrome/{version} Safari/537.36"
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
         )
 
     def _run_browser(
