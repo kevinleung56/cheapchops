@@ -57,11 +57,18 @@ class FakeCDP:
         self.cookie_error = cookie_error
         self.get_error = get_error
         self.opened_url = None
+        self.seeded_cookies = []
+        self.events = []
         self.page_calls = 0
         self.cookie_calls = 0
 
+    def set_all_cookies(self, cookies):
+        self.seeded_cookies.extend(cookies)
+        self.events.append("seed")
+
     def get(self, url):
         self.opened_url = url
+        self.events.append("get")
         if self.get_error is not None:
             raise self.get_error
 
@@ -408,6 +415,28 @@ def test_bootstrapper_page_fetches_target_url_and_returns_html(monkeypatch):
     assert cdp.opened_url == target
 
 
+def test_bootstrapper_seeds_persisted_cookies_before_navigation(monkeypatch):
+    install_fake_clock(monkeypatch)
+    target = "https://www.coles.com.au/browse/all?page=3"
+    cdp = FakeCDP(pages=[REAL_PAGE], cookies=[COLES_COOKIE])
+    created = install_fake_sb(monkeypatch, cdp=cdp)
+
+    result = SeleniumBaseBootstrapper(timeout_seconds=5).bootstrap_page(
+        target, cookies=[COLES_COOKIE, EVIL_COOKIE]
+    )
+
+    assert result.cookies == [COLES_COOKIE]
+    assert cdp.events == ["seed", "get"]
+    assert [cookie.name for cookie in cdp.seeded_cookies] == ["reese84"]
+    seeded = cdp.seeded_cookies[0]
+    assert seeded.value == "token"
+    assert seeded.domain == ".coles.com.au"
+    assert seeded.path == "/"
+    assert seeded.secure is True
+    assert seeded.http_only is True
+    assert seeded.expires == 1893456000.0
+
+
 def test_bootstrapper_waits_through_challenge_to_real_page(monkeypatch):
     clock = install_fake_clock(monkeypatch)
     cdp = FakeCDP(
@@ -615,7 +644,7 @@ def test_isolated_bootstrapper_kills_hung_browser_and_times_out(monkeypatch):
     monkeypatch.setattr(
         SeleniumBaseBootstrapper,
         "_run_browser",
-        lambda self, sb_class, skip_cleanup=False, deadline=None, target_url=None: real_time.sleep(30),
+        lambda self, sb_class, skip_cleanup=False, deadline=None, target_url=None, cookies=None: real_time.sleep(30),
     )
     bootstrapper = SeleniumBaseBootstrapper(timeout_seconds=1, isolate=True)
     started = real_time.monotonic()

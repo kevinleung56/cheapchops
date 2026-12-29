@@ -100,9 +100,11 @@ class FakePageBootstrapper(FakeBootstrapper):
         super().__init__(**kwargs)
         self.body = body
         self.page_urls = []
+        self.seeded_cookies = []
 
-    def bootstrap_page(self, url):
+    def bootstrap_page(self, url, cookies=None):
         self.page_urls.append(url)
+        self.seeded_cookies.append(list(cookies or []))
         self.calls += 1
         if self.error is not None:
             raise self.error
@@ -248,6 +250,10 @@ def test_challenge_bootstraps_once_imports_cookies_and_retries(tmp_path):
 
 def test_challenge_browser_fetches_target_page_and_skips_curl_retry(tmp_path):
     session = FakeSession([FakeResponse(body=CHALLENGE_BODY)])
+    load_cookie_records_into_jar(
+        session.cookies.jar,
+        [_record("incap_ses_1", value="existing")],
+    )
     bootstrap = FakePageBootstrapper()
     client = _client(tmp_path, session, bootstrap=bootstrap)
     request = _request()
@@ -256,6 +262,9 @@ def test_challenge_browser_fetches_target_page_and_skips_curl_retry(tmp_path):
 
     assert bootstrap.calls == 1
     assert bootstrap.page_urls == [request.url]
+    assert [cookie["name"] for cookie in bootstrap.seeded_cookies[0]] == [
+        "incap_ses_1"
+    ]
     assert len(session.calls) == 1
     assert "reese84" in _cookie_names(session.cookies.jar)
     assert result.response is not None

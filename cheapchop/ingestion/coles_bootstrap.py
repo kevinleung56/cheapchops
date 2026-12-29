@@ -130,6 +130,7 @@ def _bootstrap_child(
     options: dict[str, Any],
     deadline: float,
     target_url: str | None,
+    cookies: list[dict[str, Any]] | None,
 ) -> None:
     """Run the browser in a separate process group so it can be killed."""
     try:
@@ -139,7 +140,10 @@ def _bootstrap_child(
     try:
         bootstrapper = SeleniumBaseBootstrapper(**options, isolate=False)
         result = bootstrapper._bootstrap_in_process(
-            skip_cleanup=True, deadline=deadline, target_url=target_url
+            skip_cleanup=True,
+            deadline=deadline,
+            target_url=target_url,
+            cookies=cookies,
         )
         connection.send(("ok", result))
     except BaseException as exc:  # noqa: BLE001 - forwarded to the parent
@@ -182,15 +186,22 @@ class SeleniumBaseBootstrapper:
         }
 
     def bootstrap(self) -> list[dict[str, Any]]:
-        return self._bootstrap(target_url=None).cookies
+        return self._bootstrap(target_url=None, cookies=None).cookies
 
-    def bootstrap_page(self, url: str) -> ChallengeBootstrapResult:
-        return self._bootstrap(target_url=url)
+    def bootstrap_page(
+        self, url: str, cookies: list[dict[str, Any]] | None = None
+    ) -> ChallengeBootstrapResult:
+        return self._bootstrap(target_url=url, cookies=cookies)
 
-    def _bootstrap(self, *, target_url: str | None) -> ChallengeBootstrapResult:
+    def _bootstrap(
+        self,
+        *,
+        target_url: str | None,
+        cookies: list[dict[str, Any]] | None,
+    ) -> ChallengeBootstrapResult:
         if self.isolate:
-            return self._bootstrap_isolated(target_url=target_url)
-        return self._bootstrap_in_process(target_url=target_url)
+            return self._bootstrap_isolated(target_url=target_url, cookies=cookies)
+        return self._bootstrap_in_process(target_url=target_url, cookies=cookies)
 
     def _bootstrap_in_process(
         self,
@@ -198,6 +209,7 @@ class SeleniumBaseBootstrapper:
         skip_cleanup: bool = False,
         deadline: float | None = None,
         target_url: str | None = None,
+        cookies: list[dict[str, Any]] | None = None,
     ) -> ChallengeBootstrapResult:
         try:
             from seleniumbase import SB
@@ -210,6 +222,7 @@ class SeleniumBaseBootstrapper:
                 skip_cleanup=skip_cleanup,
                 deadline=deadline,
                 target_url=target_url,
+                cookies=cookies,
             )
         except BootstrapError:
             raise
@@ -217,10 +230,13 @@ class SeleniumBaseBootstrapper:
             raise BootstrapError(f"{type(exc).__name__}: {exc}") from exc
 
     def _bootstrap_isolated(
-        self, *, target_url: str | None = None
+        self,
+        *,
+        target_url: str | None = None,
+        cookies: list[dict[str, Any]] | None = None,
     ) -> ChallengeBootstrapResult:
         if "fork" not in multiprocessing.get_all_start_methods():
-            return self._bootstrap_in_process(target_url=target_url)
+            return self._bootstrap_in_process(target_url=target_url, cookies=cookies)
         context = multiprocessing.get_context("fork")
         parent_connection, child_connection = context.Pipe(duplex=False)
         budget = max(1, self.timeout_seconds) + LAUNCH_GRACE_SECONDS
@@ -228,7 +244,13 @@ class SeleniumBaseBootstrapper:
         child_deadline = time.monotonic() + max(0.5, budget - margin)
         process = context.Process(
             target=_bootstrap_child,
-            args=(child_connection, self._options(), child_deadline, target_url),
+            args=(
+                child_connection,
+                self._options(),
+                child_deadline,
+                target_url,
+                cookies,
+            ),
             daemon=True,
         )
         process.start()
@@ -309,6 +331,46 @@ class SeleniumBaseBootstrapper:
             f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
         )
 
+    def _cdp_cookie_params(
+        self, cookies: list[dict[str, Any]] | None
+    ) -> list[Any]:
+        if not cookies:
+            return []
+        try:
+            from mycdp.network import CookieParam
+        except Exception:
+            return []
+        params: list[Any] = []
+        for record in cookies:
+            if not isinstance(record, Mapping):
+                continue
+            name = record.get("name")
+            value = record.get("value")
+            domain = record.get("domain")
+            if not all(isinstance(field, str) for field in (name, value, domain)):
+                continue
+            if not is_coles_cookie_domain(domain):
+                continue
+            path = record.get("path")
+            if not isinstance(path, str) or not path:
+                path = "/"
+            valid_expiry, expires = normalise_cookie_expiry(record.get("expires"))
+            if not valid_expiry:
+                continue
+            http_only = record.get("httpOnly", record.get("http_only", False))
+            params.append(
+                CookieParam(
+                    name=name,
+                    value=value,
+                    domain=domain,
+                    path=path,
+                    secure=bool(record.get("secure", False)),
+                    http_only=bool(http_only),
+                    expires=expires,
+                )
+            )
+        return params
+
     def _run_browser(
         self,
         sb_class: Any,
@@ -316,6 +378,7 @@ class SeleniumBaseBootstrapper:
         skip_cleanup: bool = False,
         deadline: float | None = None,
         target_url: str | None = None,
+        cookies: list[dict[str, Any]] | None = None,
     ) -> ChallengeBootstrapResult:
         sb_kwargs: dict[str, Any] = {
             "uc": True,
@@ -342,6 +405,13 @@ class SeleniumBaseBootstrapper:
                 raise BootstrapError("CDP mode unavailable after opening about:blank")
             if deadline is not None and time.monotonic() >= deadline:
                 raise BootstrapError("browser bootstrap timed out before opening Coles")
+            params = self._cdp_cookie_params(cookies)
+            set_cookies = getattr(cdp, "set_all_cookies", None)
+            if params and callable(set_cookies):
+                try:
+                    set_cookies(params)
+                except Exception:
+                    pass
             target = target_url or self.homepage_url
             cdp.get(target)
             source = self._wait_for_homepage(cdp, deadline=deadline)

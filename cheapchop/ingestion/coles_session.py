@@ -364,7 +364,9 @@ class ColesSessionClient:
         try:
             bootstrap_page = getattr(self.bootstrap, "bootstrap_page", None)
             if callable(bootstrap_page):
-                boot_result = bootstrap_page(request.url)
+                boot_result = bootstrap_page(
+                    request.url, cookies=cookie_records_from_jar(jar)
+                )
                 cookies = boot_result.cookies
                 page_body = boot_result.body
                 page_url = boot_result.url or request.url
