@@ -368,6 +368,26 @@ def test_bootstrapper_opens_with_direct_cdp_and_harvests_cdp_cookies(monkeypatch
     assert browser.cookie_calls == 0
 
 
+def test_bound_connection_wait_caps_only_unbounded_page_waits():
+    import asyncio
+
+    class Connection:
+        def __init__(self):
+            self.seen = []
+
+        async def wait(self, t=None):
+            self.seen.append(t)
+
+    original = Connection.wait
+    restore = bootstrap_module._bound_connection_wait(Connection, 2.0)
+    connection = Connection()
+    asyncio.run(Connection.wait(connection))
+    asyncio.run(Connection.wait(connection, 9))
+    assert connection.seen == [2.0, 9]
+    restore()
+    assert Connection.wait is original
+
+
 def test_bootstrapper_page_fetches_target_url_and_returns_html(monkeypatch):
     install_fake_clock(monkeypatch)
     target = "https://www.coles.com.au/browse/all?page=3"

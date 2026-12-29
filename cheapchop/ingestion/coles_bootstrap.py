@@ -8,6 +8,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from cheapchop.ingestion.challenges import looks_like_imperva_challenge
@@ -86,6 +87,38 @@ def normalise_browser_cookies(cookies: Iterable[Any]) -> list[dict[str, Any]]:
 
 LAUNCH_GRACE_SECONDS = 150
 ISOLATION_POLL_SECONDS = 0.2
+CDP_HANDSHAKE_WAIT_SECONDS = 2.0
+
+
+def _bound_connection_wait(connection_cls: Any, seconds: float) -> Any:
+    original = connection_cls.wait
+
+    async def bounded_wait(self: Any, t: int | float | None = None) -> Any:
+        return await original(self, seconds if t is None else t)
+
+    # SeleniumBase's Connection metaclass blocks normal class attribute
+    # assignment, so bypass it explicitly for this scoped patch.
+    type.__setattr__(connection_cls, "wait", bounded_wait)
+
+    def restore() -> None:
+        type.__setattr__(connection_cls, "wait", original)
+
+    return restore
+
+
+@contextmanager
+def _bounded_page_wait(seconds: float = CDP_HANDSHAKE_WAIT_SECONDS):
+    """Cap SeleniumBase's unbounded page.wait() during CDP mode handshake."""
+    try:
+        from seleniumbase.undetected.cdp_driver.connection import Connection
+    except Exception:
+        yield
+        return
+    restore = _bound_connection_wait(Connection, seconds)
+    try:
+        yield
+    finally:
+        restore()
 DEFAULT_BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
@@ -300,7 +333,10 @@ class SeleniumBaseBootstrapper:
             # Activate CDP mode on a blank page first. Calling
             # uc_open_with_cdp_mode(Coles URL) waits indefinitely for page
             # idle; CDPMethods.get (driver.cdp.get) uses bounded waits.
-            sb.driver.uc_open_with_cdp_mode("about:blank")
+            # The handshake itself also calls page.wait() without a timeout,
+            # so cap it while activating on about:blank.
+            with _bounded_page_wait():
+                sb.driver.uc_open_with_cdp_mode("about:blank")
             cdp = getattr(sb.driver, "cdp", None)
             if cdp is None:
                 raise BootstrapError("CDP mode unavailable after opening about:blank")
