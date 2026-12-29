@@ -70,6 +70,7 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 "ix_product_group_memberships_active_sku",
                 "ix_retailer_skus_active_id",
                 "ix_locations_default",
+                "ix_retailer_skus_search_text_trgm",
             } <= indexes
             schedule_columns = {
                 row[0]
@@ -87,6 +88,22 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 )
             }
             assert "attributes" in membership_columns
+            group_columns = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name='product_groups'"
+                )
+            }
+            assert {"member_count", "comparable_offer_count"} <= group_columns
+            sku_columns = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name='retailer_skus'"
+                )
+            }
+            assert "search_text" in sku_columns
             run_columns = {
                 row[0]
                 for row in conn.execute(

@@ -4819,8 +4819,67 @@ def _rebuild_groups_incremental(
         if group.active != wanted:
             group.active = wanted
             builder.summary.groups_updated += 1
+    _refresh_group_scope_counts(session, affected_groups)
     session.flush()
     return builder.summary
+
+
+def _refresh_group_scope_counts(
+    session: Session, group_ids: Iterable[Any] | None = None
+) -> None:
+    """Maintain the cached member/comparable counts used by the catalogue."""
+    ids = None if group_ids is None else {gid for gid in group_ids if gid is not None}
+    if ids is not None and not ids:
+        return
+    member_stmt = (
+        select(ProductGroupMembership.group_id, func.count())
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+        )
+    )
+    if ids is not None:
+        member_stmt = member_stmt.where(ProductGroupMembership.group_id.in_(ids))
+    member_counts = dict(
+        session.execute(member_stmt.group_by(ProductGroupMembership.group_id)).all()
+    )
+    comparable_stmt = (
+        select(ProductGroupMembership.group_id, func.count())
+        .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
+        .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
+        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
+        .join(Location, Location.id == CurrentPrice.location_id)
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+            ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
+            ProductGroupMembership.base_unit == ProductGroup.default_unit,
+            ProductGroup.active.is_(True),
+            RetailerSku.active.is_(True),
+            Retailer.active.is_(True),
+            Location.is_default.is_(True),
+        )
+    )
+    if ids is not None:
+        comparable_stmt = comparable_stmt.where(
+            ProductGroupMembership.group_id.in_(ids)
+        )
+    comparable_counts = dict(
+        session.execute(
+            comparable_stmt.group_by(ProductGroupMembership.group_id)
+        ).all()
+    )
+    group_stmt = select(ProductGroup).where(ProductGroup.active.is_(True))
+    if ids is not None:
+        group_stmt = group_stmt.where(ProductGroup.id.in_(ids))
+    for group in session.scalars(group_stmt).all():
+        members = int(member_counts.get(group.id, 0))
+        comparable = int(comparable_counts.get(group.id, 0))
+        if group.member_count != members:
+            group.member_count = members
+        if group.comparable_offer_count != comparable:
+            group.comparable_offer_count = comparable
 
 
 def rebuild_groups(
@@ -5047,6 +5106,8 @@ def rebuild_groups(
             group.active = wanted
             builder.summary.groups_updated += 1
     session.flush()
+    _refresh_group_scope_counts(session)
+    session.flush()
     prune_inactive_auto_groups(session)
     return builder.summary
 
@@ -5151,12 +5212,14 @@ def assign_sku_to_group(
         )
     ).all()
     target: ProductGroupMembership | None = None
+    affected_groups = {group.id}
     for membership in memberships:
         if membership.group_id == group.id:
             target = membership
             continue
         if membership.active:
             membership.active = False
+            affected_groups.add(membership.group_id)
     if target is None:
         target = ProductGroupMembership(
             group_id=group.id,
@@ -5185,6 +5248,8 @@ def assign_sku_to_group(
     sku.attributes = attrs
     group.active = True
     session.flush()
+    _refresh_group_scope_counts(session, affected_groups)
+    session.flush()
     return sku, group
 
 
@@ -5208,6 +5273,7 @@ def unassign_sku_grouping(session: Session, *, public_id: str) -> RetailerSku:
         select(ProductGroup).where(ProductGroup.id.in_(affected))
     ).all():
         _refresh_group_active(session, group)
+    _refresh_group_scope_counts(session, affected)
     session.flush()
     return sku
 
@@ -5266,10 +5332,14 @@ def merge_groups(
     source.active = False
     _refresh_group_active(session, target)
     session.flush()
+    _refresh_group_scope_counts(session, (target.id, source.id))
+    session.flush()
     return {"moved": moved, "collapsed": collapsed}
 
 
 def audit_groups(session: Session) -> dict[str, Any]:
+    _refresh_group_scope_counts(session)
+    session.flush()
     groups = session.scalars(
         select(ProductGroup).where(ProductGroup.active.is_(True))
     ).all()

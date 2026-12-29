@@ -618,6 +618,57 @@ def create_app(
             _store_encoded(key, encoded)
             return _json_response(encoded)
 
+    def _refresh_object_worker(key: Any, builder) -> None:
+        try:
+            with _key_lock(key):
+                with read_cache_lock:
+                    entry = read_cache.get(key)
+                    if entry is not None and entry[0] > monotonic():
+                        return
+                with get_session_factory()() as refresh_session:
+                    value = builder(refresh_session)
+                cache_set(key, value)
+        except Exception:
+            logger.warning("read-cache object refresh failed for %r", key, exc_info=True)
+        finally:
+            with read_cache_lock:
+                stale_refreshing.discard(key)
+
+    def cached_object(key: Any, builder) -> Any:
+        """Return a cached Python object, serving stale values while refreshing."""
+        now_mono = monotonic()
+        serve = None
+        spawn = False
+        with read_cache_lock:
+            entry = read_cache.get(key)
+            if entry is not None:
+                read_cache.pop(key)
+                read_cache[key] = entry
+                expires_at, value = entry
+                serve = value
+                if expires_at <= now_mono and key not in stale_refreshing:
+                    stale_refreshing.add(key)
+                    spawn = True
+        if spawn:
+            Thread(
+                target=_refresh_object_worker,
+                args=(key, builder),
+                daemon=True,
+                name="cheapchop-object-refresh",
+            ).start()
+        if serve is not None:
+            return serve
+        lock = _key_lock(key)
+        with lock:
+            with read_cache_lock:
+                entry = read_cache.get(key)
+                if entry is not None and entry[0] > monotonic():
+                    return entry[1]
+            with get_session_factory()() as session:
+                value = builder(session)
+            cache_set(key, value)
+            return value
+
     def cached_group_scope(
         session: Session, needle: str, collapse_units: bool = False
     ):
@@ -830,8 +881,14 @@ def create_app(
         limit: int,
         offset: int,
     ) -> dict[str, Any]:
-        from cheapchop.catalogue.queries import list_specials_page
+        from cheapchop.catalogue.queries import build_specials_base, list_specials_page
 
+        base = cached_object(
+            ("specials:base",),
+            lambda base_session: build_specials_base(
+                base_session, settings=settings
+            ),
+        )
         result = list_specials_page(
             session,
             retailer_id=retailer,
@@ -841,6 +898,7 @@ def create_app(
             limit=limit,
             offset=offset,
             settings=settings,
+            base=base,
         )
         retailers = [
             {
@@ -1237,6 +1295,17 @@ def create_app(
             try:
                 with get_session_factory()() as warm_scope_session:
                     cached_group_scope(warm_scope_session, "", True)
+            except Exception:
+                pass
+            try:
+                from cheapchop.catalogue.queries import build_specials_base
+
+                cached_object(
+                    ("specials:base",),
+                    lambda specials_session: build_specials_base(
+                        specials_session, settings=settings
+                    ),
+                )
             except Exception:
                 pass
 

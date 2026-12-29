@@ -1051,3 +1051,111 @@ def test_specials_sql_freshness_filter_handles_windows_tracked_and_manual(sessio
         "iga_fresh-manual",
         "coles_tracked-coles",
     }
+
+
+def test_list_specials_reuses_prebuilt_base_across_filters(session_factory):
+    from datetime import datetime, timezone
+
+    from cheapchop.catalogue.queries import build_specials_base
+
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        coles_sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="base-special-coles",
+            name="Base Special Coles",
+            price_cents=250,
+            regular_price_cents=400,
+            offer_kind="promotion",
+            promotion_label="Half Price",
+            valid_until=(now + timedelta(days=2)).date(),
+            item_slug="base-special",
+            observed_at=now,
+            last_checked_at=now,
+        )
+        link_group(
+            session,
+            ensure_group(session, "base-special", category="produce"),
+            coles_sku,
+        )
+        aldi_sku, _ = add_offer(
+            session,
+            retailer_id="aldi",
+            external_sku="base-special-aldi",
+            name="Base Special ALDI",
+            price_cents=300,
+            regular_price_cents=500,
+            offer_kind="promotion",
+            promotion_label="40% Off",
+            valid_until=(now + timedelta(days=2)).date(),
+            item_slug="base-special-aldi",
+            observed_at=now,
+            last_checked_at=now,
+        )
+        link_group(
+            session,
+            ensure_group(session, "base-special-aldi", category="pantry"),
+            aldi_sku,
+        )
+        session.commit()
+
+    with session_factory() as session:
+        base = build_specials_base(session, now=now)
+        all_page = list_specials_page(session, now=now, base=base)
+        coles_page = list_specials_page(
+            session, now=now, base=base, retailer_id="coles"
+        )
+        assert all_page.total == 2
+        assert coles_page.total == 1
+        assert coles_page.specials[0].group_slug == "base-special"
+
+
+def test_specials_endpoint_caches_shared_base_across_filter_requests(
+    session_factory, tmp_path, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    from cheapchop.api.app import create_app
+    from cheapchop.catalogue import queries as queries_module
+
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        sku, _ = add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="shared-base-special",
+            name="Shared Base Special",
+            price_cents=250,
+            regular_price_cents=400,
+            offer_kind="promotion",
+            promotion_label="Half Price",
+            valid_until=(now + timedelta(days=2)).date(),
+            item_slug="shared-base-special",
+            observed_at=now,
+            last_checked_at=now,
+        )
+        link_group(
+            session,
+            ensure_group(session, "shared-base-special", category="produce"),
+            sku,
+        )
+        session.commit()
+
+    calls = []
+    original = queries_module.build_specials_base
+
+    def counting_base(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(queries_module, "build_specials_base", counting_base)
+    settings = Settings(raw_data_dir=tmp_path / "raw", config_dir=tmp_path / "config")
+    app = create_app(settings=settings, session_factory=session_factory)
+    with TestClient(app) as test_client:
+        first = test_client.get("/v1/specials")
+        second = test_client.get("/v1/specials", params={"retailer": "coles"})
+    assert first.status_code == 200 and second.status_code == 200
+    assert first.json()["total"] == 1
+    assert second.json()["total"] == 1
+    assert len(calls) == 1

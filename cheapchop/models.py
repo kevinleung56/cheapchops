@@ -8,6 +8,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Computed,
     Date,
     DateTime,
     ForeignKey,
@@ -110,6 +111,14 @@ class RetailerSku(Base):
     name: Mapped[str] = mapped_column(String(400), nullable=False)
     brand: Mapped[str | None] = mapped_column(String(160))
     size_text: Mapped[str | None] = mapped_column(String(160))
+    search_text: Mapped[str | None] = mapped_column(
+        Text,
+        Computed(
+            "lower(coalesce(name, '') || ' ' || coalesce(brand, '') || ' ' || "
+            "coalesce(size_text, '') || ' ' || coalesce(external_sku, ''))",
+            persisted=True,
+        ),
+    )
     pack_quantity: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
     pack_unit: Mapped[str | None] = mapped_column(String(16))
     unit_price_cents: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
@@ -294,6 +303,8 @@ class ProductGroup(Base):
     attributes: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     source: Mapped[str] = mapped_column(String(16), nullable=False, default="auto")
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    member_count: Mapped[int | None] = mapped_column(Integer)
+    comparable_offer_count: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )

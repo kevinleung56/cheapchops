@@ -1178,3 +1178,50 @@ def test_current_inventory_counts_freshness_tiers_and_windows(session):
     }
     assert inventory["sources"][("aldi", "automated")]["fresh"] == 0
     assert inventory["sources"][("iga", "manual")]["fresh"] == 1
+
+
+def test_rebuild_groups_populates_cached_scope_counts_and_search_text(session):
+    from cheapchop.catalogue.grouping import rebuild_groups
+    from cheapchop.catalogue.queries import build_group_scope_base
+    from cheapchop.models import ProductGroup, RetailerSku
+
+    sku1, _ = add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="milk-cached-1",
+        name="Cached Search Milk 2L",
+        size_text="2L",
+        price_cents=300,
+        item_slug="milk",
+        category_path="Dairy",
+    )
+    sku2, _ = add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="milk-cached-2",
+        name="Cached Search Milk 1L",
+        size_text="1L",
+        price_cents=200,
+        item_slug="milk",
+        category_path="Dairy",
+    )
+    sku1.brand = "TestBrand"
+    rebuild_groups(session)
+    session.commit()
+
+    session.refresh(sku1)
+    assert "cached search milk" in (sku1.search_text or "")
+    assert "testbrand" in (sku1.search_text or "")
+    assert "milk-cached-1" in (sku1.search_text or "")
+
+    group = session.scalars(
+        select(ProductGroup).where(ProductGroup.slug == "milk")
+    ).one()
+    assert group.member_count == 2
+    assert group.comparable_offer_count == 2
+    base = build_group_scope_base(session)
+    row = next(r for r in base.rows if r[0].slug == "milk")
+    assert (row[1], row[2]) == (2, 2)
+    products, total = list_products(session, q="milk-cached-1")
+    assert total == 1
+    assert products[0].external_sku == "milk-cached-1"

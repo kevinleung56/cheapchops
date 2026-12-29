@@ -336,7 +336,11 @@ def _offer_freshness_sql(
     )
     tracked_cutoff = now - timedelta(minutes=settings.stale_after_minutes)
     tracked_condition = (
-        RetailerSku.id.in_(list(tracked_sku_ids)) if tracked_sku_ids else false()
+        RetailerSku.id.in_(
+            select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
+        )
+        if tracked_sku_ids
+        else false()
     )
     cutoff_groups: dict[datetime, list[str]] = {}
     if require_comparable:
@@ -405,7 +409,11 @@ def current_inventory(
     )
     tier_expr = case(
         (
-            RetailerSku.id.in_(list(tracked_ids)) if tracked_ids else false(),
+            RetailerSku.id.in_(
+                select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
+            )
+            if tracked_ids
+            else false(),
             "tracked",
         ),
         (CurrentPrice.source_type == "manual", "manual"),
@@ -984,6 +992,7 @@ def search_products(
         .join(Retailer, RetailerSku.retailer_id == Retailer.id)
         .where(
             RetailerSku.active.is_(True),
+            RetailerSku.search_text.ilike(pattern),
             or_(
                 RetailerSku.name.ilike(pattern),
                 RetailerSku.brand.ilike(pattern),
@@ -1727,6 +1736,7 @@ def _member_match_counts(
             ProductGroupMembership.active.is_(True),
             ProductGroup.active.is_(True),
             RetailerSku.active.is_(True),
+            RetailerSku.search_text.ilike(pattern),
             or_(
                 RetailerSku.name.ilike(pattern),
                 RetailerSku.brand.ilike(pattern),
@@ -1745,7 +1755,7 @@ class GroupBaseScope:
     rows: tuple[tuple[_GroupRow, int, int], ...]
 
 
-def build_group_scope_base(session: Session) -> GroupBaseScope:
+def _build_group_scope_base_live(session: Session) -> GroupBaseScope:
     member_counts = _member_counts_subquery()
     comparable_counts = _comparable_counts_subquery()
     stmt = (
@@ -1768,6 +1778,32 @@ def build_group_scope_base(session: Session) -> GroupBaseScope:
                 _group_row(row[:width]),
                 int(row[width] or 0),
                 int(row[width + 1] or 0),
+            )
+            for row in rows
+        )
+    )
+
+
+def build_group_scope_base(session: Session) -> GroupBaseScope:
+    """Load active groups and counts using maintained columns when available."""
+    width = len(_GROUP_COLUMNS)
+    rows = session.execute(
+        select(
+            *_GROUP_COLUMNS,
+            ProductGroup.member_count,
+            ProductGroup.comparable_offer_count,
+        ).where(ProductGroup.active.is_(True))
+    ).all()
+    if any(row[width] is None or row[width + 1] is None for row in rows):
+        # Directly-created fixtures/memberships without a grouping refresh use
+        # the live aggregate so callers still see consistent counts.
+        return _build_group_scope_base_live(session)
+    return GroupBaseScope(
+        rows=tuple(
+            (
+                _group_row(row[:width]),
+                int(row[width]),
+                int(row[width + 1]),
             )
             for row in rows
         )
@@ -2090,7 +2126,10 @@ def _group_summaries_map(
 
     cheapest_by_id: dict[tuple[UUID, UUID, UUID], OfferView] = {}
     if best:
-        winners = [identity for _, identity in best.values()]
+        wanted = {identity for _, identity in best.values()}
+        winner_sku_ids = list({identity[1] for identity in wanted})
+        winner_group_ids = list({identity[0] for identity in wanted})
+        winner_location_ids = list({identity[2] for identity in wanted})
         full_stmt = (
             select(*_OFFER_COLUMNS)
             .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
@@ -2104,20 +2143,21 @@ def _group_summaries_map(
             .where(
                 ProductGroupMembership.active.is_(True),
                 ProductGroupMembership.base_quantity.is_not(None),
+                ProductGroupMembership.group_id.in_(winner_group_ids),
+                RetailerSku.id.in_(winner_sku_ids),
                 RetailerSku.active.is_(True),
                 Retailer.active.is_(True),
                 Location.is_default.is_(True),
-                tuple_(
-                    ProductGroupMembership.group_id,
-                    ProductGroupMembership.retailer_sku_id,
-                    CurrentPrice.location_id,
-                ).in_(winners),
+                CurrentPrice.location_id.in_(winner_location_ids),
             )
         )
         for row in session.execute(full_stmt).all():
             membership, sku, retailer, cp, location, raw_document_id, _rest = (
                 _unpack_offer_row(row)
             )
+            identity = (membership.group_id, sku.id, location.id)
+            if identity not in wanted:
+                continue
             offer = _offer_from_group_row(
                 membership,
                 sku,
@@ -2131,7 +2171,7 @@ def _group_summaries_map(
                 tracked=sku.id in mapped_ids,
                 today=today,
             )
-            cheapest_by_id[(row[0], row[5], row[33])] = offer
+            cheapest_by_id[identity] = offer
 
     result: dict[UUID, GroupView] = {}
     for group in groups:
@@ -2232,20 +2272,18 @@ def _specials_card_sort_key(item: _SpecialCandidate, sort_name: str) -> tuple:
     return item.sort_key
 
 
-def list_specials_page(
-    session: Session,
-    *,
-    retailer_id: str | None = None,
-    category: str | None = None,
-    q: str | None = None,
-    sort: str = "discount",
-    limit: int | None = 200,
-    offset: int = 0,
-    settings: Settings | None = None,
-    now: datetime | None = None,
-) -> SpecialsPage:
-    settings = settings or Settings()
-    now = _aware(now or datetime.now(timezone.utc))
+@dataclass(frozen=True)
+class SpecialsBase:
+    """Collapsed specials candidates shared across filter/sort/page requests."""
+
+    now: datetime
+    candidates: tuple[_SpecialCandidate, ...]
+    health: dict[str, int] = field(default_factory=dict)
+    tracked_ids: frozenset[UUID] = field(default_factory=frozenset)
+    today: date | None = None
+
+
+def _special_filter_and_signal():
     special_signal = or_(
         and_(
             CurrentPrice.regular_price_cents.is_not(None),
@@ -2270,8 +2308,18 @@ def list_specials_page(
         ),
         special_signal,
     )
-    needle = q.strip() if q else ""
-    tokens = needle.lower().split()
+    return special_filter
+
+
+def build_specials_base(
+    session: Session,
+    *,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> SpecialsBase:
+    settings = settings or Settings()
+    now = _aware(now or datetime.now(timezone.utc))
+    special_filter = _special_filter_and_signal()
     health = _health_windows(session)
     mapped_ids = _active_mapped_sku_ids(session)
     today = local_today(now, settings.schedule_timezone)
@@ -2316,6 +2364,7 @@ def list_specials_page(
             ProductGroupMembership.active.is_(True),
             ProductGroupMembership.base_quantity.is_not(None),
             ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
+            ProductGroupMembership.base_unit == ProductGroup.default_unit,
             ProductGroup.active.is_(True),
             RetailerSku.active.is_(True),
             Retailer.active.is_(True),
@@ -2367,24 +2416,20 @@ def list_specials_page(
             discount_cents = regular_price_cents - price_cents
             discount_percent = round(discount_cents / regular_price_cents * 100, 1)
         public_id = f"{sku_retailer_id}_{external_sku}"
-        search_blobs: list[str] = []
-        if tokens:
-            search_blobs.append(
-                "\n".join(
-                    str(value).lower()
-                    for value in (
-                        sku_name,
-                        brand,
-                        size_text,
-                        promotion_label,
-                        group_name,
-                        group_slug,
-                        group_category,
-                        retailer_name,
-                    )
-                    if value
-                )
+        blob = "\n".join(
+            str(value).lower()
+            for value in (
+                sku_name,
+                brand,
+                size_text,
+                promotion_label,
+                group_name,
+                group_slug,
+                group_category,
+                retailer_name,
             )
+            if value
+        )
         candidates.append(
             _SpecialCandidate(
                 sort_key=(
@@ -2407,7 +2452,7 @@ def list_specials_page(
                 regular_price_cents=regular_price_cents,
                 discount_percent=discount_percent,
                 valid_until=valid_until,
-                search_blobs=search_blobs,
+                search_blobs=[blob],
             )
         )
 
@@ -2423,7 +2468,38 @@ def list_specials_page(
             continue
         by_bucket[bucket] = candidate
         collapsed.append(candidate)
+    return SpecialsBase(
+        now=now,
+        candidates=tuple(collapsed),
+        health=health,
+        tracked_ids=frozenset(mapped_ids),
+        today=today,
+    )
 
+
+def list_specials_page(
+    session: Session,
+    *,
+    retailer_id: str | None = None,
+    category: str | None = None,
+    q: str | None = None,
+    sort: str = "discount",
+    limit: int | None = 200,
+    offset: int = 0,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+    base: SpecialsBase | None = None,
+) -> SpecialsPage:
+    settings = settings or Settings()
+    if base is None:
+        base = build_specials_base(session, settings=settings, now=now)
+    now = base.now
+    health = base.health
+    mapped_ids = base.tracked_ids
+    today = base.today or local_today(now, settings.schedule_timezone)
+    special_filter = _special_filter_and_signal()
+    needle = q.strip() if q else ""
+    tokens = needle.lower().split()
     sort_name = normalize_specials_sort(sort)
 
     def matches_query(item: _SpecialCandidate) -> bool:
@@ -2433,7 +2509,7 @@ def list_specials_page(
             all(token in blob for token in tokens) for blob in item.search_blobs
         )
 
-    matching = [item for item in collapsed if matches_query(item)]
+    matching = [item for item in base.candidates if matches_query(item)]
     retailer_counts: dict[str, tuple[str, int]] = {}
     category_counts: dict[str, int] = {}
     for item in matching:
@@ -2460,8 +2536,10 @@ def list_specials_page(
         page = filtered[offset : offset + limit]
     specials: list[SpecialView] = []
     if page:
-        identities = [item.identity for item in page]
+        identities = {item.identity for item in page}
         variant_counts = {item.identity: item.variant_count for item in page}
+        page_sku_ids = list({item.identity[1] for item in page})
+        page_location_ids = list({item.identity[2] for item in page})
         full_stmt = (
             select(
                 *_OFFER_COLUMNS,
@@ -2480,11 +2558,8 @@ def list_specials_page(
                 PriceObservation.id == CurrentPrice.last_observation_id,
             )
             .where(
-                tuple_(
-                    ProductGroupMembership.group_id,
-                    RetailerSku.id,
-                    CurrentPrice.location_id,
-                ).in_(identities),
+                RetailerSku.id.in_(page_sku_ids),
+                CurrentPrice.location_id.in_(page_location_ids),
                 special_filter,
             )
         )
@@ -2499,6 +2574,9 @@ def list_specials_page(
                 raw_document_id,
                 group_fields,
             ) = _unpack_offer_row(row)
+            identity = (membership.group_id, sku.id, location.id)
+            if identity not in identities:
+                continue
             group_slug, group_name, group_category, _group_default_unit = group_fields
             offer = _offer_from_group_row(
                 membership,
@@ -2519,7 +2597,6 @@ def list_specials_page(
             if regular is not None and regular > offer.price_cents:
                 discount_cents = regular - offer.price_cents
                 discount_percent = round(discount_cents / regular * 100, 1)
-            identity = (row[0], row[5], row[33])
             by_identity[identity] = SpecialView(
                 offer=offer,
                 group_slug=group_slug,
@@ -2667,14 +2744,7 @@ def list_products(
     needle = q.strip() if q else ""
     pattern = f"%{needle}%" if needle else None
     if pattern is not None:
-        conditions.append(
-            or_(
-                RetailerSku.name.ilike(pattern),
-                RetailerSku.brand.ilike(pattern),
-                RetailerSku.size_text.ilike(pattern),
-                RetailerSku.external_sku.ilike(pattern),
-            )
-        )
+        conditions.append(RetailerSku.search_text.ilike(pattern))
     stmt = (
         select(
             RetailerSku.id,

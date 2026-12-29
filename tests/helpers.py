@@ -241,6 +241,10 @@ def link_group(
         active=True,
     )
     session.add(membership)
+    # Direct fixture writes bypass grouping; clear any cached counts so the
+    # catalogue scope uses its live fallback for the fixture.
+    group.member_count = None
+    group.comparable_offer_count = None
     session.flush()
     session.commit()
     return membership
