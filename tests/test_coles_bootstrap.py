@@ -435,6 +435,10 @@ def test_bootstrapper_seeds_persisted_cookies_before_navigation(monkeypatch):
     assert seeded.secure is True
     assert seeded.http_only is True
     assert seeded.expires == 1893456000.0
+    payload = seeded.to_json()
+    assert payload["name"] == "reese84"
+    assert payload["domain"] == ".coles.com.au"
+    assert payload["expires"] == 1893456000.0
 
 
 def test_bootstrapper_waits_through_challenge_to_real_page(monkeypatch):

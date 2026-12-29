@@ -337,7 +337,7 @@ class SeleniumBaseBootstrapper:
         if not cookies:
             return []
         try:
-            from mycdp.network import CookieParam
+            from mycdp.network import CookieParam, TimeSinceEpoch
         except Exception:
             return []
         params: list[Any] = []
@@ -366,7 +366,9 @@ class SeleniumBaseBootstrapper:
                     path=path,
                     secure=bool(record.get("secure", False)),
                     http_only=bool(http_only),
-                    expires=expires,
+                    expires=(
+                        TimeSinceEpoch(expires) if expires is not None else None
+                    ),
                 )
             )
         return params
