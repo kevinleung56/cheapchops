@@ -85,10 +85,12 @@ startup for 350 offers. GraphQL blocked/failed runs persist cooldown in
   - every 15 minutes (minutes 7/22/37/52): `cheapchop ingest prices --min-age-minutes 15 --limit 350` (one 350-ID request per run keeps the session warm; ~18 h full cycle; `flock -n /tmp/cheapchop-coles-graphql.lock` serializes both GraphQL crons)
   - unchanged 5-minute tick for ALDI/IGA/manual (Coles reports skipped manual)
 - Existing `curl_cffi` session, cookie jar (`/data/state/coles_cookies.json`),
-  SeleniumBase cookie bootstrap (for challenge recovery), 7-day freshness
-  window, no `/search/`, no login/paywall/CAPTCHA solving and Oracle-VM-only
-  constraints remain unchanged. Catalogue/price GraphQL POSTs never ask the
-  bootstrap for rendered HTML; a challenge only uses the cookie bootstrap.
+  minimal SeleniumBase cookie bootstrap (for challenge recovery), 7-day
+  freshness window, no `/search/`, no login/paywall/CAPTCHA solving and
+  Oracle-VM-only constraints remain unchanged. The browser only mints cookies:
+  the rendered-HTML `bootstrap_page` path, `ChallengeBootstrapResult` page
+  fields, CDP cookie seeding/`mycdp` plumbing and their tests were removed
+  once scheduled discovery moved to GraphQL (commit `355d4ef`).
 
 ## Bulk persistence performance
 
