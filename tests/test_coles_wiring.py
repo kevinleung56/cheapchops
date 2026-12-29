@@ -19,9 +19,10 @@ def test_checked_in_coles_config_enables_session():
     session = data["sources"]["coles"]["config"]["session"]
 
     assert session["enabled"] is True
-    assert session["bootstrap"] is False
+    assert session["bootstrap"] is True
+    assert session["headless"] is True
     assert session["impersonate"] == "chrome"
-    assert session["bootstrap_timeout_seconds"] == 90
+    assert session["bootstrap_timeout_seconds"] == 240
 
 
 def test_build_coles_session_enabled_and_bootstrap_switch(tmp_path, monkeypatch):
@@ -48,8 +49,8 @@ def test_build_coles_session_enabled_and_bootstrap_switch(tmp_path, monkeypatch)
     assert client.state_path == tmp_path / "state" / "coles_cookies.json"
     assert client.impersonate == "chrome"
     assert isinstance(client.bootstrap, SeleniumBaseBootstrapper)
-    assert client.bootstrap.timeout_seconds == 90
-    assert client.bootstrap.headless is False
+    assert client.bootstrap.timeout_seconds == 240
+    assert client.bootstrap.headless is True
     assert client.bootstrap.isolate is True
 
     no_bootstrap_entry = {
@@ -84,7 +85,7 @@ def test_build_coles_session_enabled_and_bootstrap_switch(tmp_path, monkeypatch)
     assert options_client.bootstrap.binary_location == "/usr/bin/chromium"
 
 
-def test_build_coles_session_treats_explicit_null_bootstrap_as_default_false(tmp_path):
+def test_build_coles_session_treats_explicit_null_bootstrap_as_default_true(tmp_path):
     settings = Settings(config_dir=tmp_path, state_dir=tmp_path / "state")
     entry = {
         "config": {
@@ -99,10 +100,11 @@ def test_build_coles_session_treats_explicit_null_bootstrap_as_default_false(tmp
     client = _build_coles_session(settings, entry)
 
     assert client is not None
-    assert client.bootstrap is None
+    assert isinstance(client.bootstrap, SeleniumBaseBootstrapper)
+    assert client.bootstrap.timeout_seconds == 12
 
 
-def test_build_coles_session_treats_explicit_null_timeout_as_default_90(tmp_path):
+def test_build_coles_session_treats_explicit_null_timeout_as_default_240(tmp_path):
     settings = Settings(config_dir=tmp_path, state_dir=tmp_path / "state")
     entry = {
         "config": {
@@ -118,7 +120,7 @@ def test_build_coles_session_treats_explicit_null_timeout_as_default_90(tmp_path
 
     assert client is not None
     assert isinstance(client.bootstrap, SeleniumBaseBootstrapper)
-    assert client.bootstrap.timeout_seconds == 90
+    assert client.bootstrap.timeout_seconds == 240
 
 
 @pytest.mark.parametrize("timeout", [0, -5, "ninety", True, 12.5])

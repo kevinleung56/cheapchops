@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import re
+import shutil
 import signal
+import subprocess
 import time
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -80,8 +83,12 @@ def normalise_browser_cookies(cookies: Iterable[Any]) -> list[dict[str, Any]]:
     return records
 
 
-LAUNCH_GRACE_SECONDS = 60
+LAUNCH_GRACE_SECONDS = 150
 ISOLATION_POLL_SECONDS = 0.2
+DEFAULT_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+)
 
 
 def _bootstrap_child(
@@ -94,7 +101,7 @@ def _bootstrap_child(
         pass
     try:
         bootstrapper = SeleniumBaseBootstrapper(**options, isolate=False)
-        cookies = bootstrapper._bootstrap_in_process()
+        cookies = bootstrapper._bootstrap_in_process(skip_cleanup=True)
         connection.send(("ok", cookies))
     except BaseException as exc:  # noqa: BLE001 - forwarded to the parent
         try:
@@ -106,6 +113,9 @@ def _bootstrap_child(
             connection.close()
         except Exception:
             pass
+        # Do not wait for SeleniumBase/WebDriver shutdown on the small VM;
+        # the parent kills the whole process group (browser included).
+        os._exit(0)
 
 
 class SeleniumBaseBootstrapper:
@@ -113,8 +123,8 @@ class SeleniumBaseBootstrapper:
         self,
         *,
         homepage_url: str = "https://www.coles.com.au/",
-        timeout_seconds: int = 90,
-        headless: bool = False,
+        timeout_seconds: int = 240,
+        headless: bool = True,
         binary_location: str | None = None,
         isolate: bool = False,
     ):
@@ -137,14 +147,16 @@ class SeleniumBaseBootstrapper:
             return self._bootstrap_isolated()
         return self._bootstrap_in_process()
 
-    def _bootstrap_in_process(self) -> list[dict[str, Any]]:
+    def _bootstrap_in_process(
+        self, *, skip_cleanup: bool = False
+    ) -> list[dict[str, Any]]:
         try:
             from seleniumbase import SB
         except Exception as exc:
             raise BootstrapError(f"seleniumbase import failed: {exc}") from exc
 
         try:
-            return self._run_browser(SB)
+            return self._run_browser(SB, skip_cleanup=skip_cleanup)
         except BootstrapError:
             raise
         except Exception as exc:
@@ -185,6 +197,9 @@ class SeleniumBaseBootstrapper:
             if process.is_alive():
                 self._terminate_process_group(process)
             process.join(timeout=5)
+            # The child exits hard after sending cookies, leaving Chrome/Xvfb
+            # children in its process group; clean those up too.
+            self._terminate_process_group(process)
             if process.is_alive():
                 process.kill()
                 process.join(timeout=5)
@@ -211,28 +226,69 @@ class SeleniumBaseBootstrapper:
             except Exception:
                 pass
 
-    def _run_browser(self, sb_class: Any) -> list[dict[str, Any]]:
+    def _browser_user_agent(self) -> str:
+        binary = (
+            self.binary_location
+            or shutil.which("chromium")
+            or shutil.which("chromium-browser")
+            or shutil.which("google-chrome")
+            or "/usr/bin/chromium"
+        )
+        try:
+            output = subprocess.run(
+                [binary, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout
+        except Exception:
+            output = ""
+        match = re.search(r"(\d+\.\d+\.\d+\.\d+)", output or "")
+        version = match.group(1) if match else "156.0.8078.159"
+        return (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{version} Safari/537.36"
+        )
+
+    def _run_browser(
+        self, sb_class: Any, *, skip_cleanup: bool = False
+    ) -> list[dict[str, Any]]:
         sb_kwargs: dict[str, Any] = {
             "uc": True,
-            "xvfb": not self.headless,
             "headless": self.headless,
+            # Passing a real user agent avoids SeleniumBase's temporary
+            # headless Chrome user-agent probe, which stalls on the VM.
+            "agent": self._browser_user_agent(),
         }
         if self.binary_location:
             sb_kwargs["binary_location"] = self.binary_location
 
-        with sb_class(**sb_kwargs) as sb:
-            sb.activate_cdp_mode(self.homepage_url)
-            self._wait_for_homepage(sb)
-            cookies = self._harvest_cookies(sb)
+        manager = sb_class(**sb_kwargs)
+        sb = manager.__enter__()
+        try:
+            # Use the lower-level UC -> CDP opener directly. activate_cdp_mode()
+            # calls WebDriver get_current_url(), which stalls on this VM.
+            sb.driver.uc_open_with_cdp_mode(self.homepage_url)
+            cdp = getattr(sb.driver, "cdp", None)
+            if cdp is None:
+                raise BootstrapError("CDP mode unavailable after opening homepage")
+            self._wait_for_homepage(cdp)
+            return self._harvest_cookies(cdp)
+        finally:
+            if not skip_cleanup:
+                try:
+                    manager.__exit__(None, None, None)
+                except Exception:
+                    pass
 
-        if not cookies:
-            raise BootstrapError("no Coles cookies obtained from browser")
-        return cookies
-
-    def _wait_for_homepage(self, sb: Any) -> None:
+    def _wait_for_homepage(self, cdp: Any) -> None:
         deadline = time.monotonic() + max(0, self.timeout_seconds)
         while True:
-            source = sb.get_page_source() or ""
+            try:
+                source = cdp.get_page_source() or ""
+            except Exception:
+                source = ""
             lowered = source.lower()
             if REAL_PAGE_MARKER in lowered and not looks_like_imperva_challenge(source):
                 return
@@ -242,14 +298,16 @@ class SeleniumBaseBootstrapper:
                 raise BootstrapError("timed out waiting for Coles homepage")
             time.sleep(POLL_INTERVAL_SECONDS)
 
-    def _harvest_cookies(self, sb: Any) -> list[dict[str, Any]]:
-        cdp = getattr(sb, "cdp", None)
-        if cdp is not None and hasattr(cdp, "get_all_cookies"):
-            try:
-                cdp_cookies = cdp.get_all_cookies()
-            except Exception:
-                cdp_cookies = None
-            records = normalise_browser_cookies(cdp_cookies or [])
-            if records:
-                return records
-        return normalise_browser_cookies(sb.get_cookies() or [])
+    def _harvest_cookies(self, cdp: Any) -> list[dict[str, Any]]:
+        if not hasattr(cdp, "get_all_cookies"):
+            raise BootstrapError("CDP cookie access failed: get_all_cookies unavailable")
+        try:
+            cdp_cookies = cdp.get_all_cookies()
+        except Exception as exc:
+            raise BootstrapError(
+                f"CDP cookie access failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        records = normalise_browser_cookies(cdp_cookies or [])
+        if not records:
+            raise BootstrapError("no Coles cookies obtained from browser")
+        return records

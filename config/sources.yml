@@ -54,16 +54,17 @@ sources:
       enable_search: false
       search_queries: []
       store_context: network_default
-      # Browser-grade curl_cffi session with persisted cookies. The SeleniumBase
-      # UC bootstrap is disabled in production: on the AMD micro VM its browser
-      # launch stalls past the timeout, so a challenge fails safe as blocked and
-      # enters the persisted cooldown instead. The code path remains available
-      # via bootstrap: true (isolated and hard-timed) where a browser can start.
+      # Browser-grade curl_cffi session with persisted cookies. On a challenge,
+      # a SeleniumBase UC browser runs headless via direct CDP open (avoiding
+      # WebDriver's get_current_url stall), harvests cookies over CDP only, and
+      # retries the request once. Runs in an isolated child process group with a
+      # hard timeout; interactive verification still fails safe as blocked.
       session:
         enabled: true
         impersonate: chrome
-        bootstrap: false
-        bootstrap_timeout_seconds: 90
+        bootstrap: true
+        headless: true
+        bootstrap_timeout_seconds: 240
     schedule:
       mode: adaptive
       discovery_interval_minutes: 720
