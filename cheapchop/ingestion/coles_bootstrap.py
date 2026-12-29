@@ -14,7 +14,6 @@ from typing import Any
 from cheapchop.ingestion.challenges import looks_like_imperva_challenge
 from cheapchop.ingestion.coles_session import (
     BootstrapError,
-    ChallengeBootstrapResult,
     COOKIE_RECORD_FIELDS,
     coerce_cookie_bool,
     is_coles_cookie_domain,
@@ -129,8 +128,6 @@ def _bootstrap_child(
     connection: Any,
     options: dict[str, Any],
     deadline: float,
-    target_url: str | None,
-    cookies: list[dict[str, Any]] | None,
 ) -> None:
     """Run the browser in a separate process group so it can be killed."""
     try:
@@ -142,8 +139,6 @@ def _bootstrap_child(
         result = bootstrapper._bootstrap_in_process(
             skip_cleanup=True,
             deadline=deadline,
-            target_url=target_url,
-            cookies=cookies,
         )
         connection.send(("ok", result))
     except BaseException as exc:  # noqa: BLE001 - forwarded to the parent
@@ -186,31 +181,16 @@ class SeleniumBaseBootstrapper:
         }
 
     def bootstrap(self) -> list[dict[str, Any]]:
-        return self._bootstrap(target_url=None, cookies=None).cookies
-
-    def bootstrap_page(
-        self, url: str, cookies: list[dict[str, Any]] | None = None
-    ) -> ChallengeBootstrapResult:
-        return self._bootstrap(target_url=url, cookies=cookies)
-
-    def _bootstrap(
-        self,
-        *,
-        target_url: str | None,
-        cookies: list[dict[str, Any]] | None,
-    ) -> ChallengeBootstrapResult:
         if self.isolate:
-            return self._bootstrap_isolated(target_url=target_url, cookies=cookies)
-        return self._bootstrap_in_process(target_url=target_url, cookies=cookies)
+            return self._bootstrap_isolated()
+        return self._bootstrap_in_process()
 
     def _bootstrap_in_process(
         self,
         *,
         skip_cleanup: bool = False,
         deadline: float | None = None,
-        target_url: str | None = None,
-        cookies: list[dict[str, Any]] | None = None,
-    ) -> ChallengeBootstrapResult:
+    ) -> list[dict[str, Any]]:
         try:
             from seleniumbase import SB
         except Exception as exc:
@@ -221,22 +201,15 @@ class SeleniumBaseBootstrapper:
                 SB,
                 skip_cleanup=skip_cleanup,
                 deadline=deadline,
-                target_url=target_url,
-                cookies=cookies,
             )
         except BootstrapError:
             raise
         except Exception as exc:
             raise BootstrapError(f"{type(exc).__name__}: {exc}") from exc
 
-    def _bootstrap_isolated(
-        self,
-        *,
-        target_url: str | None = None,
-        cookies: list[dict[str, Any]] | None = None,
-    ) -> ChallengeBootstrapResult:
+    def _bootstrap_isolated(self) -> list[dict[str, Any]]:
         if "fork" not in multiprocessing.get_all_start_methods():
-            return self._bootstrap_in_process(target_url=target_url, cookies=cookies)
+            return self._bootstrap_in_process()
         context = multiprocessing.get_context("fork")
         parent_connection, child_connection = context.Pipe(duplex=False)
         budget = max(1, self.timeout_seconds) + LAUNCH_GRACE_SECONDS
@@ -244,13 +217,7 @@ class SeleniumBaseBootstrapper:
         child_deadline = time.monotonic() + max(0.5, budget - margin)
         process = context.Process(
             target=_bootstrap_child,
-            args=(
-                child_connection,
-                self._options(),
-                child_deadline,
-                target_url,
-                cookies,
-            ),
+            args=(child_connection, self._options(), child_deadline),
             daemon=True,
         )
         process.start()
@@ -331,57 +298,13 @@ class SeleniumBaseBootstrapper:
             f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
         )
 
-    def _cdp_cookie_params(
-        self, cookies: list[dict[str, Any]] | None
-    ) -> list[Any]:
-        if not cookies:
-            return []
-        try:
-            from mycdp.network import CookieParam, TimeSinceEpoch
-        except Exception:
-            return []
-        params: list[Any] = []
-        for record in cookies:
-            if not isinstance(record, Mapping):
-                continue
-            name = record.get("name")
-            value = record.get("value")
-            domain = record.get("domain")
-            if not all(isinstance(field, str) for field in (name, value, domain)):
-                continue
-            if not is_coles_cookie_domain(domain):
-                continue
-            path = record.get("path")
-            if not isinstance(path, str) or not path:
-                path = "/"
-            valid_expiry, expires = normalise_cookie_expiry(record.get("expires"))
-            if not valid_expiry:
-                continue
-            http_only = record.get("httpOnly", record.get("http_only", False))
-            params.append(
-                CookieParam(
-                    name=name,
-                    value=value,
-                    domain=domain,
-                    path=path,
-                    secure=bool(record.get("secure", False)),
-                    http_only=bool(http_only),
-                    expires=(
-                        TimeSinceEpoch(expires) if expires is not None else None
-                    ),
-                )
-            )
-        return params
-
     def _run_browser(
         self,
         sb_class: Any,
         *,
         skip_cleanup: bool = False,
         deadline: float | None = None,
-        target_url: str | None = None,
-        cookies: list[dict[str, Any]] | None = None,
-    ) -> ChallengeBootstrapResult:
+    ) -> list[dict[str, Any]]:
         sb_kwargs: dict[str, Any] = {
             "uc": True,
             "headless": self.headless,
@@ -395,11 +318,9 @@ class SeleniumBaseBootstrapper:
         manager = sb_class(**sb_kwargs)
         sb = manager.__enter__()
         try:
-            # Activate CDP mode on a blank page first. Calling
-            # uc_open_with_cdp_mode(Coles URL) waits indefinitely for page
-            # idle; CDPMethods.get (driver.cdp.get) uses bounded waits.
-            # The handshake itself also calls page.wait() without a timeout,
-            # so cap it while activating on about:blank.
+            # Activate CDP mode on about:blank first: opening a challenged
+            # Coles URL directly waits indefinitely for page idle. Bounded
+            # driver.cdp.get then opens the homepage to mint Imperva cookies.
             with _bounded_page_wait():
                 sb.driver.uc_open_with_cdp_mode("about:blank")
             cdp = getattr(sb.driver, "cdp", None)
@@ -407,23 +328,9 @@ class SeleniumBaseBootstrapper:
                 raise BootstrapError("CDP mode unavailable after opening about:blank")
             if deadline is not None and time.monotonic() >= deadline:
                 raise BootstrapError("browser bootstrap timed out before opening Coles")
-            params = self._cdp_cookie_params(cookies)
-            set_cookies = getattr(cdp, "set_all_cookies", None)
-            if params and callable(set_cookies):
-                try:
-                    set_cookies(params)
-                except Exception:
-                    pass
-            target = target_url or self.homepage_url
-            cdp.get(target)
-            source = self._wait_for_homepage(cdp, deadline=deadline)
-            cookies = self._harvest_cookies(cdp)
-            return ChallengeBootstrapResult(
-                cookies=cookies,
-                body=source.encode("utf-8", errors="replace") if target_url else None,
-                url=target if target_url else None,
-                content_type="text/html; charset=utf-8" if target_url else None,
-            )
+            cdp.get(self.homepage_url)
+            self._wait_for_homepage(cdp, deadline=deadline)
+            return self._harvest_cookies(cdp)
         finally:
             if not skip_cleanup:
                 try:

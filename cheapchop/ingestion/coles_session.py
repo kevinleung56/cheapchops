@@ -231,16 +231,6 @@ class SessionFetchResult:
     blocked_hint: bool = False
 
 
-@dataclass
-class ChallengeBootstrapResult:
-    """Cookies harvested from a browser challenge, optionally with page HTML."""
-
-    cookies: list[dict[str, Any]]
-    body: bytes | None = None
-    url: str | None = None
-    content_type: str | None = None
-
-
 class ColesSessionClient:
     def __init__(
         self,
@@ -368,21 +358,8 @@ class ColesSessionClient:
                 note="browser bootstrap already attempted this run",
             )
         self._bootstraps_this_run += 1
-        page_body: bytes | None = None
-        page_url = request.url
-        page_content_type = "text/html; charset=utf-8"
         try:
-            bootstrap_page = getattr(self.bootstrap, "bootstrap_page", None)
-            if callable(bootstrap_page) and request.kind not in ("prices", "catalogue"):
-                boot_result = bootstrap_page(
-                    request.url, cookies=cookie_records_from_jar(jar)
-                )
-                cookies = boot_result.cookies
-                page_body = boot_result.body
-                page_url = boot_result.url or request.url
-                page_content_type = boot_result.content_type or page_content_type
-            else:
-                cookies = self.bootstrap.bootstrap()
+            cookies = self.bootstrap.bootstrap()
         except Exception as exc:
             note = f"challenge not cleared: {type(exc).__name__}: {exc}"
             return SessionFetchResult(
@@ -393,26 +370,6 @@ class ColesSessionClient:
             )
         load_cookie_records_into_jar(jar, cookies or [])
         self._save_jar(jar)
-        # Browse/discovery pages can use the browser-rendered HTML directly;
-        # product/verify pages still use curl so 404/410 lifecycle semantics
-        # come from the real HTTP status.
-        if page_body is not None and request.kind not in ("product", "verify"):
-            browser_raw = RawResponse(
-                request=request,
-                url=page_url,
-                status_code=200,
-                content_type=page_content_type,
-                body=page_body,
-                fetched_at=self.clock(),
-            )
-            if looks_like_imperva_challenge(page_body):
-                return SessionFetchResult(
-                    response=browser_raw,
-                    error=None,
-                    blocked_hint=True,
-                    note="challenge persisted after browser fetch",
-                )
-            return SessionFetchResult(response=browser_raw)
         try:
             response = self._send(session, request, self._headers(request))
         except Exception as exc:

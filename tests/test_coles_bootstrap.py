@@ -57,18 +57,11 @@ class FakeCDP:
         self.cookie_error = cookie_error
         self.get_error = get_error
         self.opened_url = None
-        self.seeded_cookies = []
-        self.events = []
         self.page_calls = 0
         self.cookie_calls = 0
 
-    def set_all_cookies(self, cookies):
-        self.seeded_cookies.extend(cookies)
-        self.events.append("seed")
-
     def get(self, url):
         self.opened_url = url
-        self.events.append("get")
         if self.get_error is not None:
             raise self.get_error
 
@@ -395,52 +388,6 @@ def test_bound_connection_wait_caps_only_unbounded_page_waits():
     assert Connection.wait is original
 
 
-def test_bootstrapper_page_fetches_target_url_and_returns_html(monkeypatch):
-    install_fake_clock(monkeypatch)
-    target = "https://www.coles.com.au/browse/all?page=3"
-    cdp = FakeCDP(pages=[REAL_PAGE], cookies=[COLES_COOKIE])
-    created = install_fake_sb(monkeypatch, cdp=cdp)
-
-    result = SeleniumBaseBootstrapper(
-        homepage_url="https://www.coles.com.au/",
-        timeout_seconds=5,
-    ).bootstrap_page(target)
-
-    assert result.cookies == [COLES_COOKIE]
-    assert result.body == REAL_PAGE.encode("utf-8")
-    assert result.url == target
-    assert result.content_type == "text/html; charset=utf-8"
-    assert created[0].closed is True
-    assert created[0].driver.activated_url == "about:blank"
-    assert cdp.opened_url == target
-
-
-def test_bootstrapper_seeds_persisted_cookies_before_navigation(monkeypatch):
-    install_fake_clock(monkeypatch)
-    target = "https://www.coles.com.au/browse/all?page=3"
-    cdp = FakeCDP(pages=[REAL_PAGE], cookies=[COLES_COOKIE])
-    created = install_fake_sb(monkeypatch, cdp=cdp)
-
-    result = SeleniumBaseBootstrapper(timeout_seconds=5).bootstrap_page(
-        target, cookies=[COLES_COOKIE, EVIL_COOKIE]
-    )
-
-    assert result.cookies == [COLES_COOKIE]
-    assert cdp.events == ["seed", "get"]
-    assert [cookie.name for cookie in cdp.seeded_cookies] == ["reese84"]
-    seeded = cdp.seeded_cookies[0]
-    assert seeded.value == "token"
-    assert seeded.domain == ".coles.com.au"
-    assert seeded.path == "/"
-    assert seeded.secure is True
-    assert seeded.http_only is True
-    assert seeded.expires == 1893456000.0
-    payload = seeded.to_json()
-    assert payload["name"] == "reese84"
-    assert payload["domain"] == ".coles.com.au"
-    assert payload["expires"] == 1893456000.0
-
-
 def test_bootstrapper_waits_through_challenge_to_real_page(monkeypatch):
     clock = install_fake_clock(monkeypatch)
     cdp = FakeCDP(
@@ -623,17 +570,6 @@ def test_isolated_bootstrapper_returns_cookies_from_child(monkeypatch):
     "fork" not in __import__("multiprocessing").get_all_start_methods(),
     reason="isolated bootstrap needs fork",
 )
-def test_isolated_bootstrapper_returns_page_result(monkeypatch):
-    target = "https://www.coles.com.au/browse/all?page=3"
-    cdp = FakeCDP(pages=[REAL_PAGE], cookies=[COLES_COOKIE])
-    install_fake_sb(monkeypatch, cdp=cdp)
-    bootstrapper = SeleniumBaseBootstrapper(timeout_seconds=5, isolate=True)
-
-    result = bootstrapper.bootstrap_page(target)
-
-    assert result.cookies == [COLES_COOKIE]
-    assert result.body == REAL_PAGE.encode("utf-8")
-    assert result.url == target
 
 
 @pytest.mark.skipif(

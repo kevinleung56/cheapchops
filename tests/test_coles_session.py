@@ -11,7 +11,6 @@ import pytest
 from cheapchop.ingestion import coles_session as coles_session_module
 from cheapchop.ingestion.coles_session import (
     BootstrapError,
-    ChallengeBootstrapResult,
     ColesSessionClient,
     CookieStore,
     cookie_records_from_jar,
@@ -93,27 +92,6 @@ class FakeBootstrapper:
         if self.error is not None:
             raise self.error
         return [dict(cookie) for cookie in self.cookies]
-
-
-class FakePageBootstrapper(FakeBootstrapper):
-    def __init__(self, *, body=REAL_BODY, **kwargs):
-        super().__init__(**kwargs)
-        self.body = body
-        self.page_urls = []
-        self.seeded_cookies = []
-
-    def bootstrap_page(self, url, cookies=None):
-        self.page_urls.append(url)
-        self.seeded_cookies.append(list(cookies or []))
-        self.calls += 1
-        if self.error is not None:
-            raise self.error
-        return ChallengeBootstrapResult(
-            cookies=[dict(cookie) for cookie in self.cookies],
-            body=self.body,
-            url=url,
-            content_type="text/html; charset=utf-8",
-        )
 
 
 def _request(kind="browse"):
@@ -248,48 +226,6 @@ def test_challenge_bootstraps_once_imports_cookies_and_retries(tmp_path):
     assert any(c["name"] == "reese84" and c["value"] == "token" for c in saved)
 
 
-def test_challenge_browser_fetches_target_page_and_skips_curl_retry(tmp_path):
-    session = FakeSession([FakeResponse(body=CHALLENGE_BODY)])
-    load_cookie_records_into_jar(
-        session.cookies.jar,
-        [_record("incap_ses_1", value="existing")],
-    )
-    bootstrap = FakePageBootstrapper()
-    client = _client(tmp_path, session, bootstrap=bootstrap)
-    request = _request()
-
-    result = client.fetch(request)
-
-    assert bootstrap.calls == 1
-    assert bootstrap.page_urls == [request.url]
-    assert [cookie["name"] for cookie in bootstrap.seeded_cookies[0]] == [
-        "incap_ses_1"
-    ]
-    assert len(session.calls) == 1
-    assert "reese84" in _cookie_names(session.cookies.jar)
-    assert result.response is not None
-    assert result.response.body == REAL_BODY
-    assert result.response.url == request.url
-    assert result.response.status_code == 200
-    assert result.response.content_type == "text/html; charset=utf-8"
-    assert result.error is None
-    assert result.blocked_hint is False
-    saved = CookieStore(tmp_path / "state" / "coles_cookies.json").load()
-    assert any(c["name"] == "reese84" and c["value"] == "token" for c in saved)
-
-
-def test_challenge_browser_challenge_body_is_blocked_hint(tmp_path):
-    session = FakeSession([FakeResponse(body=CHALLENGE_BODY)])
-    bootstrap = FakePageBootstrapper(body=CHALLENGE_BODY)
-    client = _client(tmp_path, session, bootstrap=bootstrap)
-
-    result = client.fetch(_request())
-
-    assert len(session.calls) == 1
-    assert result.blocked_hint is True
-    assert result.note == "challenge persisted after browser fetch"
-
-
 def test_product_challenge_uses_browser_cookies_then_curl_for_status_semantics(tmp_path):
     session = FakeSession(
         [
@@ -297,13 +233,13 @@ def test_product_challenge_uses_browser_cookies_then_curl_for_status_semantics(t
             FakeResponse(status_code=404, body=b"not found"),
         ]
     )
-    bootstrap = FakePageBootstrapper()
+    bootstrap = FakeBootstrapper()
     client = _client(tmp_path, session, bootstrap=bootstrap)
     request = _request(kind="product")
 
     result = client.fetch(request)
 
-    assert bootstrap.page_urls == [request.url]
+    assert bootstrap.calls == 1
     assert len(session.calls) == 2
     assert "reese84" in _cookie_names(session.cookies.jar)
     assert result.response is not None

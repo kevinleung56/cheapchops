@@ -7,7 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Chromium + matching chromedriver + Xvfb for the Coles SeleniumBase bootstrap.
+# Minimal Chromium + chromedriver + Xvfb for the Coles cookie-only SeleniumBase bootstrap
+# (used only when Imperva challenges a GraphQL request; no rendered HTML is harvested).
 # tk supplies libtk/libpython tkinter, needed by SeleniumBase's MouseInfo import.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium chromium-driver xvfb xauth x11-utils tk fonts-liberation ca-certificates \
