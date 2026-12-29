@@ -727,20 +727,94 @@ def test_policy_accepts_browse_backfill_spacing_and_rejects_invalid():
             "mode": "adaptive",
             "min_spacing_minutes": 10,
             "browse_backfill_spacing_minutes": 1,
+            "browse_batch_size": 5,
         }
     )
     assert policy.spacing_minutes_for(browse_backlog=True) == 1
     assert policy.spacing_minutes_for(browse_backlog=False) == 10
     assert policy.spacing_minutes_for(browse_backlog=True, allow_backfill=False) == 10
+    assert policy.browse_batch_size == 5
+    assert SchedulePolicy.from_dict({"mode": "adaptive"}).browse_batch_size == 1
     assert policy.cooldown_step_down_minutes == 1440
     with pytest.raises(ValueError, match="browse_backfill_spacing_minutes"):
         SchedulePolicy.from_dict(
             {"mode": "adaptive", "browse_backfill_spacing_minutes": 0}
         )
+    with pytest.raises(ValueError, match="browse_batch_size"):
+        SchedulePolicy.from_dict({"mode": "adaptive", "browse_batch_size": 0})
     with pytest.raises(ValueError, match="cooldown_step_down_minutes"):
         SchedulePolicy.from_dict(
             {"mode": "adaptive", "cooldown_step_down_minutes": 0}
         )
+
+
+def test_adaptive_browse_batch_fetches_multiple_pages_per_tick(session_factory, tmp_path):
+    from cheapchop.models import CatalogSweep
+
+    clock = FakeClock()
+    seed_retailer(session_factory)
+    requests = [
+        FetchRequest(
+            key=f"browse:/browse/{index}",
+            url=f"{BASE}/browse/{index}",
+            kind="browse",
+            catalog_scope="fake:scope",
+        )
+        for index in range(7)
+    ]
+    adapter = FakeAdapter(
+        requests=requests,
+        include_product_refresh=False,
+        payloads={
+            request.key: [product_payload(f"P{index}", 100 + index)]
+            for index, request in enumerate(requests)
+        },
+    )
+    service, transport = make_service(session_factory, tmp_path, adapter, clock)
+    policy = adaptive_policy(
+        min_spacing_minutes=1,
+        browse_refresh_minutes=60,
+        browse_batch_size=3,
+    )
+    scheduler = make_scheduler(session_factory, service, {"fake": policy}, clock)
+
+    first = scheduler.tick_source("fake")
+    assert first.action == "ran"
+    assert first.request_key == "browse:/browse/0"
+    assert first.report is not None and first.report.request_count == 3
+    assert [url.rsplit("/", 1)[1] for url in transport.urls] == ["0", "1", "2"]
+    with session_factory() as session:
+        sweep = session.scalars(select(CatalogSweep)).one()
+        assert sweep.status == "running"
+        assert sweep.succeeded_pages == 3
+
+    clock.advance(minutes=5)
+    second = scheduler.tick_source("fake")
+    assert second.action == "ran"
+    assert second.report is not None and second.report.request_count == 3
+    assert [url.rsplit("/", 1)[1] for url in transport.urls[3:]] == ["3", "4", "5"]
+
+    clock.advance(minutes=5)
+    third = scheduler.tick_source("fake")
+    assert third.action == "ran"
+    assert third.report is not None and third.report.request_count == 1
+    assert transport.urls[-1].endswith("/6")
+    with session_factory() as session:
+        sweep = session.scalars(select(CatalogSweep)).one()
+        assert sweep.status == "complete"
+        assert sweep.succeeded_pages == 7
+
+
+def test_checked_in_igashop_schedule_uses_batched_fast_refresh():
+    import yaml
+    from pathlib import Path
+
+    data = yaml.safe_load(Path("config/sources.yml").read_text())
+    schedule = data["sources"]["igashop"]["schedule"]
+    assert schedule["browse_batch_size"] == 5
+    assert schedule["min_spacing_minutes"] == 1
+    assert schedule["browse_refresh_minutes"] == 720
+    assert data["sources"]["igashop"]["stale_after_minutes"] == 1080
 
 
 def test_adaptive_browse_index_runs_before_browse_and_stale_sweep_aborts(

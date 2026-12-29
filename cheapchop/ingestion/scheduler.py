@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable, Mapping
 from uuid import UUID
@@ -42,6 +42,8 @@ class SchedulePolicy:
     sweep_max_age_minutes: int = 28800
     # While the first full catalogue sweep is incomplete, use a faster spacing.
     browse_backfill_spacing_minutes: int | None = None
+    # Fetch multiple due browse pages in one tick to cut sweep catch-up time.
+    browse_batch_size: int = 1
     withdraw_after_missing_sweeps: int = 2
     min_spacing_minutes: int = 60
     cooldown_minutes: tuple[int, ...] = DEFAULT_COOLDOWN_MINUTES
@@ -119,6 +121,7 @@ class SchedulePolicy:
             browse_index_interval_minutes=positive_int("browse_index_interval_minutes", 1440),
             sweep_max_age_minutes=positive_int("sweep_max_age_minutes", 28800),
             browse_backfill_spacing_minutes=browse_backfill_spacing_minutes,
+            browse_batch_size=positive_int("browse_batch_size", 1),
             withdraw_after_missing_sweeps=positive_int("withdraw_after_missing_sweeps", 2),
             min_spacing_minutes=positive_int("min_spacing_minutes", 60),
             cooldown_minutes=minutes_list("cooldown_minutes", DEFAULT_COOLDOWN_MINUTES),
@@ -167,6 +170,7 @@ class _AdaptivePlan:
     chosen_due: datetime | None
     demand_next: datetime | None
     browse_backlog: bool = False
+    chosen_requests: list[FetchRequest] = field(default_factory=list)
 
 
 def _truncate(text: str | None, limit: int = 500) -> str | None:
@@ -655,11 +659,26 @@ class IngestionScheduler:
             _unvisited_sweep, due, _index, request = browse_due[0]
             chosen = request
             chosen_due = due
+        chosen_requests: list[FetchRequest] = []
+        if chosen is not None:
+            chosen_requests = [chosen]
+            if chosen.kind == "browse" and policy.browse_batch_size > 1:
+                for _unvisited, due, _index, request in browse_due:
+                    if len(chosen_requests) >= policy.browse_batch_size:
+                        break
+                    if due > now:
+                        continue
+                    if request.key == chosen.key:
+                        continue
+                    if request.catalog_scope != chosen.catalog_scope:
+                        continue
+                    chosen_requests.append(request)
         return _AdaptivePlan(
             chosen=chosen,
             chosen_due=chosen_due,
             demand_next=demand_next,
             browse_backlog=browse_backlog,
+            chosen_requests=chosen_requests,
         )
 
     @staticmethod
@@ -708,6 +727,7 @@ class IngestionScheduler:
                 return self._skipped(source_id, policy, schedule, "minimum spacing active")
 
             chosen_request = plan.chosen
+            chosen_requests = plan.chosen_requests or [chosen_request]
             claim_until = now + timedelta(minutes=policy.claim_lease_minutes)
             schedule.last_attempt_at = now
             schedule.last_request_key = chosen_request.key
@@ -722,7 +742,7 @@ class IngestionScheduler:
         report: RunReport | None = None
         failure_message: str | None = None
         try:
-            report = self.service.run_requests(source_id, [chosen_request])
+            report = self.service.run_requests(source_id, chosen_requests)
         except Exception as exc:  # source isolation: record the failure and back off
             failure_message = f"{type(exc).__name__}: {exc}"
         finished = ensure_aware(self.clock())

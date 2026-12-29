@@ -172,6 +172,13 @@ def _iso(value) -> str | None:
     return value.isoformat() if value is not None else None
 
 
+def _ordered_tick_sources(adapters: Mapping[str, Any], source: str) -> list[str]:
+    sources = sorted(adapters) if source == "all" else [source]
+    # Coles can spend several minutes in a browser bootstrap before failing
+    # as blocked; run it last so other sources tick promptly.
+    return sorted(sources, key=lambda source_id: (source_id == "coles", source_id))
+
+
 def _tick_line(result: TickResult) -> str:
     next_text = _iso(result.next_attempt_at) or "not scheduled"
     if result.action == "skipped":
@@ -331,7 +338,7 @@ def ingest_tick(
     settings = _settings()
     factory = _session_factory(settings)
     service = _build_service(settings, factory)
-    sources = sorted(service.adapters) if source == "all" else [source]
+    sources = _ordered_tick_sources(service.adapters, source)
     unknown = [s for s in sources if s not in service.adapters]
     if unknown:
         typer.echo(f"Unknown or disabled source(s): {', '.join(unknown)}", err=True)

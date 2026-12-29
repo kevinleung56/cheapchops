@@ -32,6 +32,17 @@ def test_help_lists_core_commands(cli_env):
     assert "tick" in ingest_help.output and "run" in ingest_help.output
 
 
+def test_tick_orders_coles_last_so_browser_stalls_do_not_block_other_sources():
+    from cheapchop.cli import _ordered_tick_sources
+
+    assert _ordered_tick_sources(
+        ["manual", "igashop", "coles", "aldi"], "all"
+    ) == ["aldi", "igashop", "manual", "coles"]
+    assert _ordered_tick_sources(
+        ["manual", "igashop", "coles", "aldi"], "igashop"
+    ) == ["igashop"]
+
+
 def test_ingest_tick_skips_when_schedule_not_due(cli_env, session):
     future = datetime.now(timezone.utc) + timedelta(hours=6)
     session.add_all(

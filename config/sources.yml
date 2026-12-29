@@ -122,9 +122,9 @@ sources:
     # Store-specific IGA Shop Online feed pinned to Locali by Romeo's IGA,
     # 388 George St, Sydney 2000 (retailerStoreId 82212). Public storefront API
     # is robots-allowed on www.igashop.com.au; ~9,971 items at 100/page = 100 pages.
-    # Sweeping 100 pages at one request per 5-minute cron tick takes ~8.3h;
+    # Fetching 5 pages per 5-minute cron tick sweeps 100 pages in ~1.7h;
     # 12-hour refresh keeps every offer <=~12h old and the 18h window tolerates
-    # one missed tick/failure retry.
+    # missed ticks or a failure retry. Total request volume is ~200/day.
     stale_after_minutes: 1080
     config:
       base_url: https://www.igashop.com.au
@@ -143,11 +143,13 @@ sources:
       product_refresh_after_minutes: 1440
       browse_refresh_minutes: 720
       browse_backfill_spacing_minutes: 1
-      # Allow the next 5-minute cron tick after a ~15s request (spacing is
-      # measured from request completion); effective cadence stays 5 minutes.
-      min_spacing_minutes: 4
+      # Fetch 5 pages per tick (~2 min) so a full sweep finishes in ~1.7h and
+      # catch-up after an outage is fast. Spacing 1m lets the next 5-minute
+      # cron tick start the next batch after the batch finishes.
+      browse_batch_size: 5
+      min_spacing_minutes: 1
       withdraw_after_missing_sweeps: 2
-      # A 100-page sweep takes ~8.3h; abort/restart a stalled sweep after 3d.
+      # A 100-page sweep takes ~1.7h; abort/restart a stalled sweep after 3d.
       sweep_max_age_minutes: 4320
       cooldown_minutes: [240, 720, 1440, 2880]
       failure_backoff_minutes: [15, 30, 60, 120, 360]
