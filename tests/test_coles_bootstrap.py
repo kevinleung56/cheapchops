@@ -368,6 +368,26 @@ def test_bootstrapper_opens_with_direct_cdp_and_harvests_cdp_cookies(monkeypatch
     assert browser.cookie_calls == 0
 
 
+def test_bootstrapper_page_fetches_target_url_and_returns_html(monkeypatch):
+    install_fake_clock(monkeypatch)
+    target = "https://www.coles.com.au/browse/all?page=3"
+    cdp = FakeCDP(pages=[REAL_PAGE], cookies=[COLES_COOKIE])
+    created = install_fake_sb(monkeypatch, cdp=cdp)
+
+    result = SeleniumBaseBootstrapper(
+        homepage_url="https://www.coles.com.au/",
+        timeout_seconds=5,
+    ).bootstrap_page(target)
+
+    assert result.cookies == [COLES_COOKIE]
+    assert result.body == REAL_PAGE.encode("utf-8")
+    assert result.url == target
+    assert result.content_type == "text/html; charset=utf-8"
+    assert created[0].closed is True
+    assert created[0].driver.activated_url == "about:blank"
+    assert cdp.opened_url == target
+
+
 def test_bootstrapper_waits_through_challenge_to_real_page(monkeypatch):
     clock = install_fake_clock(monkeypatch)
     cdp = FakeCDP(
@@ -550,6 +570,23 @@ def test_isolated_bootstrapper_returns_cookies_from_child(monkeypatch):
     "fork" not in __import__("multiprocessing").get_all_start_methods(),
     reason="isolated bootstrap needs fork",
 )
+def test_isolated_bootstrapper_returns_page_result(monkeypatch):
+    target = "https://www.coles.com.au/browse/all?page=3"
+    cdp = FakeCDP(pages=[REAL_PAGE], cookies=[COLES_COOKIE])
+    install_fake_sb(monkeypatch, cdp=cdp)
+    bootstrapper = SeleniumBaseBootstrapper(timeout_seconds=5, isolate=True)
+
+    result = bootstrapper.bootstrap_page(target)
+
+    assert result.cookies == [COLES_COOKIE]
+    assert result.body == REAL_PAGE.encode("utf-8")
+    assert result.url == target
+
+
+@pytest.mark.skipif(
+    "fork" not in __import__("multiprocessing").get_all_start_methods(),
+    reason="isolated bootstrap needs fork",
+)
 def test_isolated_bootstrapper_kills_hung_browser_and_times_out(monkeypatch):
     import time as real_time
 
@@ -558,7 +595,7 @@ def test_isolated_bootstrapper_kills_hung_browser_and_times_out(monkeypatch):
     monkeypatch.setattr(
         SeleniumBaseBootstrapper,
         "_run_browser",
-        lambda self, sb_class, skip_cleanup=False, deadline=None: real_time.sleep(30),
+        lambda self, sb_class, skip_cleanup=False, deadline=None, target_url=None: real_time.sleep(30),
     )
     bootstrapper = SeleniumBaseBootstrapper(timeout_seconds=1, isolate=True)
     started = real_time.monotonic()

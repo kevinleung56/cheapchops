@@ -13,6 +13,7 @@ from typing import Any
 from cheapchop.ingestion.challenges import looks_like_imperva_challenge
 from cheapchop.ingestion.coles_session import (
     BootstrapError,
+    ChallengeBootstrapResult,
     COOKIE_RECORD_FIELDS,
     coerce_cookie_bool,
     is_coles_cookie_domain,
@@ -92,7 +93,10 @@ DEFAULT_BROWSER_USER_AGENT = (
 
 
 def _bootstrap_child(
-    connection: Any, options: dict[str, Any], deadline: float
+    connection: Any,
+    options: dict[str, Any],
+    deadline: float,
+    target_url: str | None,
 ) -> None:
     """Run the browser in a separate process group so it can be killed."""
     try:
@@ -101,10 +105,10 @@ def _bootstrap_child(
         pass
     try:
         bootstrapper = SeleniumBaseBootstrapper(**options, isolate=False)
-        cookies = bootstrapper._bootstrap_in_process(
-            skip_cleanup=True, deadline=deadline
+        result = bootstrapper._bootstrap_in_process(
+            skip_cleanup=True, deadline=deadline, target_url=target_url
         )
-        connection.send(("ok", cookies))
+        connection.send(("ok", result))
     except BaseException as exc:  # noqa: BLE001 - forwarded to the parent
         try:
             connection.send(("error", f"{type(exc).__name__}: {exc}"))
@@ -145,28 +149,45 @@ class SeleniumBaseBootstrapper:
         }
 
     def bootstrap(self) -> list[dict[str, Any]]:
+        return self._bootstrap(target_url=None).cookies
+
+    def bootstrap_page(self, url: str) -> ChallengeBootstrapResult:
+        return self._bootstrap(target_url=url)
+
+    def _bootstrap(self, *, target_url: str | None) -> ChallengeBootstrapResult:
         if self.isolate:
-            return self._bootstrap_isolated()
-        return self._bootstrap_in_process()
+            return self._bootstrap_isolated(target_url=target_url)
+        return self._bootstrap_in_process(target_url=target_url)
 
     def _bootstrap_in_process(
-        self, *, skip_cleanup: bool = False, deadline: float | None = None
-    ) -> list[dict[str, Any]]:
+        self,
+        *,
+        skip_cleanup: bool = False,
+        deadline: float | None = None,
+        target_url: str | None = None,
+    ) -> ChallengeBootstrapResult:
         try:
             from seleniumbase import SB
         except Exception as exc:
             raise BootstrapError(f"seleniumbase import failed: {exc}") from exc
 
         try:
-            return self._run_browser(SB, skip_cleanup=skip_cleanup, deadline=deadline)
+            return self._run_browser(
+                SB,
+                skip_cleanup=skip_cleanup,
+                deadline=deadline,
+                target_url=target_url,
+            )
         except BootstrapError:
             raise
         except Exception as exc:
             raise BootstrapError(f"{type(exc).__name__}: {exc}") from exc
 
-    def _bootstrap_isolated(self) -> list[dict[str, Any]]:
+    def _bootstrap_isolated(
+        self, *, target_url: str | None = None
+    ) -> ChallengeBootstrapResult:
         if "fork" not in multiprocessing.get_all_start_methods():
-            return self._bootstrap_in_process()
+            return self._bootstrap_in_process(target_url=target_url)
         context = multiprocessing.get_context("fork")
         parent_connection, child_connection = context.Pipe(duplex=False)
         budget = max(1, self.timeout_seconds) + LAUNCH_GRACE_SECONDS
@@ -174,7 +195,7 @@ class SeleniumBaseBootstrapper:
         child_deadline = time.monotonic() + max(0.5, budget - margin)
         process = context.Process(
             target=_bootstrap_child,
-            args=(child_connection, self._options(), child_deadline),
+            args=(child_connection, self._options(), child_deadline, target_url),
             daemon=True,
         )
         process.start()
@@ -261,7 +282,8 @@ class SeleniumBaseBootstrapper:
         *,
         skip_cleanup: bool = False,
         deadline: float | None = None,
-    ) -> list[dict[str, Any]]:
+        target_url: str | None = None,
+    ) -> ChallengeBootstrapResult:
         sb_kwargs: dict[str, Any] = {
             "uc": True,
             "headless": self.headless,
@@ -284,9 +306,16 @@ class SeleniumBaseBootstrapper:
                 raise BootstrapError("CDP mode unavailable after opening about:blank")
             if deadline is not None and time.monotonic() >= deadline:
                 raise BootstrapError("browser bootstrap timed out before opening Coles")
-            cdp.get(self.homepage_url)
-            self._wait_for_homepage(cdp, deadline=deadline)
-            return self._harvest_cookies(cdp)
+            target = target_url or self.homepage_url
+            cdp.get(target)
+            source = self._wait_for_homepage(cdp, deadline=deadline)
+            cookies = self._harvest_cookies(cdp)
+            return ChallengeBootstrapResult(
+                cookies=cookies,
+                body=source.encode("utf-8", errors="replace") if target_url else None,
+                url=target if target_url else None,
+                content_type="text/html; charset=utf-8" if target_url else None,
+            )
         finally:
             if not skip_cleanup:
                 try:
@@ -294,7 +323,7 @@ class SeleniumBaseBootstrapper:
                 except Exception:
                     pass
 
-    def _wait_for_homepage(self, cdp: Any, *, deadline: float | None = None) -> None:
+    def _wait_for_homepage(self, cdp: Any, *, deadline: float | None = None) -> str:
         wait_deadline = time.monotonic() + max(0, self.timeout_seconds)
         if deadline is not None:
             wait_deadline = min(wait_deadline, deadline)
@@ -305,7 +334,7 @@ class SeleniumBaseBootstrapper:
                 source = ""
             lowered = source.lower()
             if REAL_PAGE_MARKER in lowered and not looks_like_imperva_challenge(source):
-                return
+                return source
             if any(marker in lowered for marker in INTERACTIVE_VERIFICATION_MARKERS):
                 raise BootstrapError("interactive verification required")
             if time.monotonic() >= wait_deadline:
