@@ -1123,9 +1123,12 @@ def create_app(
                 except Exception:
                     continue
 
-        Thread(
-            target=warm_cache, daemon=True, name="cheapchop-cache-warmer"
-        ).start()
+        def start_cache_warmer() -> None:
+            Thread(
+                target=warm_cache, daemon=True, name="cheapchop-cache-warmer"
+            ).start()
+
+        app.add_event_handler("startup", start_cache_warmer)
 
     web_dir = resolve_web_dir(settings)
     if web_dir is not None:
