@@ -64,15 +64,41 @@ fresh.
   300 s in Settings).
 - `health` is async and the API container healthcheck uses a pure-bash
   `/dev/tcp` probe instead of spawning Python every 30 s.
-- New `worker` Compose service runs a single long-lived `cheapchop.worker`
-  process at `nice -n 19`:
+- New `worker` Compose service runs a long-lived `cheapchop.worker` parent at
+  `nice -n 19` that forks one short-lived child per due job (parent preloads
+  imports + DB driver once and leaves no open DB connections; child memory is
+  released on exit):
   - every 5-minute UTC boundary: `ingest tick --source all`
   - minutes :07/:22/:37/:52 UTC: `ingest prices --min-age-minutes 15 --limit 350`
   - daily 15:13 UTC: `ingest catalogue`
   This removes repeated ~7–9 s Python imports while keeping the Coles session
-  warm; a shared SQLAlchemy session factory is reused across jobs.
+  warm; the parent warms one DB connection at startup then disposes it so
+  forked children do not inherit sockets.
 - VM crons now only run maintenance (03:17 UTC) and backup (03:47 UTC);
   `scripts/cron-tick.sh` was superseded and removed.
+
+### Ingestion memory / regrouping
+
+- `IngestionService.run_requests` parses each fetched page and writes its raw
+  blob immediately, then replaces the response body with `b""` (keeping URL,
+  status, timestamps, content type for raw-document rows; `browse_index` keeps
+  its body for `parse_scope_update`). This releases the ~200 MB+ of page bytes
+  previously held until a full 120-page ALDI crawl finished.
+- Post-run grouping now calls `rebuild_groups(session, sku_ids=touched_sku_ids)`
+  unless the run touched at least half of active SKUs (daily Coles catalogue
+  discovery still triggers a full reconciliation). A 1.7k-SKU ALDI refresh no
+  longer triggers a full 36k-fabric regroup; completed sweeps alone no longer
+  force full rebuilds.
+- Problem observed before this fix: the first long-lived worker ALDI refresh
+  held ~290 MB RSS (swap pressure) and then ran a full regroup for >5 minutes
+  at 200%+ worker CPU / ~90% DB CPU, with API health rising to 2.7 s. The
+  worker was stopped, the fix deployed in image `a965aeb706cd`, and the next
+  live ALDI refresh completed in 258 s total (including ~240 s polite fetch)
+  with parent RSS ~26–54 MB and API public latency ~0.08–0.3 s. Both API and
+  worker now run image `a965aeb706cd`; health 200; internal warm `/health`
+  ~1–2 ms.
+- DB autoanalyze/autovacuum briefly works through the rows written by a crawl
+  (normal Postgres behaviour; no missed requests).
 
 ## Verification (2026-12-29, production micro VM)
 
@@ -91,10 +117,10 @@ fresh.
   ~2–5 ms. Host steal/load causes occasional variance; a brief API 502
   occurred during the previous rebuild while the background deploy was stuck
   recreating the container; recovered and healthy on image `c8e7d512652c`.
-- Tests: 361 collected; same 11 pre-existing date-sensitive failures; new
+- Tests: 365 collected; same 11 pre-existing date-sensitive failures; new
   tests cover search/count caching, shared specials base, group summary cache
-  path, migration columns/index, units import, worker slots and failure
-  isolation.
+  path, migration columns/index, units import, worker slots/fork isolation,
+  streaming ingestion, and incremental-vs-full regroup selection.
 
 ## Note on build/deploy
 
