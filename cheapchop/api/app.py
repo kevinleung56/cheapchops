@@ -404,6 +404,8 @@ def create_app(
     groups_snapshot_initial_building = False
     groups_snapshot_lock = Lock()
     groups_snapshot_stop = None
+    groups_response_cache: dict[tuple[Any, ...], bytes] = {}
+    groups_response_cache_lock = Lock()
     persisted_cache_names = {
         "sources": "sources.v1.json",
         ("recipes", None): "recipes.v1.json",
@@ -514,6 +516,8 @@ def create_app(
             groups_snapshot_expires_at = monotonic() + max(
                 0.0, read_cache_ttl_seconds - age
             )
+        with groups_response_cache_lock:
+            groups_response_cache.clear()
 
     def _build_and_store(key: Any, builder) -> None:
         with _key_lock(key):
@@ -545,6 +549,8 @@ def create_app(
         with groups_snapshot_lock:
             groups_snapshot = snapshot
             groups_snapshot_expires_at = monotonic() + read_cache_ttl_seconds
+        with groups_response_cache_lock:
+            groups_response_cache.clear()
 
     def _build_groups_snapshot_from_db() -> dict[str, Any]:
         from cheapchop.catalogue.serving import build_groups_snapshot
@@ -593,6 +599,8 @@ def create_app(
             with groups_snapshot_lock:
                 groups_snapshot = snapshot
                 groups_snapshot_expires_at = monotonic() + read_cache_ttl_seconds
+            with groups_response_cache_lock:
+                groups_response_cache.clear()
             logger.info(
                 "groups serving snapshot reloaded: version=%s rows=%s",
                 snapshot.get("version"),
@@ -1141,17 +1149,31 @@ def create_app(
     ) -> Response:
         needle = q.strip() if q else ""
         snapshot = get_groups_snapshot()
-        payload = build_groups_from_snapshot(
-            snapshot,
-            q=needle,
-            category=category,
-            limit=limit,
-            offset=offset,
-            collapse_units=collapse_units,
+        cache_key = (
+            snapshot.get("version"),
+            needle,
+            category,
+            collapse_units,
+            limit,
+            offset,
         )
-        return Response(
-            content=_json_bytes(payload), media_type="application/json"
-        )
+        with groups_response_cache_lock:
+            encoded = groups_response_cache.get(cache_key)
+        if encoded is None:
+            payload = build_groups_from_snapshot(
+                snapshot,
+                q=needle,
+                category=category,
+                limit=limit,
+                offset=offset,
+                collapse_units=collapse_units,
+            )
+            encoded = _json_bytes(payload)
+            with groups_response_cache_lock:
+                if len(groups_response_cache) >= read_cache_max_entries:
+                    groups_response_cache.clear()
+                groups_response_cache[cache_key] = encoded
+        return Response(content=encoded, media_type="application/json")
 
     @app.get("/v1/groups/{slug}/prices")
     def group_prices(
