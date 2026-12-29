@@ -295,6 +295,20 @@ class ColesSessionClient:
     def _headers(self, request: FetchRequest) -> dict[str, str]:
         return {"Accept-Language": "en-AU,en;q=0.9", **request.headers}
 
+    def _send(self, session: Any, request: FetchRequest, headers: dict[str, str]) -> Any:
+        if request.method == "POST" or request.body is not None:
+            return session.post(
+                request.url,
+                headers=headers,
+                data=request.body,
+                timeout=self.settings.fetch_timeout_seconds,
+            )
+        return session.get(
+            request.url,
+            headers=headers,
+            timeout=self.settings.fetch_timeout_seconds,
+        )
+
     def _raw_response(self, request: FetchRequest, response: Any) -> RawResponse:
         return RawResponse(
             request=request,
@@ -314,11 +328,7 @@ class ColesSessionClient:
 
         for attempt in range(max_retries + 1):
             try:
-                response = session.get(
-                    request.url,
-                    headers=headers,
-                    timeout=self.settings.fetch_timeout_seconds,
-                )
+                response = self._send(session, request, headers)
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 last_raw = None
@@ -363,7 +373,7 @@ class ColesSessionClient:
         page_content_type = "text/html; charset=utf-8"
         try:
             bootstrap_page = getattr(self.bootstrap, "bootstrap_page", None)
-            if callable(bootstrap_page):
+            if callable(bootstrap_page) and request.kind != "prices":
                 boot_result = bootstrap_page(
                     request.url, cookies=cookie_records_from_jar(jar)
                 )
@@ -404,11 +414,7 @@ class ColesSessionClient:
                 )
             return SessionFetchResult(response=browser_raw)
         try:
-            response = session.get(
-                request.url,
-                headers=self._headers(request),
-                timeout=self.settings.fetch_timeout_seconds,
-            )
+            response = self._send(session, request, self._headers(request))
         except Exception as exc:
             return SessionFetchResult(response=None, error=f"{type(exc).__name__}: {exc}")
         self._save_jar(jar)

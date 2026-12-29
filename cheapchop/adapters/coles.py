@@ -16,6 +16,7 @@ from cheapchop.ingestion.adapters.base import (
     SourceBlockedError,
 )
 from cheapchop.ingestion.challenges import looks_like_imperva_challenge
+from cheapchop.ingestion.coles_graphql import parse_products_info_payload
 from cheapchop.ingestion.packsize import parse_pack_size
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
 
@@ -219,6 +220,20 @@ class ColesAdapter(SourceAdapter):
             return []
         if request.kind in ("product", "verify"):
             return self._parse_product_page(response, request)
+        if request.kind == "prices":
+            return [
+                offer
+                for item in parse_products_info_payload(response.text)
+                if (
+                    offer := self._item_to_offer(
+                        item,
+                        response=response,
+                        request=request,
+                        product_url=None,
+                    )
+                )
+                is not None
+            ]
         if request.kind in ("specials", "search", "category", "browse"):
             return self._parse_listing(response, request)
         raise ParseError(f"Coles adapter does not support request kind {request.kind!r}")

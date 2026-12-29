@@ -30,6 +30,7 @@ def test_help_lists_core_commands(cli_env):
     ingest_help = cli_env.invoke(app, ["ingest", "--help"])
     assert ingest_help.exit_code == 0
     assert "tick" in ingest_help.output and "run" in ingest_help.output
+    assert "prices" in ingest_help.output
 
 
 def test_tick_orders_coles_last_so_browser_stalls_do_not_block_other_sources():

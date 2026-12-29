@@ -14,6 +14,7 @@ FetchKind = Literal[
     "browse_index",
     "product",
     "verify",
+    "prices",
     "sitemap",
     "manual",
 ]
@@ -24,6 +25,8 @@ class FetchRequest(BaseModel):
     key: str
     url: str
     kind: FetchKind
+    method: Literal["GET", "POST"] = "GET"
+    body: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
     canonical_hint: str | None = None
     catalog_scope: str | None = None

@@ -38,11 +38,22 @@ from cheapchop.catalogue.recipes import load_recipes_seed
 from cheapchop.db import create_db_engine, create_session_factory
 from cheapchop.ingestion.blob import LocalBlobStore
 from cheapchop.ingestion.coles_bootstrap import SeleniumBaseBootstrapper
+from cheapchop.ingestion.coles_graphql import (
+    build_price_refresh_requests,
+    extract_coles_runtime_config,
+)
 from cheapchop.ingestion.coles_session import COLES_COOKIE_FILENAME, ColesSessionClient
 from cheapchop.ingestion.runner import IngestionService, RunReport
 from cheapchop.maintenance import run_maintenance
 from cheapchop.ingestion.scheduler import IngestionScheduler, SchedulePolicy, TickResult
-from cheapchop.models import IngestionRun, RetailerSku, SkuMatch, SourceHealth, SourceSchedule
+from cheapchop.models import (
+    IngestionRun,
+    RawDocument,
+    RetailerSku,
+    SkuMatch,
+    SourceHealth,
+    SourceSchedule,
+)
 from cheapchop.settings import Settings
 
 app = typer.Typer(no_args_is_help=True, help="cheapchop catalogue and price data layer")
@@ -371,6 +382,59 @@ def ingest_tick(
     if json_output:
         _echo_json([asdict(result) for result in results])
     if failed:
+        raise typer.Exit(1)
+
+
+@ingest_app.command("prices")
+def ingest_prices() -> None:
+    """Refresh known Coles product prices via the bulk GraphQL endpoint."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    service = _build_service(settings, factory)
+    with factory() as session:
+        product_ids = list(
+            session.scalars(
+                select(RetailerSku.external_sku)
+                .where(
+                    RetailerSku.retailer_id == "coles",
+                    RetailerSku.active.is_(True),
+                )
+                .order_by(RetailerSku.external_sku)
+            ).all()
+        )
+        raw_doc = session.execute(
+            select(RawDocument.storage_key)
+            .where(
+                RawDocument.retailer_id == "coles",
+                RawDocument.parse_status.in_(("parsed", "partial")),
+                RawDocument.content_type.like("text/html%"),
+            )
+            .order_by(RawDocument.fetched_at.desc())
+            .limit(1)
+        ).first()
+    if not product_ids:
+        typer.echo("No active Coles SKUs to refresh.")
+        return
+    if raw_doc is None:
+        typer.echo("No parsed Coles page snapshot for runtime config.", err=True)
+        raise typer.Exit(1)
+    html = LocalBlobStore(settings.raw_data_dir).read(raw_doc[0]).decode(
+        "utf-8", errors="replace"
+    )
+    runtime = extract_coles_runtime_config(html)
+    if not runtime.subscription_key or not runtime.store_id:
+        typer.echo("Coles runtime config missing GraphQL key/store.", err=True)
+        raise typer.Exit(1)
+    requests = build_price_refresh_requests(
+        product_ids,
+        subscription_key=runtime.subscription_key,
+        store_id=runtime.store_id,
+    )
+    report = service.run_requests("coles", requests)
+    typer.echo(_report_line(report))
+    for error in report.errors[:10]:
+        typer.echo(f"  - {error}", err=True)
+    if report.status == "failed":
         raise typer.Exit(1)
 
 
