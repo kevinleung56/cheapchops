@@ -1494,16 +1494,35 @@ _PET_TITLE_RE = re.compile(
 
 # Explicit food families that retailers occasionally shelve under a
 # health/supplement aisle. These remain comparable despite the mapped aisle.
-_FOOD_AISLE_EXCEPTION_LEAVES = (
-    "protein bar",
-    "snack bar",
-    "cereal bar",
-    "breakfast cereal",
-    "sports nutrition",
-    "protein powder",
-    "muesli",
-    "tea",
-    "coffee",
+# Match leaves exactly: broad prefixes would catch e.g. "Tea Towels & Aprons".
+_FOOD_AISLE_EXCEPTION_LEAVES = frozenset(
+    {
+        "protein bar",
+        "protein bars",
+        "protein bars and balls",
+        "snack bar",
+        "snack bars",
+        "cereal bars",
+        "cereal bars and nutritional snacks",
+        "breakfast cereal",
+        "breakfast cereals",
+        "sports nutrition",
+        "protein powder",
+        "muesli",
+        "muesli and oats",
+        "tea",
+        "tea bags",
+        "iced tea",
+        "iced teas",
+        "herbal tea",
+        "green tea",
+        "black tea",
+        "coffee",
+        "coffee beans",
+        "coffee capsules and accessories",
+        "ground coffee",
+        "instant coffee",
+    }
 )
 
 _NON_FOOD_TITLE_WORDS = frozenset(
@@ -1579,7 +1598,7 @@ def _is_non_food_path(path_lower: str) -> bool:
 
 def _is_food_aisle_exception(leaf: str) -> bool:
     normalized = re.sub(r"\s+", " ", leaf.strip())
-    return normalized.startswith(_FOOD_AISLE_EXCEPTION_LEAVES)
+    return normalized in _FOOD_AISLE_EXCEPTION_LEAVES
 
 
 def _is_non_food_title(raw_name: str) -> bool:

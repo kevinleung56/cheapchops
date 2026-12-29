@@ -2657,6 +2657,13 @@ def test_non_food_aisles_never_produce_comparable_grocery_families():
             "each",
             "soft-drink",
         ),
+        (
+            "Mixed Tea Towels",
+            "Home & Garden > Homewares > Tea Towels & Aprons",
+            1,
+            "each",
+            "tea",
+        ),
     ]
     for name, path, qty, unit, forbidden_slug in cases:
         spec = semantic_spec(
