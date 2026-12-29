@@ -64,7 +64,8 @@ sources:
         impersonate: chrome
         bootstrap: true
         headless: true
-        bootstrap_timeout_seconds: 240
+        # Browser challenge clear can take ~6 min under micro-VM contention.
+        bootstrap_timeout_seconds: 360
     schedule:
       mode: adaptive
       discovery_interval_minutes: 720

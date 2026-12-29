@@ -22,7 +22,7 @@ def test_checked_in_coles_config_enables_session():
     assert session["bootstrap"] is True
     assert session["headless"] is True
     assert session["impersonate"] == "chrome"
-    assert session["bootstrap_timeout_seconds"] == 240
+    assert session["bootstrap_timeout_seconds"] == 360
 
 
 def test_build_coles_session_enabled_and_bootstrap_switch(tmp_path, monkeypatch):
