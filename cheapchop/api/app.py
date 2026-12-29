@@ -323,6 +323,9 @@ def _run_stats_json(run: IngestionRun | None) -> dict[str, Any] | None:
         "request_count": run.request_count,
         "raw_document_count": run.raw_document_count,
         "offer_count": run.offer_count,
+        "catalogue_offer_count": run.catalogue_offer_count,
+        "tracked_offer_count": run.tracked_offer_count,
+        "manual_offer_count": run.manual_offer_count,
         "error_count": run.error_count,
         "replay_of_run_id": str(run.replay_of_run_id) if run.replay_of_run_id else None,
     }

@@ -2767,14 +2767,30 @@
     return `${(value / 60).toFixed(1)} h`;
   }
 
+  function sourceRunSummary(run) {
+    if (!run) return "No run recorded";
+    const catalogue = Number(run.catalogue_offer_count) || 0;
+    const tracked = Number(run.tracked_offer_count) || 0;
+    const manual = Number(run.manual_offer_count) || 0;
+    const parts = [];
+    if (catalogue + tracked + manual > 0) {
+      parts.push(`${catalogue} catalogue`);
+      parts.push(`${tracked} tracked`);
+      if (manual > 0) parts.push(`${manual} manual`);
+    } else {
+      parts.push(plural(run.offer_count || 0, "offer"));
+    }
+    parts.push(plural(run.request_count || 0, "request"));
+    parts.push(plural(run.error_count || 0, "error"));
+    return parts.join(" · ");
+  }
+
   function sourceCardMarkup(source) {
     const status = sourceStatusClass(source.last_status);
     const sourceName = source.source_id === "manual" ? "Manual entries" : titleCase(source.source_id);
     const storeName = retailerName(source.retailer_id);
     const run = source.latest_run;
-    const runSummary = run
-      ? `${plural(run.offer_count || 0, "offer")} · ${plural(run.request_count || 0, "request")} · ${plural(run.error_count || 0, "error")}`
-      : "No run recorded";
+    const runSummary = sourceRunSummary(run);
     const windowText = source.stale_after_minutes == null ? "Manual date-based" : `${formatMinutes(source.stale_after_minutes)} window`;
     const schedule = source.schedule || null;
     const cooling = Boolean(
@@ -2827,6 +2843,7 @@
     return `<div class="source-grid">
       ${sources.map(sourceCardMarkup).join("")}
     </div>
+    <p class="micro source-legend"><strong>Catalogue</strong> = bulk browse products; <strong>tracked</strong> = mapped items refreshed for comparisons; <strong>manual</strong> = hand-entered prices.</p>
     ${state.sourcesError ? `<p class="source-warning">${icon("alert")} ${esc(state.sourcesError)}</p>` : ""}`;
   }
 
@@ -2864,7 +2881,7 @@
             <p class="eyebrow">Freshness rules</p>
             <h2>When a price is fresh</h2>
             <ul class="rule-list">
-              <li><strong>Automated offers</strong> stay fresh for the source window after a successful check — 36 hours by default. A failed run lets them age out.</li>
+              <li><strong>Automated offers</strong> stay fresh for the source window after a successful check — 30 hours for tracked/mapped items, while bulk catalogue offers use their source window (ALDI 8 hours, IGA 18 hours, Coles 7 days). A failed run lets them age out.</li>
               <li><strong>Manual entries</strong> stay fresh through <code>valid_until</code> when set, otherwise for 14 days from <code>observed_at</code>. Re-importing unchanged YAML doesn’t reset the clock.</li>
               <li><strong>Promotions without an end date</strong> expire at the next Tuesday 23:59 Australia/Sydney. Multibuy offers are shown, but ranking uses the single-pack unit price.</li>
             </ul>

@@ -87,6 +87,18 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                 )
             }
             assert "attributes" in membership_columns
+            run_columns = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name='ingestion_runs'"
+                )
+            }
+            assert {
+                "catalogue_offer_count",
+                "tracked_offer_count",
+                "manual_offer_count",
+            } <= run_columns
 
         cfg = Config(str(ROOT / "alembic.ini"))
         cfg.set_main_option("script_location", str(ROOT / "migrations"))

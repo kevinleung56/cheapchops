@@ -357,6 +357,9 @@ class IngestionRun(Base):
     request_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     raw_document_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     offer_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    catalogue_offer_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tracked_offer_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    manual_offer_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_summary: Mapped[dict | None] = mapped_column(JSONB)
     replay_of_run_id: Mapped[uuid.UUID | None] = mapped_column(

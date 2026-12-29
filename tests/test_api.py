@@ -105,6 +105,9 @@ def seeded_client(client, session_factory, tmp_path):
             request_count=1,
             raw_document_count=1,
             offer_count=1,
+            tracked_offer_count=1,
+            catalogue_offer_count=0,
+            manual_offer_count=0,
             error_count=0,
         )
         session.add(run)
@@ -238,6 +241,9 @@ def test_sources_includes_manual_and_automated_rows(seeded_client):
     assert coles["stale_after_minutes"] == 2160
     assert coles["latest_run"]["status"] == "succeeded"
     assert coles["latest_run"]["offer_count"] == 1
+    assert coles["latest_run"]["tracked_offer_count"] == 1
+    assert coles["latest_run"]["catalogue_offer_count"] == 0
+    assert coles["latest_run"]["manual_offer_count"] == 0
     assert coles["latest_run"]["request_count"] == 1
     schedule = coles["schedule"]
     assert schedule["last_outcome"] == "succeeded"

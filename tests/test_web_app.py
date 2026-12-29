@@ -82,8 +82,8 @@ def test_pwa_assets_manifest_icons_and_service_worker(session_factory, tmp_path)
             assert icon_response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         sw = test_client.get("/sw.js").text
-        assert "cheapchop-shell-v7" in sw
-        assert "cheapchop-shell-v6" not in sw
+        assert "cheapchop-shell-v8" in sw
+        assert "cheapchop-shell-v7" not in sw
         assert "cheapchop-shell-v5" not in sw
         assert "cheapchop-api-v1" in sw
         assert "X-Cheapchop-Cache" in sw
@@ -469,8 +469,8 @@ def test_pwa_group_sheet_ux_contract():
     styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
     sw = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
 
-    assert "cheapchop-shell-v7" in sw
-    assert "cheapchop-shell-v6" not in sw
+    assert "cheapchop-shell-v8" in sw
+    assert "cheapchop-shell-v7" not in sw
     assert "cheapchop-shell-v5" not in sw
 
     for marker in [
@@ -1111,3 +1111,33 @@ def test_token_auth_and_cors_for_separately_hosted_pwa(session_factory, tmp_path
         )
         assert wrong_origin.status_code == 200
         assert "access-control-allow-origin" not in wrong_origin.headers
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is needed to run the run-summary helper")
+def test_pwa_source_run_summary_shows_catalogue_tracked_and_manual():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    start = app_js.index("function sourceRunSummary(")
+    end = app_js.index("\n  function ", start + 1)
+    source = app_js[start:end]
+    script = f"""
+const plural = (count, word) => `${{count}} ${{word}}${{count === 1 ? "" : "s"}}`;
+const sourceRunSummary = new Function("plural", {json.dumps(source)} + "\\nreturn sourceRunSummary;")(plural);
+const out = {{
+  catalogue: sourceRunSummary({{offer_count: 57, catalogue_offer_count: 57, tracked_offer_count: 0, manual_offer_count: 0, request_count: 1, error_count: 0}}),
+  mixed: sourceRunSummary({{offer_count: 12, catalogue_offer_count: 10, tracked_offer_count: 2, manual_offer_count: 0, request_count: 2, error_count: 0}}),
+  manual: sourceRunSummary({{offer_count: 2, catalogue_offer_count: 0, tracked_offer_count: 0, manual_offer_count: 2, request_count: 1, error_count: 0}}),
+  legacy: sourceRunSummary({{offer_count: 57, request_count: 1, error_count: 0}})
+}};
+process.stdout.write(JSON.stringify(out));
+"""
+    completed = subprocess.run(
+        ["node", "-e", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    result = json.loads(completed.stdout)
+    assert result["catalogue"] == "57 catalogue · 0 tracked · 1 request · 0 errors"
+    assert result["mixed"] == "10 catalogue · 2 tracked · 2 requests · 0 errors"
+    assert result["manual"] == "0 catalogue · 0 tracked · 2 manual · 1 request · 0 errors"
+    assert result["legacy"] == "57 offers · 1 request · 0 errors"

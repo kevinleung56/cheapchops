@@ -62,6 +62,9 @@ class RunReport:
     offer_count: int
     error_count: int
     errors: list[str] = field(default_factory=list)
+    catalogue_offer_count: int = 0
+    tracked_offer_count: int = 0
+    manual_offer_count: int = 0
     observations_added: int = 0
     observations_superseded: int = 0
     verified_missing: int = 0
@@ -138,6 +141,22 @@ def _offer_fields(offer: SourceOffer) -> dict[str, Any]:
         "multibuy_total_cents": offer.multibuy_total_cents,
         "retailer_store_id": offer.retailer_store_id,
         "store_context": offer.store_context,
+    }
+
+
+def _offer_tier(*, source_type: str, tracked: bool) -> str:
+    if tracked:
+        return "tracked"
+    if source_type == "manual":
+        return "manual"
+    return "catalogue"
+
+
+def _tier_counts(counts: dict[str, int]) -> dict[str, int]:
+    return {
+        "catalogue_offer_count": counts["catalogue"],
+        "tracked_offer_count": counts["tracked"],
+        "manual_offer_count": counts["manual"],
     }
 
 
@@ -1000,6 +1019,12 @@ class IngestionService:
 
             persisted = 0
             obs_added = 0
+            tier_counts = {"catalogue": 0, "tracked": 0, "manual": 0}
+            mapped_sku_ids = set(
+                session.scalars(
+                    select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
+                ).all()
+            )
             warnings: list[str] = []
             touched_sku_ids: set[UUID] = set()
             touched_retailers: set[str] = set()
@@ -1019,6 +1044,11 @@ class IngestionService:
                 if warning:
                     warnings.append(warning)
                 persisted += 1
+                tier = _offer_tier(
+                    source_type=adapter.source_type,
+                    tracked=_sku.id in mapped_sku_ids,
+                )
+                tier_counts[tier] += 1
                 touched_retailers.add(item.offer.retailer_id)
                 touched_sku_ids.add(_sku.id)
                 if added:
@@ -1100,6 +1130,9 @@ class IngestionService:
             run.request_count = len(requests)
             run.raw_document_count = sum(1 for o in outcomes if o.raw_document_id is not None)
             run.offer_count = persisted
+            run.catalogue_offer_count = tier_counts["catalogue"]
+            run.tracked_offer_count = tier_counts["tracked"]
+            run.manual_offer_count = tier_counts["manual"]
             run.error_count = len(errors)
             if errors or warnings:
                 run.error_summary = {
@@ -1155,6 +1188,7 @@ class IngestionService:
             observations_added=obs_added,
             verified_missing=verified_missing,
             blocked=blocked,
+            **_tier_counts(tier_counts),
         )
 
     # ── replay ─────────────────────────────────────────────────────────────
@@ -1305,6 +1339,12 @@ class IngestionService:
             added = 0
             superseded = 0
             persisted = 0
+            tier_counts = {"catalogue": 0, "tracked": 0, "manual": 0}
+            mapped_sku_ids = set(
+                session.scalars(
+                    select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
+                ).all()
+            )
             warnings: list[str] = []
             now = self.clock()
             for item in prepared:
@@ -1313,7 +1353,7 @@ class IngestionService:
                     _retailer, location = self._resolve_location(session, offer)
                     sku, _suspended, warning = self._upsert_sku(session, adapter, item, now)
                 except (OfferValidationError, ValueError) as exc:
-                    errors.append(f"{item.request_key}/{offer.external_sku}: {exc}")
+                    errors.append(f"{item.request_key}/{item.offer.external_sku}: {exc}")
                     continue
                 if warning:
                     warnings.append(warning)
@@ -1380,6 +1420,11 @@ class IngestionService:
                             replay_run_id=replay.id,
                         )
                 persisted += 1
+                tier = _offer_tier(
+                    source_type=adapter.source_type,
+                    tracked=sku.id in mapped_sku_ids,
+                )
+                tier_counts[tier] += 1
 
             status = self._run_status(
                 request_count=len(outcomes), failed_requests=failed_requests, errors=errors
@@ -1390,6 +1435,9 @@ class IngestionService:
             replay.request_count = len(outcomes)
             replay.raw_document_count = 0
             replay.offer_count = persisted
+            replay.catalogue_offer_count = tier_counts["catalogue"]
+            replay.tracked_offer_count = tier_counts["tracked"]
+            replay.manual_offer_count = tier_counts["manual"]
             replay.error_count = len(errors)
             replay.error_summary = {
                 "errors": errors[:50],
@@ -1413,4 +1461,5 @@ class IngestionService:
             errors=errors,
             observations_added=added,
             observations_superseded=superseded,
+            **_tier_counts(tier_counts),
         )

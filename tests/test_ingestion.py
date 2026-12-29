@@ -89,8 +89,14 @@ entries:
 
     assert report.status == "succeeded"
     assert report.offer_count == 2
+    assert report.tracked_offer_count == 0
+    assert report.catalogue_offer_count == 0
+    assert report.manual_offer_count == 2
     assert report.run_id is not None
     with session_factory() as session:
+        run = session.scalars(select(IngestionRun)).one()
+        assert run.offer_count == 2
+        assert run.manual_offer_count == 2
         skus = session.scalars(select(RetailerSku).order_by(RetailerSku.retailer_id)).all()
         assert [(s.retailer_id, s.external_sku) for s in skus] == [
             ("iga", "manual:sourdough"),
@@ -514,3 +520,62 @@ entries:
         current = session.scalars(select(CurrentPrice)).one()
         assert current.observed_at == datetime(2026, 12, 26, tzinfo=timezone.utc)
         assert current.current_price_cents == 329
+
+
+def test_run_counts_catalogue_tracked_and_manual_offers(session_factory, tmp_path):
+    seed_db(session_factory)
+    with session_factory() as session:
+        item = session.scalars(
+            select(CanonicalItem).where(CanonicalItem.slug == "mangoes")
+        ).one()
+        sku = RetailerSku(
+            retailer_id="coles",
+            external_sku="409499",
+            name="Kensington Pride Mangoes Medium",
+            pack_quantity=Decimal("1"),
+            pack_unit="each",
+            active=True,
+        )
+        session.add(sku)
+        session.flush()
+        session.add(
+            SkuMatch(
+                canonical_item_id=item.id,
+                retailer_sku_id=sku.id,
+                base_quantity=Decimal("1"),
+                base_unit="each",
+                match_source="manual",
+                active=True,
+            )
+        )
+        session.commit()
+
+    adapter = FakeAdapter(
+        payloads={
+            "specials": [
+                coles_offer(750),
+                coles_offer(
+                    700,
+                    external_sku="999999",
+                    name="Unmapped Coles Item 1 Each",
+                ),
+            ]
+        }
+    )
+    service = IngestionService(
+        session_factory,
+        settings=make_settings(tmp_path),
+        http_client=make_http_client(),
+    )
+    service.register(adapter)
+    report = service.run_source("fake")
+    assert report.offer_count == 2
+    assert report.tracked_offer_count == 1
+    assert report.catalogue_offer_count == 1
+    assert report.manual_offer_count == 0
+    with session_factory() as session:
+        run = session.scalars(select(IngestionRun)).one()
+        assert run.offer_count == 2
+        assert run.tracked_offer_count == 1
+        assert run.catalogue_offer_count == 1
+        assert run.manual_offer_count == 0
