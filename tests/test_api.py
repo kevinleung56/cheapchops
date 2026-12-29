@@ -866,3 +866,55 @@ def test_persisted_read_cache_survives_app_restart(session_factory, tmp_path):
         second = client.get("/v1/groups", params=params)
         assert second.status_code == 200
         assert [g["slug"] for g in second.json()["groups"]] == ["alpha-apples"]
+
+
+def test_stale_persisted_cache_refreshes_after_restart(session_factory, tmp_path):
+    import os
+    import time
+
+    from cheapchop.catalogue.grouping import rebuild_groups
+
+    now = datetime.now(timezone.utc)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    groups_file = cache_dir / "groups-default.v1.json"
+    groups_file.write_bytes(b'{"old":true}')
+    old = time.time() - 3600
+    os.utime(groups_file, (old, old))
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="warm-1",
+            name="Warm Apples 1kg",
+            item_slug="warm-apples",
+            canonical_unit="kg",
+            base_quantity=1,
+            base_unit="kg",
+            pack_quantity=1,
+            pack_unit="kg",
+            price_cents=200,
+            observed_at=now,
+            last_checked_at=now,
+        )
+        rebuild_groups(session)
+        session.commit()
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        config_dir=tmp_path / "config",
+        read_cache_dir=cache_dir,
+        read_cache_warmer=True,
+    )
+    app = create_app(settings=settings, session_factory=session_factory)
+    with TestClient(app) as client:
+        deadline = time.time() + 5
+        content = b""
+        while time.time() < deadline:
+            content = groups_file.read_bytes()
+            if b"warm-apples" in content:
+                break
+            time.sleep(0.05)
+        assert b"warm-apples" in content
+        response = client.get("/v1/groups", params={"limit": 60, "collapse_units": "true"})
+        assert response.status_code == 200
+        assert [g["slug"] for g in response.json()["groups"]] == ["warm-apples"]

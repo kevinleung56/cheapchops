@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from contextlib import asynccontextmanager
@@ -20,6 +21,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from cheapchop.settings import Settings, get_settings
+
+logger = logging.getLogger("cheapchop.api")
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session, sessionmaker
@@ -548,15 +551,17 @@ def create_app(
             path = cache_dir / filename
             try:
                 stat = path.stat()
-                if now_wall - stat.st_mtime > 7 * 86400:
+                age = max(0.0, now_wall - stat.st_mtime)
+                if age > 7 * 86400:
                     continue
                 data = path.read_bytes()
             except OSError:
                 continue
             if not data:
                 continue
+            expires_at = monotonic() + max(0.0, read_cache_ttl_seconds - age)
             with read_cache_lock:
-                read_cache[key] = (stat.st_mtime + read_cache_ttl_seconds, data)
+                read_cache[key] = (expires_at, data)
 
     def _build_and_store(key: Any, builder) -> None:
         with _key_lock(key):
@@ -572,7 +577,7 @@ def create_app(
         try:
             _build_and_store(key, builder)
         except Exception:
-            pass
+            logger.warning("read-cache refresh failed for %r", key, exc_info=True)
         finally:
             with read_cache_lock:
                 stale_refreshing.discard(key)
