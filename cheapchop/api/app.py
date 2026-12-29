@@ -1213,6 +1213,13 @@ def create_app(
                         continue
                     stale_refreshing.add(key)
                 _refresh_worker(key, builder)
+            # Persisted group payloads skip the groups job above; still warm the
+            # shared base/scope counts so the first category or search is fast.
+            try:
+                with session_factory() as warm_scope_session:
+                    cached_group_scope(warm_scope_session, "", True)
+            except Exception:
+                pass
 
         warm_runner = warm_cache
 
