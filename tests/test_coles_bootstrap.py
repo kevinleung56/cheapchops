@@ -51,12 +51,19 @@ class FakeCDPCookie:
 
 
 class FakeCDP:
-    def __init__(self, *, pages=None, cookies=None, cookie_error=None):
+    def __init__(self, *, pages=None, cookies=None, cookie_error=None, get_error=None):
         self.pages = list(pages or [])
         self.cookies = cookies if cookies is not None else []
         self.cookie_error = cookie_error
+        self.get_error = get_error
+        self.opened_url = None
         self.page_calls = 0
         self.cookie_calls = 0
+
+    def get(self, url):
+        self.opened_url = url
+        if self.get_error is not None:
+            raise self.get_error
 
     def get_page_source(self):
         if not self.pages:
@@ -127,10 +134,13 @@ def install_fake_sb(
     cdp=None,
     init_error=None,
     open_error=None,
+    get_error=None,
 ):
     created = []
     if cdp is None:
         cdp = FakeCDP()
+    if get_error is not None:
+        cdp.get_error = get_error
     if pages is not None:
         cdp.pages = list(pages)
 
@@ -349,7 +359,8 @@ def test_bootstrapper_opens_with_direct_cdp_and_harvests_cdp_cookies(monkeypatch
     assert browser.kwargs["binary_location"] == "/usr/bin/chromium"
     assert "xvfb" not in browser.kwargs
     assert "Mozilla/5.0" in browser.kwargs["agent"]
-    assert browser.driver.activated_url == "https://www.coles.com.au/test"
+    assert browser.driver.activated_url == "about:blank"
+    assert cdp.opened_url == "https://www.coles.com.au/test"
     assert browser.closed is True
     assert cdp.page_calls >= 1
     assert cdp.cookie_calls >= 1
@@ -410,7 +421,7 @@ def test_bootstrapper_aborts_on_interactive_verification(monkeypatch, marker):
 
     assert created[0].closed is True
     assert cdp.page_calls == 1
-    assert created[0].driver.activated_url == "https://www.coles.com.au/"
+    assert cdp.opened_url == "https://www.coles.com.au/"
 
 
 def test_bootstrapper_accepts_real_page_with_captcha_reference(monkeypatch):
@@ -444,19 +455,32 @@ def test_bootstrapper_requires_coles_cookies_from_cdp(monkeypatch, cdp, message)
         SeleniumBaseBootstrapper(timeout_seconds=5).bootstrap()
 
     assert created[0].closed is True
-    assert created[0].driver.activated_url == "https://www.coles.com.au/"
+    assert cdp.opened_url == "https://www.coles.com.au/"
+
+
+def test_bootstrapper_caps_wait_by_overall_deadline(monkeypatch):
+    clock = install_fake_clock(monkeypatch)
+    cdp = FakeCDP(pages=[CHALLENGE_PAGE], cookies=[])
+    created = install_fake_sb(monkeypatch, cdp=cdp)
+
+    with pytest.raises(BootstrapError, match="timed out waiting for Coles homepage"):
+        SeleniumBaseBootstrapper(timeout_seconds=30)._bootstrap_in_process(deadline=2.0)
+
+    assert created[0].closed is True
+    assert 2.0 <= clock.now < 3.0
 
 
 @pytest.mark.parametrize(
-    ("init_error", "open_error", "expected", "closed"),
+    ("init_error", "open_error", "get_error", "expected", "closed"),
     [
-        (RuntimeError("browser launch failed"), None, "RuntimeError: browser launch failed", False),
-        (None, RuntimeError("cdp open failed"), "RuntimeError: cdp open failed", True),
+        (RuntimeError("browser launch failed"), None, None, "RuntimeError: browser launch failed", False),
+        (None, RuntimeError("cdp open failed"), None, "RuntimeError: cdp open failed", True),
+        (None, None, RuntimeError("cdp nav failed"), "RuntimeError: cdp nav failed", True),
     ],
-    ids=["launch-error", "open-error"],
+    ids=["launch-error", "open-error", "navigation-error"],
 )
-def test_bootstrapper_wraps_launch_and_open_errors(
-    monkeypatch, init_error, open_error, expected, closed
+def test_bootstrapper_wraps_launch_open_and_navigation_errors(
+    monkeypatch, init_error, open_error, get_error, expected, closed
 ):
     install_fake_clock(monkeypatch)
     created = install_fake_sb(
@@ -464,6 +488,7 @@ def test_bootstrapper_wraps_launch_and_open_errors(
         cdp=FakeCDP(pages=[REAL_PAGE], cookies=[COLES_COOKIE]),
         init_error=init_error,
         open_error=open_error,
+        get_error=get_error,
     )
 
     with pytest.raises(BootstrapError) as excinfo:
@@ -533,7 +558,7 @@ def test_isolated_bootstrapper_kills_hung_browser_and_times_out(monkeypatch):
     monkeypatch.setattr(
         SeleniumBaseBootstrapper,
         "_run_browser",
-        lambda self, sb_class, skip_cleanup=False: real_time.sleep(30),
+        lambda self, sb_class, skip_cleanup=False, deadline=None: real_time.sleep(30),
     )
     bootstrapper = SeleniumBaseBootstrapper(timeout_seconds=1, isolate=True)
     started = real_time.monotonic()

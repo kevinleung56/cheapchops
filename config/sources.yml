@@ -75,10 +75,11 @@ sources:
       # a full 709-page sweep takes roughly 50-60 days. Keep sweeps alive long
       # enough to complete instead of aborting/restarting them every 20 days.
       sweep_max_age_minutes: 129600
-      # Coles bot management challenged the 5m backfill cadence after ~4
-      # requests and ~15m spacing after 5 requests. Keep Coles on steady
-      # ~1 request/hour (5m cron); do not set browse_backfill_spacing_minutes.
-      min_spacing_minutes: 60
+      # Controlled speed trial after the 2026-12-29 16:44 AEDT cooldown:
+      # 30-minute spacing (~2 requests/hour). Earlier tests were challenged at
+      # 5m after ~4 requests and 15m after ~5; revert to 60 if this blocks.
+      # Keep Coles steady (5m cron); do not set browse_backfill_spacing_minutes.
+      min_spacing_minutes: 30
       withdraw_after_missing_sweeps: 2
       # Repeated challenges escalate 4h -> 12h -> 24h -> 48h; the level only
       # steps down after a 24h challenge-free period.

@@ -92,7 +92,7 @@ DEFAULT_BROWSER_USER_AGENT = (
 
 
 def _bootstrap_child(
-    connection: Any, options: dict[str, Any]
+    connection: Any, options: dict[str, Any], deadline: float
 ) -> None:
     """Run the browser in a separate process group so it can be killed."""
     try:
@@ -101,7 +101,9 @@ def _bootstrap_child(
         pass
     try:
         bootstrapper = SeleniumBaseBootstrapper(**options, isolate=False)
-        cookies = bootstrapper._bootstrap_in_process(skip_cleanup=True)
+        cookies = bootstrapper._bootstrap_in_process(
+            skip_cleanup=True, deadline=deadline
+        )
         connection.send(("ok", cookies))
     except BaseException as exc:  # noqa: BLE001 - forwarded to the parent
         try:
@@ -148,7 +150,7 @@ class SeleniumBaseBootstrapper:
         return self._bootstrap_in_process()
 
     def _bootstrap_in_process(
-        self, *, skip_cleanup: bool = False
+        self, *, skip_cleanup: bool = False, deadline: float | None = None
     ) -> list[dict[str, Any]]:
         try:
             from seleniumbase import SB
@@ -156,7 +158,7 @@ class SeleniumBaseBootstrapper:
             raise BootstrapError(f"seleniumbase import failed: {exc}") from exc
 
         try:
-            return self._run_browser(SB, skip_cleanup=skip_cleanup)
+            return self._run_browser(SB, skip_cleanup=skip_cleanup, deadline=deadline)
         except BootstrapError:
             raise
         except Exception as exc:
@@ -167,14 +169,16 @@ class SeleniumBaseBootstrapper:
             return self._bootstrap_in_process()
         context = multiprocessing.get_context("fork")
         parent_connection, child_connection = context.Pipe(duplex=False)
+        budget = max(1, self.timeout_seconds) + LAUNCH_GRACE_SECONDS
+        margin = min(10.0, budget * 0.1)
+        child_deadline = time.monotonic() + max(0.5, budget - margin)
         process = context.Process(
             target=_bootstrap_child,
-            args=(child_connection, self._options()),
+            args=(child_connection, self._options(), child_deadline),
             daemon=True,
         )
         process.start()
         child_connection.close()
-        budget = max(1, self.timeout_seconds) + LAUNCH_GRACE_SECONDS
         deadline = time.monotonic() + budget
         result: tuple[str, Any] | None = None
         timed_out = False
@@ -252,7 +256,11 @@ class SeleniumBaseBootstrapper:
         )
 
     def _run_browser(
-        self, sb_class: Any, *, skip_cleanup: bool = False
+        self,
+        sb_class: Any,
+        *,
+        skip_cleanup: bool = False,
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         sb_kwargs: dict[str, Any] = {
             "uc": True,
@@ -267,13 +275,17 @@ class SeleniumBaseBootstrapper:
         manager = sb_class(**sb_kwargs)
         sb = manager.__enter__()
         try:
-            # Use the lower-level UC -> CDP opener directly. activate_cdp_mode()
-            # calls WebDriver get_current_url(), which stalls on this VM.
-            sb.driver.uc_open_with_cdp_mode(self.homepage_url)
+            # Activate CDP mode on a blank page first. Calling
+            # uc_open_with_cdp_mode(Coles URL) waits indefinitely for page
+            # idle; CDPMethods.get (driver.cdp.get) uses bounded waits.
+            sb.driver.uc_open_with_cdp_mode("about:blank")
             cdp = getattr(sb.driver, "cdp", None)
             if cdp is None:
-                raise BootstrapError("CDP mode unavailable after opening homepage")
-            self._wait_for_homepage(cdp)
+                raise BootstrapError("CDP mode unavailable after opening about:blank")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise BootstrapError("browser bootstrap timed out before opening Coles")
+            cdp.get(self.homepage_url)
+            self._wait_for_homepage(cdp, deadline=deadline)
             return self._harvest_cookies(cdp)
         finally:
             if not skip_cleanup:
@@ -282,8 +294,10 @@ class SeleniumBaseBootstrapper:
                 except Exception:
                     pass
 
-    def _wait_for_homepage(self, cdp: Any) -> None:
-        deadline = time.monotonic() + max(0, self.timeout_seconds)
+    def _wait_for_homepage(self, cdp: Any, *, deadline: float | None = None) -> None:
+        wait_deadline = time.monotonic() + max(0, self.timeout_seconds)
+        if deadline is not None:
+            wait_deadline = min(wait_deadline, deadline)
         while True:
             try:
                 source = cdp.get_page_source() or ""
@@ -294,7 +308,7 @@ class SeleniumBaseBootstrapper:
                 return
             if any(marker in lowered for marker in INTERACTIVE_VERIFICATION_MARKERS):
                 raise BootstrapError("interactive verification required")
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= wait_deadline:
                 raise BootstrapError("timed out waiting for Coles homepage")
             time.sleep(POLL_INTERVAL_SECONDS)
 
