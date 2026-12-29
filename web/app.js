@@ -1787,15 +1787,23 @@
         ? `<span class="offer-was">was ${money(offer.regular_price_cents)}</span>`
         : "";
     const focused = Boolean(state.focusOfferId && offer.public_id === state.focusOfferId);
+    const offerThumb = imageFrameMarkup(offer.image_url, {
+      className: "offer-thumb",
+      imgClass: "offer-thumb__image",
+      fallback: "🛒"
+    });
     return `<li class="offer-row ${fresh ? "" : "is-muted"} ${best ? "is-best" : ""} ${focused ? "is-focused" : ""}" data-offer-id="${esc(offer.public_id)}" style="--store-color:${color}">
       <div class="offer-row__main">
-        <div class="offer-row__meta">
-          <span class="store-name"><i class="store-dot" aria-hidden="true"></i>${esc(store)}</span>
-          ${fresh ? "" : `<span class="freshness-pill freshness-pill--${freshness}">${esc(freshnessLabel(offer.freshness))}</span>`}
-          <span class="offer-row__checked">checked ${timeAgoEl(offer.last_checked_at || offer.observed_at)}</span>
+        ${offerThumb}
+        <div class="offer-row__text">
+          <div class="offer-row__meta">
+            <span class="store-name"><i class="store-dot" aria-hidden="true"></i>${esc(store)}</span>
+            ${fresh ? "" : `<span class="freshness-pill freshness-pill--${freshness}">${esc(freshnessLabel(offer.freshness))}</span>`}
+            <span class="offer-row__checked">checked ${timeAgoEl(offer.last_checked_at || offer.observed_at)}</span>
+          </div>
+          <div class="offer-row__name">${esc(offer.name)}${packBits.length ? `<span>${esc(packBits.join(" · "))}</span>` : ""}</div>
+          ${chips.length || variantChips ? `<div class="offer-row__chips">${chips.join("")}${variantChips}</div>` : ""}
         </div>
-        <div class="offer-row__name">${esc(offer.name)}${packBits.length ? `<span>${esc(packBits.join(" · "))}</span>` : ""}</div>
-        ${chips.length || variantChips ? `<div class="offer-row__chips">${chips.join("")}${variantChips}</div>` : ""}
       </div>
       <div class="offer-row__price">
         <strong>${money(offer.price_cents)}</strong>

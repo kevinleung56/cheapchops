@@ -82,9 +82,9 @@ def test_pwa_assets_manifest_icons_and_service_worker(session_factory, tmp_path)
             assert icon_response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         sw = test_client.get("/sw.js").text
-        assert "cheapchop-shell-v9" in sw
+        assert "cheapchop-shell-v10" in sw
+        assert "cheapchop-shell-v9" not in sw
         assert "cheapchop-shell-v8" not in sw
-        assert "cheapchop-shell-v5" not in sw
         assert "cheapchop-api-v1" in sw
         assert "X-Cheapchop-Cache" in sw
         # The offline shell must pre-cache every file it advertises.
@@ -469,9 +469,9 @@ def test_pwa_group_sheet_ux_contract():
     styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
     sw = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
 
-    assert "cheapchop-shell-v9" in sw
+    assert "cheapchop-shell-v10" in sw
+    assert "cheapchop-shell-v9" not in sw
     assert "cheapchop-shell-v8" not in sw
-    assert "cheapchop-shell-v5" not in sw
 
     for marker in [
         "OFFER_INITIAL_LIMIT = 12",
@@ -512,7 +512,13 @@ def test_pwa_group_sheet_ux_contract():
     assert "Best overall" not in row  # passed in by caller for the top pick
     # Freshness is only badged when not fresh; normal rows stay quiet.
     assert 'fresh ? "" : `<span class="freshness-pill' in row
-    assert "offer-thumb" not in row
+    assert "offer-thumb" in row
+    assert "imageFrameMarkup(offer.image_url" in row
+    assert 'className: "offer-thumb"' in row
+    assert 'imgClass: "offer-thumb__image"' in row
+    assert 'fallback: "🛒"' in row
+    assert ".offer-thumb" in styles
+    assert ".offer-thumb.image-frame" in styles
 
     for action in [
         'case "filter-offer-store"',

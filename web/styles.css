@@ -1817,7 +1817,32 @@ label {
 }
 
 .offer-row__main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
   min-width: 0;
+}
+
+.offer-row__text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.offer-thumb {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--mustard-soft);
+  font-size: 21px;
+  line-height: 1;
+}
+
+.offer-thumb.image-frame {
+  padding: 3px;
+  background: #fff;
 }
 
 .offer-row__meta {
@@ -3320,18 +3345,6 @@ label {
 .offer-body__text {
   flex: 1;
   min-width: 0;
-}
-
-.offer-thumb {
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 46px;
-  height: 46px;
-  border-radius: 12px;
-  background: var(--mustard-soft);
-  font-size: 22px;
-  line-height: 1;
 }
 
 /* ── Specials and recipes ────────────────────────────────────────────── */
