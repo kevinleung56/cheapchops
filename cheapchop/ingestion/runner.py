@@ -186,6 +186,13 @@ class IngestionService:
         self.adapters[adapter.source_id] = adapter
         self.source_configs[adapter.source_id] = config or {}
 
+    def fetch_request(self, source_id: str, request: FetchRequest) -> Fetched:
+        """Fetch one planning request without storing raw docs or offers."""
+        adapter = self.adapters.get(source_id)
+        if adapter is None:
+            raise KeyError(f"adapter not registered: {source_id}")
+        return self._fetch_one(adapter, request)
+
     # ── fetching ───────────────────────────────────────────────────────────
 
     def _fetch_one(self, adapter: SourceAdapter, request: FetchRequest) -> Fetched:

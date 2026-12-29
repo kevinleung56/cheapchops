@@ -38,13 +38,18 @@ from cheapchop.catalogue.recipes import load_recipes_seed
 from cheapchop.db import create_db_engine, create_session_factory
 from cheapchop.ingestion.blob import LocalBlobStore
 from cheapchop.ingestion.coles_bootstrap import SeleniumBaseBootstrapper
+from cheapchop.ingestion.adapters.base import ParseError
 from cheapchop.ingestion.coles_graphql import (
+    CATALOGUE_PAGE_SIZE,
+    CATALOGUE_SPLIT_THRESHOLD,
     build_price_refresh_requests,
     due_coles_product_ids,
     extract_coles_runtime_config,
+    plan_catalogue_requests,
 )
 from cheapchop.ingestion.coles_session import COLES_COOKIE_FILENAME, ColesSessionClient
 from cheapchop.ingestion.runner import IngestionService, RunReport
+from cheapchop.ingestion.schemas import FetchRequest
 from cheapchop.maintenance import run_maintenance
 from cheapchop.ingestion.scheduler import IngestionScheduler, SchedulePolicy, TickResult
 from cheapchop.models import (
@@ -386,6 +391,26 @@ def ingest_tick(
         raise typer.Exit(1)
 
 
+def _load_coles_runtime(settings: Settings, factory):
+    with factory() as session:
+        raw_doc = session.execute(
+            select(RawDocument.storage_key)
+            .where(
+                RawDocument.retailer_id == "coles",
+                RawDocument.parse_status.in_(("parsed", "partial")),
+                RawDocument.content_type.like("text/html%"),
+            )
+            .order_by(RawDocument.fetched_at.desc())
+            .limit(1)
+        ).first()
+    if raw_doc is None:
+        return None
+    html = LocalBlobStore(settings.raw_data_dir).read(raw_doc[0]).decode(
+        "utf-8", errors="replace"
+    )
+    return extract_coles_runtime_config(html)
+
+
 @ingest_app.command("prices")
 def ingest_prices(
     min_age_minutes: int = typer.Option(
@@ -411,26 +436,13 @@ def ingest_prices(
             min_age_minutes=min_age_minutes,
             limit=limit,
         )
-        raw_doc = session.execute(
-            select(RawDocument.storage_key)
-            .where(
-                RawDocument.retailer_id == "coles",
-                RawDocument.parse_status.in_(("parsed", "partial")),
-                RawDocument.content_type.like("text/html%"),
-            )
-            .order_by(RawDocument.fetched_at.desc())
-            .limit(1)
-        ).first()
     if not product_ids:
         typer.echo("No Coles prices due for refresh.")
         return
-    if raw_doc is None:
+    runtime = _load_coles_runtime(settings, factory)
+    if runtime is None:
         typer.echo("No parsed Coles page snapshot for runtime config.", err=True)
         raise typer.Exit(1)
-    html = LocalBlobStore(settings.raw_data_dir).read(raw_doc[0]).decode(
-        "utf-8", errors="replace"
-    )
-    runtime = extract_coles_runtime_config(html)
     if not runtime.subscription_key or not runtime.store_id:
         typer.echo("Coles runtime config missing GraphQL key/store.", err=True)
         raise typer.Exit(1)
@@ -440,6 +452,68 @@ def ingest_prices(
         store_id=runtime.store_id,
     )
     report = service.run_requests("coles", requests)
+    typer.echo(_report_line(report))
+    for error in report.errors[:10]:
+        typer.echo(f"  - {error}", err=True)
+    if report.status == "failed":
+        raise typer.Exit(1)
+
+
+@ingest_app.command("catalogue")
+def ingest_catalogue(
+    page_size: int = typer.Option(
+        CATALOGUE_PAGE_SIZE,
+        "--page-size",
+        min=1,
+        max=CATALOGUE_PAGE_SIZE,
+        help="Products requested per GraphQL search page (gateway max 500).",
+    ),
+    split_threshold: int = typer.Option(
+        CATALOGUE_SPLIT_THRESHOLD,
+        "--split-threshold",
+        min=1,
+        help="Split categories whose result count exceeds this threshold.",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Discover the full Coles catalogue via GraphQL searchProducts and ingest it."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    service = _build_service(settings, factory)
+    if "coles" not in service.adapters:
+        typer.echo("Coles adapter is not enabled.", err=True)
+        raise typer.Exit(1)
+    runtime = _load_coles_runtime(settings, factory)
+    if runtime is None:
+        typer.echo("No parsed Coles page snapshot for runtime config.", err=True)
+        raise typer.Exit(1)
+    if not runtime.subscription_key or not runtime.store_id:
+        typer.echo("Coles runtime config missing GraphQL key/store.", err=True)
+        raise typer.Exit(1)
+
+    def fetch_text(request: FetchRequest) -> str:
+        fetched = service.fetch_request("coles", request)
+        if fetched.blocked_hint:
+            raise ParseError(fetched.note or "Coles blocked the catalogue request")
+        if fetched.error or fetched.response is None:
+            raise ParseError(fetched.error or "no response from Coles GraphQL")
+        if fetched.response.status_code >= 400:
+            raise ParseError(f"HTTP {fetched.response.status_code} from Coles GraphQL")
+        return fetched.response.text
+
+    try:
+        requests = plan_catalogue_requests(
+            fetch_text,
+            subscription_key=runtime.subscription_key,
+            store_id=runtime.store_id,
+            page_size=page_size,
+            split_threshold=split_threshold,
+        )
+    except ParseError as exc:
+        typer.echo(f"Could not plan Coles catalogue: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(f"Planned {len(requests)} Coles catalogue requests.")
+    report = service.run_requests("coles", requests, dry_run=dry_run)
     typer.echo(_report_line(report))
     for error in report.errors[:10]:
         typer.echo(f"  - {error}", err=True)

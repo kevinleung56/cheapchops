@@ -179,3 +179,158 @@ def test_coles_adapter_parses_graphql_prices_payload():
     assert offer.unit_price_cents == 60
     assert offer.pack_quantity == 50
     assert offer.pack_unit == "g"
+
+
+def _categories_payload(nodes):
+    return json.dumps(
+        {"data": {"productCategories": {"catalogGroupView": nodes}}}
+    )
+
+
+def test_build_catalogue_probe_request_uses_aliases_and_limits_batches():
+    from cheapchop.ingestion.coles_graphql import (
+        CATALOGUE_PROBE_ALIAS_LIMIT,
+        build_catalogue_probe_request,
+    )
+
+    nodes = [
+        {"id": str(1300 + index), "level": 1}
+        for index in range(CATALOGUE_PROBE_ALIAS_LIMIT)
+    ]
+    request = build_catalogue_probe_request(
+        nodes, "public-key", store_id="COL:7674"
+    )
+
+    assert request.kind == "catalogue"
+    assert request.method == "POST"
+    assert request.headers["Ocp-Apim-Subscription-Key"] == "public-key"
+    body = json.loads(request.body or "{}")
+    assert body["variables"]["store"] == "COL:7674"
+    assert body["query"].count("searchProducts(") == CATALOGUE_PROBE_ALIAS_LIMIT
+    assert 'c1300: searchProducts' in body["query"]
+
+    with pytest.raises(ValueError, match=str(CATALOGUE_PROBE_ALIAS_LIMIT)):
+        build_catalogue_probe_request(
+            nodes + [{"id": "9999", "level": 1}],
+            "public-key",
+            store_id="COL:7674",
+        )
+
+
+def test_plan_catalogue_requests_splits_large_categories_and_orders_promo_last():
+    import re
+
+    from cheapchop.ingestion.coles_graphql import plan_catalogue_requests
+
+    categories = [
+        {
+            "id": "1",
+            "seoToken": "bonus-credit-products",
+            "level": 1,
+            "productCount": 10,
+            "catalogGroupView": [],
+        },
+        {
+            "id": "2",
+            "seoToken": "dairy",
+            "level": 1,
+            "productCount": 1000,
+            "catalogGroupView": [],
+        },
+        {
+            "id": "3",
+            "seoToken": "pantry",
+            "level": 1,
+            "productCount": 9000,
+            "catalogGroupView": [
+                {
+                    "id": "31",
+                    "seoToken": "sauces",
+                    "level": 2,
+                    "productCount": 1200,
+                    "catalogGroupView": [],
+                },
+                {
+                    "id": "32",
+                    "seoToken": "coffee",
+                    "level": 2,
+                    "productCount": 100,
+                    "catalogGroupView": [],
+                },
+            ],
+        },
+    ]
+    totals = {"1": 10, "2": 1000, "3": 8000, "31": 1200, "32": 100}
+    calls = []
+
+    def fetch_text(request):
+        calls.append(request)
+        body = json.loads(request.body or "{}")
+        if "productCategories(" in body["query"]:
+            return _categories_payload(categories)
+        ids = re.findall(r"c(\d+): searchProducts", body["query"])
+        return json.dumps(
+            {"data": {f"c{category_id}": {"noOfResults": totals[category_id]} for category_id in ids}}
+        )
+
+    requests = plan_catalogue_requests(
+        fetch_text,
+        subscription_key="public-key",
+        store_id="COL:7674",
+        page_size=500,
+        split_threshold=4000,
+    )
+
+    assert [request.key for request in requests] == [
+        "catalogue:dairy:2:page=1",
+        "catalogue:dairy:2:page=2",
+        "catalogue:sauces:31:page=1",
+        "catalogue:sauces:31:page=2",
+        "catalogue:sauces:31:page=3",
+        "catalogue:coffee:32:page=1",
+        "catalogue:bonus-credit-products:1:page=1",
+    ]
+    assert all(request.kind == "catalogue" for request in requests)
+    # categories + top-level probe batch + pantry-child probe batch
+    assert len(calls) == 3
+    assert json.loads(requests[0].body or "{}")["variables"]["pageSize"] == 500
+    assert json.loads(requests[0].body or "{}")["variables"]["categoryId"] == "2"
+
+
+def test_coles_adapter_parses_graphql_catalogue_payload():
+    payload = {
+        "data": {
+            "searchProducts": {
+                "noOfResults": 1,
+                "page": 1,
+                "pageSize": 500,
+                "products": [_item("6837509", "Garlic Steak Seasoning", now=3, was=None)],
+            }
+        }
+    }
+    request = FetchRequest(
+        key="catalogue:test",
+        url=GRAPHQL_URL,
+        kind="catalogue",
+        method="POST",
+    )
+    response = RawResponse(
+        request=request,
+        url=GRAPHQL_URL,
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(payload).encode(),
+        fetched_at=datetime.now(timezone.utc),
+    )
+
+    offers = ColesAdapter().parse(response, request)
+
+    assert len(offers) == 1
+    offer = offers[0]
+    assert offer.external_sku == "6837509"
+    assert offer.name == "Garlic Steak Seasoning"
+    assert offer.price_cents == 300
+    assert offer.product_url == (
+        "https://www.coles.com.au/product/masterfoods-garlic-steak-seasoning-50g-6837509"
+    )
+    assert offer.image_url == "https://cdn.productimages.coles.com.au/productimages/6/6837509.jpg"

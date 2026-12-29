@@ -16,7 +16,10 @@ from cheapchop.ingestion.adapters.base import (
     SourceBlockedError,
 )
 from cheapchop.ingestion.challenges import looks_like_imperva_challenge
-from cheapchop.ingestion.coles_graphql import parse_products_info_payload
+from cheapchop.ingestion.coles_graphql import (
+    parse_products_info_payload,
+    parse_search_products_payload,
+)
 from cheapchop.ingestion.packsize import parse_pack_size
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
 
@@ -234,6 +237,21 @@ class ColesAdapter(SourceAdapter):
                 )
                 is not None
             ]
+        if request.kind == "catalogue":
+            items, _total = parse_search_products_payload(response.text)
+            return [
+                offer
+                for item in items
+                if (
+                    offer := self._item_to_offer(
+                        item,
+                        response=response,
+                        request=request,
+                        product_url=self._product_url(item),
+                    )
+                )
+                is not None
+            ]
         if request.kind in ("specials", "search", "category", "browse"):
             return self._parse_listing(response, request)
         raise ParseError(f"Coles adapter does not support request kind {request.kind!r}")
@@ -279,6 +297,20 @@ class ColesAdapter(SourceAdapter):
         if offer is None:
             raise ParseError("Coles product page has no usable pricing")
         return [offer]
+
+    def _product_url(self, item: dict[str, Any]) -> str | None:
+        product_id = item.get("id")
+        if product_id is None:
+            return None
+        parts = [
+            str(part)
+            for part in (item.get("brand"), item.get("name"), item.get("size"))
+            if part
+        ]
+        raw = " ".join(parts).strip().lower().replace("&", "and")
+        slug = re.sub(r"[^a-z0-9+']+", "-", raw).strip("-")
+        suffix = f"{slug}-" if slug else ""
+        return f"{self.base_url}/product/{suffix}{product_id}"
 
     @staticmethod
     def _product_links(text: str, page_url: str) -> dict[str, str]:

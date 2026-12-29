@@ -15,6 +15,7 @@ FetchKind = Literal[
     "product",
     "verify",
     "prices",
+    "catalogue",
     "sitemap",
     "manual",
 ]

@@ -373,7 +373,7 @@ class ColesSessionClient:
         page_content_type = "text/html; charset=utf-8"
         try:
             bootstrap_page = getattr(self.bootstrap, "bootstrap_page", None)
-            if callable(bootstrap_page) and request.kind != "prices":
+            if callable(bootstrap_page) and request.kind not in ("prices", "catalogue"):
                 boot_result = bootstrap_page(
                     request.url, cookies=cookie_records_from_jar(jar)
                 )
