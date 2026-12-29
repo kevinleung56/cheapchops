@@ -132,3 +132,17 @@ batch-size test.
   GraphQL fields and may change; if the gateway starts challenging, the session
   cookie bootstrap and fail-safe status handling apply as before. Runtime key
   rotation would need a fresh page snapshot to refresh the state cache.
+
+
+## Cadence trial review (2026-12-29 19:35 AEDT)
+
+The earlier 30-minute adaptive HTML `/browse` cadence trial was superseded by
+GraphQL discovery/price refresh. Coles now runs `schedule.mode: manual` with no
+`min_spacing_minutes` override (legacy scheduler default remains 60 minutes).
+Since 16:44 AEDT, eight price-refresh runs succeeded (350 offers each, 2–11s).
+One failure occurred at 19:07–19:15 AEDT: an 888-byte Incapsula HTML challenge
+caused a 533s run (browser bootstrap hard-timeout) and a 30-minute failure
+cooldown until 19:46 AEDT. No `blocked` outcome was recorded for the period;
+legacy Coles browse sweeps are retired (IGA sweep complete 100/100). The old
+`/home/ubuntu/cheapchop-tick.log` is stale because the worker now owns the
+schedule.
