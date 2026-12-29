@@ -436,9 +436,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if warm_runner is not None:
-            Thread(
-                target=warm_runner, daemon=True, name="cheapchop-cache-warmer"
-            ).start()
+            # Warm once before accepting traffic so the first visitor after a
+            # deploy gets cached responses instead of paying cold-build latency.
+            warm_runner()
         yield
 
     app = FastAPI(
