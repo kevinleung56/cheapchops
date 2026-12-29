@@ -1033,3 +1033,43 @@ def test_worker_job_failure_is_logged_and_loop_continues(caplog):
     _run_job("ok", lambda: calls.append(1))
     assert calls == [1]
     assert "broken failed" in caplog.text
+
+
+def test_worker_fork_job_runs_in_child_and_releases_parent(caplog):
+    import logging
+    from pathlib import Path
+
+    from cheapchop.worker import _fork_job
+
+    caplog.set_level(logging.INFO)
+
+    marker = Path(__file__).with_name("_fork_job_marker.tmp")
+    marker.unlink(missing_ok=True)
+    try:
+        _fork_job("ok", lambda: marker.write_text("ran"))
+        assert marker.read_text() == "ran"
+    finally:
+        marker.unlink(missing_ok=True)
+    assert "ok completed" in caplog.text
+
+
+def test_worker_fork_job_failure_does_not_kill_parent(caplog, tmp_path):
+    import logging
+
+    from cheapchop.worker import _fork_job
+
+    caplog.set_level(logging.INFO)
+
+    marker = tmp_path / "child"
+    marker.write_text("started")
+
+    def boom():
+        raise RuntimeError("child boom")
+
+    _fork_job("broken", boom)
+    assert marker.read_text() == "started"
+    assert "broken exited with status 1" in caplog.text
+    marker.write_text("still alive")
+    _fork_job("ok", lambda: None)
+    assert marker.read_text() == "still alive"
+    assert "ok completed" in caplog.text

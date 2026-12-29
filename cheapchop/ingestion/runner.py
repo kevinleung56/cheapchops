@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -11,7 +11,7 @@ from uuid import UUID
 
 import httpx
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm import aliased
 
@@ -1133,7 +1133,6 @@ class IngestionService:
             raise KeyError(f"adapter not registered: {source_id}")
         started_at = self.clock()
 
-        fetched: list[Fetched] = []
         requests = list(requests)
         max_requests = int(
             (self.source_configs.get(source_id) or {}).get("max_requests") or 1000
@@ -1145,40 +1144,48 @@ class IngestionService:
             session_client.begin_run()
         seen_keys = {request.key for request in requests}
         seen_urls = {request.url for request in requests}
+        outcomes: list[Outcome] = []
         index = 0
-        while index < len(requests) and len(fetched) < max_requests:
+        while index < len(requests) and len(outcomes) < max_requests:
             request = requests[index]
             index += 1
-            if fetched and self.settings.fetch_min_delay_seconds > 0:
+            if outcomes and self.settings.fetch_min_delay_seconds > 0:
                 self.sleep(self.settings.fetch_min_delay_seconds)
             item = self._fetch_one(adapter, request)
-            fetched.append(item)
-            if item.blocked_hint:
+            blocked_hint = item.blocked_hint
+            if blocked_hint:
                 del requests[index:]
-                break
-            if item.response is None or item.error is not None:
-                continue
-            request_limit = int(
-                (self.source_configs.get(source_id) or {}).get("max_requests") or 1000
-            )
-            for follow_up in adapter.follow_up_requests(item.response, request):
-                if len(requests) >= request_limit:
-                    break
-                if follow_up.key in seen_keys or follow_up.url in seen_urls:
-                    continue
-                seen_keys.add(follow_up.key)
-                seen_urls.add(follow_up.url)
-                requests.append(follow_up)
-
-        outcomes: list[Outcome] = []
-        for item in fetched:
-            outcome = self._parse_outcome(adapter, item)
-            if item.response is not None and not dry_run:
-                outcome.stored = self.blob_store.put(
-                    item.response.body,
-                    extension=_extension_for(item.response.content_type, item.request.url),
+            elif item.response is not None and item.error is None:
+                request_limit = int(
+                    (self.source_configs.get(source_id) or {}).get("max_requests") or 1000
                 )
+                for follow_up in adapter.follow_up_requests(item.response, request):
+                    if len(requests) >= request_limit:
+                        break
+                    if follow_up.key in seen_keys or follow_up.url in seen_urls:
+                        continue
+                    seen_keys.add(follow_up.key)
+                    seen_urls.add(follow_up.url)
+                    requests.append(follow_up)
+
+            outcome = self._parse_outcome(adapter, item)
+            if item.response is not None:
+                if not dry_run:
+                    outcome.stored = self.blob_store.put(
+                        item.response.body,
+                        extension=_extension_for(
+                            item.response.content_type, item.request.url
+                        ),
+                    )
+                # Keep only the small metadata needed after fetch; releasing
+                # response bodies avoids holding every page of a large crawl
+                # in memory at once. browse_index still needs its body for
+                # parse_scope_update below.
+                if request.kind != "browse_index":
+                    item.response = replace(item.response, body=b"")
             outcomes.append(outcome)
+            if blocked_hint:
+                break
 
         prepared, errors = self._prepared_offers(outcomes)
         failed_requests = sum(1 for o in outcomes if _is_failed_outcome(o))
@@ -1404,7 +1411,19 @@ class IngestionService:
                         stale_after_minutes=None,
                         message=message,
                     )
-            if sweep_completed or len(requests) >= 20:
+            active_sku_count = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(RetailerSku)
+                    .where(RetailerSku.active.is_(True))
+                )
+                or 0
+            )
+            # Regroup only what changed unless this run touched at least half
+            # the active catalogue (e.g. Coles full-catalogue discovery).
+            # Full reconciliation over 36k products costs minutes on the micro
+            # VM; a 1.7k-SKU ALDI refresh only needs incremental regrouping.
+            if active_sku_count and len(touched_sku_ids) * 2 >= active_sku_count:
                 rebuild_groups(session)
             else:
                 rebuild_groups(session, sku_ids=touched_sku_ids)

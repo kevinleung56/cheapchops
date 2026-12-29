@@ -8,6 +8,8 @@ the API process.
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Callable
@@ -47,6 +49,48 @@ def _run_job(label: str, fn: Callable[[], object]) -> None:
         logger.exception("%s failed: %s", label, exc)
 
 
+def _flush_and_exit(code: int) -> None:
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
+def _fork_job(label: str, fn: Callable[[], object]) -> None:
+    """Run one job in a short-lived child of the pre-imported worker.
+
+    The parent keeps modules imported (no repeated 8 s CLI startup) while all
+    crawl/parse/grouping memory is released as soon as the child exits.
+    """
+    started = time.monotonic()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            fn()
+        except KeyboardInterrupt:
+            _flush_and_exit(130)
+        except BaseException as exc:
+            logger.exception("%s failed: %s", label, exc)
+            _flush_and_exit(1)
+        _flush_and_exit(0)
+
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            break
+        except InterruptedError:
+            continue
+    elapsed = time.monotonic() - started
+    if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+        logger.info("%s completed in %.1fs", label, elapsed)
+    elif os.WIFSIGNALED(status):
+        logger.error("%s killed by signal %s after %.1fs", label, os.WTERMSIG(status), elapsed)
+    else:
+        logger.error("%s exited with status %s after %.1fs", label, os.WEXITSTATUS(status), elapsed)
+
+
 def tick_once(
     now: datetime,
     *,
@@ -54,18 +98,20 @@ def tick_once(
     run_tick: Callable[[], object],
     run_prices: Callable[[], object],
     run_catalogue: Callable[[], object],
+    run_job: Callable[[str, Callable[[], object]], None] | None = None,
 ) -> None:
     """Execute any jobs due for the given wall-clock minute."""
+    job_runner = run_job or _run_job
     slot = minute_slot(now)
     if should_run_tick(now) and last_slots.get("tick") != slot:
         last_slots["tick"] = slot
-        _run_job("tick", run_tick)
+        job_runner("tick", run_tick)
     if should_run_prices(now) and last_slots.get("prices") != slot:
         last_slots["prices"] = slot
-        _run_job("prices", run_prices)
+        job_runner("prices", run_prices)
     if should_run_catalogue(now) and last_slots.get("catalogue") != slot:
         last_slots["catalogue"] = slot
-        _run_job("catalogue", run_catalogue)
+        job_runner("catalogue", run_catalogue)
 
 
 def main() -> None:
@@ -89,14 +135,6 @@ def main() -> None:
             reconcile=True,
         )
 
-    from cheapchop.db import create_db_engine, create_session_factory
-    from cheapchop.settings import Settings
-
-    # Reuse one SQLAlchemy engine across all scheduled jobs in this process.
-    worker_settings = Settings()
-    cli._SESSION_FACTORY_OVERRIDE = create_session_factory(
-        create_db_engine(worker_settings.database_url)
-    )
     logger.info("worker started")
     last_slots: dict[str, tuple] = {}
     while True:
@@ -107,6 +145,7 @@ def main() -> None:
                 run_tick=run_tick,
                 run_prices=run_prices,
                 run_catalogue=run_catalogue,
+                run_job=_fork_job,
             )
         except Exception:
             logger.exception("worker loop error")

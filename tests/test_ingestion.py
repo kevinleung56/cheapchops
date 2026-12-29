@@ -678,3 +678,87 @@ def test_reconcile_catalogue_absence_marks_missing_then_withdrawn(
         assert gone.lifecycle_status == "withdrawn"
         assert gone.active is False
         assert gone.removal_reason == "catalogue_absent"
+
+
+def test_broad_runs_use_incremental_rebuild_unless_half_catalogue_touched(
+    session_factory, tmp_path, monkeypatch
+):
+    import cheapchop.ingestion.runner as runner
+
+    seed_db(session_factory)
+    adapter = FakeAdapter(
+        payloads={
+            "specials": [
+                coles_offer(750, external_sku=str(i), name=f"Test Loaf {i}", size_text="1 Each")
+                for i in (1, 2, 3)
+            ]
+        }
+    )
+    service = IngestionService(
+        session_factory, settings=make_settings(tmp_path), http_client=make_http_client()
+    )
+    service.register(adapter)
+    assert service.run_source("fake").status == "succeeded"
+
+    calls = []
+    monkeypatch.setattr(
+        runner,
+        "rebuild_groups",
+        lambda session, *, sku_ids=None: calls.append(sku_ids),
+    )
+
+    adapter.payloads = {
+        "specials": [
+            coles_offer(700, external_sku="1", name="Test Loaf 1", size_text="1 Each")
+        ]
+    }
+    assert service.run_source("fake").status == "succeeded"
+    assert len(calls) == 1
+    assert calls[0] is not None and len(calls[0]) == 1
+
+    adapter.payloads = {
+        "specials": [
+            coles_offer(700, external_sku="1", name="Test Loaf 1", size_text="1 Each"),
+            coles_offer(700, external_sku="2", name="Test Loaf 2", size_text="1 Each"),
+        ]
+    }
+    assert service.run_source("fake").status == "succeeded"
+    assert calls[1] is None
+
+
+def test_run_requests_stores_and_parses_each_page_before_moving_on(
+    session_factory, tmp_path
+):
+    seed_db(session_factory)
+    seen = []
+    original_parse = FakeAdapter.parse
+
+    def parse(self, response, request):
+        seen.append((request.key, len(response.body)))
+        return original_parse(self, response, request)
+
+    FakeAdapter.parse = parse
+    try:
+        adapter = FakeAdapter(
+            requests=[],
+            payloads={"specials": [coles_offer(750)]},
+            include_product_refresh=False,
+        )
+        from cheapchop.ingestion.schemas import FetchRequest
+
+        adapter.requests = [
+            FetchRequest(key="a", url="https://example.test/a", kind="specials"),
+            FetchRequest(key="b", url="https://example.test/b", kind="specials"),
+        ]
+        service = IngestionService(
+            session_factory, settings=make_settings(tmp_path), http_client=make_http_client()
+        )
+        service.register(adapter)
+        report = service.run_source("fake")
+    finally:
+        FakeAdapter.parse = original_parse
+
+    assert report.status == "succeeded"
+    assert seen == [("a", len("<html>ok</html>")), ("b", len("<html>ok</html>"))]
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(RawDocument)) == 2
