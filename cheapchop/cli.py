@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -65,6 +65,7 @@ from cheapchop.models import (
     SourceSchedule,
 )
 from cheapchop.settings import Settings
+from cheapchop.timeutil import ensure_aware, utcnow
 
 app = typer.Typer(no_args_is_help=True, help="cheapchop catalogue and price data layer")
 db_app = typer.Typer(help="Database migrations")
@@ -430,6 +431,101 @@ def _load_coles_runtime(
     return runtime
 
 
+def _coles_graphql_cooldown_until(factory) -> datetime | None:
+    with factory() as session:
+        schedule = session.get(SourceSchedule, "coles")
+        if schedule is None or schedule.cooldown_until is None:
+            return None
+        until = ensure_aware(schedule.cooldown_until)
+        if until > utcnow():
+            return until
+    return None
+
+
+def _record_coles_graphql_outcome(
+    factory,
+    *,
+    report: RunReport | None,
+    error_message: str | None = None,
+) -> None:
+    policy = SchedulePolicy.from_dict({"mode": "manual"})
+    now = utcnow()
+    with factory() as session:
+        schedule = session.get(SourceSchedule, "coles")
+        if schedule is None:
+            schedule = SourceSchedule(
+                source_id="coles",
+                consecutive_successes=0,
+                consecutive_failures=0,
+                cooldown_level=0,
+                runs_attempted=0,
+                runs_succeeded=0,
+                runs_blocked=0,
+            )
+            session.add(schedule)
+        schedule.runs_attempted = (schedule.runs_attempted or 0) + 1
+        schedule.last_attempt_at = now
+        if report is not None and report.run_id is not None:
+            schedule.last_run_id = report.run_id
+        success = report is not None and report.status == "succeeded"
+        blocked = bool(report and report.blocked) or error_message is not None
+        if success:
+            schedule.runs_succeeded = (schedule.runs_succeeded or 0) + 1
+            schedule.consecutive_successes = (schedule.consecutive_successes or 0) + 1
+            schedule.consecutive_failures = 0
+            schedule.last_success_at = now
+            schedule.last_outcome = "succeeded"
+            schedule.last_error = None
+            schedule.cooldown_until = None
+            schedule.next_attempt_at = None
+            if schedule.cooldown_level > 0:
+                decay_at = schedule.cooldown_decay_at
+                if decay_at is None:
+                    schedule.cooldown_decay_at = now + timedelta(
+                        minutes=policy.cooldown_step_down_minutes
+                    )
+                elif now >= ensure_aware(decay_at):
+                    schedule.cooldown_level -= 1
+                    schedule.cooldown_decay_at = (
+                        None
+                        if schedule.cooldown_level <= 0
+                        else now
+                        + timedelta(minutes=policy.cooldown_step_down_minutes)
+                    )
+        else:
+            schedule.consecutive_successes = 0
+            schedule.consecutive_failures = (schedule.consecutive_failures or 0) + 1
+            if blocked:
+                schedule.runs_blocked = (schedule.runs_blocked or 0) + 1
+                level = min(
+                    (schedule.cooldown_level or 0) + 1,
+                    len(policy.cooldown_minutes),
+                )
+                schedule.cooldown_level = level
+                schedule.cooldown_decay_at = now + timedelta(
+                    minutes=policy.cooldown_step_down_minutes
+                )
+                delay = timedelta(minutes=policy.cooldown_minutes[level - 1])
+            else:
+                index = min(
+                    max(0, schedule.consecutive_failures - 1),
+                    len(policy.failure_backoff_minutes) - 1,
+                )
+                delay = timedelta(minutes=policy.failure_backoff_minutes[index])
+            schedule.cooldown_until = now + delay
+            schedule.next_attempt_at = schedule.cooldown_until
+            schedule.last_outcome = "blocked" if blocked else "failed"
+            if error_message is None and report is not None:
+                if report.errors:
+                    error_message = report.errors[0]
+                elif report.status == "blocked":
+                    error_message = "source blocked"
+                else:
+                    error_message = f"run finished with status {report.status}"
+            schedule.last_error = (error_message or "run failed")[:500]
+        session.commit()
+
+
 @ingest_app.command("prices")
 def ingest_prices(
     min_age_minutes: int = typer.Option(
@@ -448,6 +544,10 @@ def ingest_prices(
     """Refresh known Coles product prices via the bulk GraphQL endpoint."""
     settings = _settings()
     factory = _session_factory(settings)
+    cooldown = _coles_graphql_cooldown_until(factory)
+    if cooldown is not None:
+        typer.echo(f"Coles GraphQL cooling down until {cooldown.isoformat()}.")
+        return
     service = _build_service(settings, factory)
     with factory() as session:
         product_ids = due_coles_product_ids(
@@ -470,11 +570,20 @@ def ingest_prices(
         subscription_key=runtime.subscription_key,
         store_id=runtime.store_id,
     )
-    report = service.run_requests("coles", requests)
+    try:
+        report = service.run_requests("coles", requests)
+    except Exception as exc:
+        _record_coles_graphql_outcome(
+            factory,
+            report=None,
+            error_message=f"{type(exc).__name__}: {exc}",
+        )
+        raise
+    _record_coles_graphql_outcome(factory, report=report)
     typer.echo(_report_line(report))
     for error in report.errors[:10]:
         typer.echo(f"  - {error}", err=True)
-    if report.status == "failed":
+    if report.status != "succeeded":
         raise typer.Exit(1)
 
 
@@ -503,6 +612,10 @@ def ingest_catalogue(
     """Discover the full Coles catalogue via GraphQL searchProducts and ingest it."""
     settings = _settings()
     factory = _session_factory(settings)
+    cooldown = _coles_graphql_cooldown_until(factory)
+    if cooldown is not None:
+        typer.echo(f"Coles GraphQL cooling down until {cooldown.isoformat()}.")
+        return
     service = _build_service(settings, factory)
     if "coles" not in service.adapters:
         typer.echo("Coles adapter is not enabled.", err=True)
@@ -534,10 +647,23 @@ def ingest_catalogue(
             split_threshold=split_threshold,
         )
     except ParseError as exc:
+        _record_coles_graphql_outcome(
+            factory, report=None, error_message=str(exc)
+        )
         typer.echo(f"Could not plan Coles catalogue: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(f"Planned {len(requests)} Coles catalogue requests.")
-    report = service.run_requests("coles", requests, dry_run=dry_run)
+    try:
+        report = service.run_requests("coles", requests, dry_run=dry_run)
+    except Exception as exc:
+        _record_coles_graphql_outcome(
+            factory,
+            report=None,
+            error_message=f"{type(exc).__name__}: {exc}",
+        )
+        raise
+    if not dry_run:
+        _record_coles_graphql_outcome(factory, report=report)
     typer.echo(_report_line(report))
     if (
         reconcile
@@ -555,7 +681,7 @@ def ingest_catalogue(
             )
     for error in report.errors[:10]:
         typer.echo(f"  - {error}", err=True)
-    if report.status == "failed":
+    if report.status != "succeeded":
         raise typer.Exit(1)
 
 

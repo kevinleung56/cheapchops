@@ -317,3 +317,40 @@ def test_groups_audit_assign_and_unassign_cli(cli_env, session):
     assert unassigned.exit_code == 0, unassigned.output
     audit2 = cli_env.invoke(app, ["groups", "audit", "--json"])
     assert json.loads(audit2.output)["excluded_products"] == 1
+
+
+def test_coles_graphql_outcome_records_cooldown_and_success(session_factory):
+    from cheapchop.cli import (
+        _coles_graphql_cooldown_until,
+        _record_coles_graphql_outcome,
+    )
+    from cheapchop.ingestion.runner import RunReport
+
+    _record_coles_graphql_outcome(
+        session_factory, report=None, error_message="challenge page"
+    )
+    assert _coles_graphql_cooldown_until(session_factory) is not None
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "coles")
+        assert schedule.cooldown_level == 1
+        assert schedule.last_outcome == "blocked"
+        assert schedule.runs_blocked == 1
+        assert schedule.last_error == "challenge page"
+
+    success = RunReport(
+        run_id=None,
+        source_id="coles",
+        status="succeeded",
+        request_count=1,
+        raw_document_count=1,
+        offer_count=1,
+        error_count=0,
+    )
+    _record_coles_graphql_outcome(session_factory, report=success)
+    assert _coles_graphql_cooldown_until(session_factory) is None
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "coles")
+        assert schedule.last_outcome == "succeeded"
+        assert schedule.cooldown_until is None
+        assert schedule.runs_succeeded == 1
+        assert schedule.runs_attempted == 2
