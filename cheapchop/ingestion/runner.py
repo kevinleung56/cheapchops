@@ -313,6 +313,16 @@ class IngestionService:
 
     def _parse_outcome(self, adapter: SourceAdapter, fetched: Fetched) -> Outcome:
         outcome = Outcome(fetched=fetched)
+        if fetched.blocked_hint:
+            # The session client already established this is a challenge/bot
+            # page; do not let a JSON/HTML body parser turn it into a generic
+            # parse error (which would use failure backoff instead of the
+            # blocked cooldown policy).
+            outcome.parse_status = "blocked"
+            outcome.error_text = _truncate(
+                fetched.note or fetched.error or "source blocked"
+            )
+            return outcome
         if fetched.response is None:
             outcome.error_text = _truncate(fetched.error or "request failed")
             return outcome

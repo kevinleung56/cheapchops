@@ -311,3 +311,49 @@ def test_session_blocked_reaches_scheduler_cooldown(session_factory, tmp_path):
     assert second.message == "cooldown active"
     assert fake.begin_run_calls == 1
     assert fake.fetch_calls == 1
+
+
+def test_blocked_hint_wins_over_body_parse_error(session_factory, tmp_path):
+    seed_default_location(session_factory)
+    adapter = FakeAdapter(
+        errors={"prices": "Coles GraphQL response is not valid JSON: JSONDecodeError"},
+        include_product_refresh=False,
+    )
+    request = FetchRequest(
+        key="prices",
+        url="https://www.coles.com.au/api/graphql",
+        kind="prices",
+    )
+    adapter.requests = [request]
+    challenge = make_raw_response(
+        request,
+        status_code=200,
+        body=b'<html><body>Request unsuccessful. Incapsula incident ID</body></html>',
+    )
+    fake = FakeSessionClient(
+        results={
+            "prices": SessionFetchResult(
+                response=challenge,
+                blocked_hint=True,
+                note="challenge persisted after browser bootstrap",
+            )
+        }
+    )
+    service = IngestionService(
+        session_factory,
+        settings=make_settings(tmp_path),
+        session_clients={"fake": fake},
+    )
+    service.register(adapter)
+
+    report = service.run_source("fake")
+
+    assert report.status == "failed"
+    assert report.blocked is True
+    assert any("challenge persisted" in error for error in report.errors)
+    assert not any("not valid JSON" in error for error in report.errors)
+    with session_factory() as session:
+        raw = session.scalars(select(RawDocument)).one()
+        assert raw.parse_status == "blocked"
+        health = session.get(SourceHealth, ("fake", "coles"))
+        assert health is not None and health.last_status == "failed"
