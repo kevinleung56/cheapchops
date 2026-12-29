@@ -173,6 +173,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 - `compare` ranks by unit price, then pack price, then fixed retailer order; multibuy offers are returned but ignored.
 - Every offer carries `freshness` (`fresh` / `stale` / `expired` / `unavailable`) and `is_stale`, plus `observed_at`, `last_checked_at`, `raw_document_id`, `run_id`, `source_type` and product URL.
 - Low-confidence group memberships (`confidence < 0.75`) are returned in `similar` and never in `offers`/`cheapest`.
+- **Read cache:** `/v1/*` responses are cached in-process as pre-serialized JSON for `CHEAPCHOP_READ_CACHE_TTL_SECONDS` (default 300 s, max `CHEAPCHOP_READ_CACHE_MAX_ENTRIES` entries, default 256). Expired entries are returned immediately while a single background thread refreshes them; with `CHEAPCHOP_READ_CACHE_WARMER=true` (set in `docker-compose.prod.yml`; off by default locally/tests), the default groups, sources, recipes and specials responses are warmed during startup before listening. Cold freshness filtering for specials, group summaries and inventory aggregates runs in SQL.
 - Deferred endpoints: `/v1/runs`, equivalents history, 30-day stats, favourites, server-side price target delivery.
 
 ### Freshness rules
@@ -256,6 +257,7 @@ It runs `cheapchop ingest tick --source all` every 15 minutes via `StartInterval
    - `CHEAPCHOP_API_TOKEN` — e.g. `openssl rand -hex 32` (internal only; Caddy injects it upstream)
    - `CHEAPCHOP_DOMAIN` — the public hostname, e.g. `shop.kevinleung.me`
    - `CLOUDFLARE_TUNNEL_TOKEN` — connector token from the Cloudflare Tunnel (secret)
+   - optional read-cache knobs (`CHEAPCHOP_READ_CACHE_TTL_SECONDS`, `CHEAPCHOP_READ_CACHE_MAX_ENTRIES`); production compose enables `CHEAPCHOP_READ_CACHE_WARMER=true`
    - keep `POSTGRES_USER` / `POSTGRES_DB` as `cheapchop` unless you also change the URL builder in `docker-compose.prod.yml`
 3. Start the stack and initialise the database:
    ```bash
