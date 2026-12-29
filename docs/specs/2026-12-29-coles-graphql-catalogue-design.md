@@ -81,10 +81,11 @@ startup for 350 offers. GraphQL blocked/failed runs persist cooldown in
   The old `browse_paths`, `browse_index_path` and `discovery_paths` entries are
   removed from `config/sources.yml`; `cheapchop ingest run --source coles` can
   still be invoked manually for ad-hoc HTML checks.
-- VM cron:
-  - daily: `cheapchop ingest catalogue` (full Rediscovery + refresh)
-  - every 15 minutes (minutes 7/22/37/52): `cheapchop ingest prices --min-age-minutes 15 --limit 350` (one 350-ID request per run keeps the session warm; ~18 h full cycle; `flock -n /tmp/cheapchop-coles-graphql.lock` serializes both GraphQL crons)
-  - unchanged 5-minute tick for ALDI/IGA/manual (Coles reports skipped manual)
+- Production `worker` service (`cheapchop.worker`, `nice -n 19`):
+  - daily 15:13 UTC: `cheapchop ingest catalogue` (full Rediscovery + refresh)
+  - every 15 minutes (minutes 7/22/37/52 UTC): `cheapchop ingest prices --min-age-minutes 15 --limit 350` (one 350-ID request per run keeps the session warm; ~18 h full cycle; single process serializes jobs)
+  - every 5-minute UTC boundary: `cheapchop ingest tick --source all` for ALDI/IGA/manual (Coles reports skipped manual)
+  - VM cron now only handles maintenance/backup
 - Existing `curl_cffi` session, cookie jar (`/data/state/coles_cookies.json`),
   minimal SeleniumBase cookie bootstrap (for challenge recovery), 48h
   freshness window, no `/search/`, no login/paywall/CAPTCHA solving and
