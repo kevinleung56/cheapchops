@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -430,9 +431,20 @@ def create_app(
         engine = create_db_engine(settings.database_url)
         session_factory = create_session_factory(engine)
 
+    warm_runner = None
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if warm_runner is not None:
+            Thread(
+                target=warm_runner, daemon=True, name="cheapchop-cache-warmer"
+            ).start()
+        yield
+
     app = FastAPI(
         title="cheapchop API",
         version="0.1.0",
+        lifespan=lifespan,
         description=(
             "Read-only catalogue API for tracked Australian grocery prices. "
             "Prices are catalogue prices with provenance and freshness, not binding offers."
@@ -1123,12 +1135,7 @@ def create_app(
                 except Exception:
                     continue
 
-        def start_cache_warmer() -> None:
-            Thread(
-                target=warm_cache, daemon=True, name="cheapchop-cache-warmer"
-            ).start()
-
-        app.add_event_handler("startup", start_cache_warmer)
+        warm_runner = warm_cache
 
     web_dir = resolve_web_dir(settings)
     if web_dir is not None:
