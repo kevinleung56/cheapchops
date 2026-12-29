@@ -27,3 +27,13 @@
   notifempty
   copytruncate
 }
+
+/home/ubuntu/cheapchop-catalogue.log {
+  weekly
+  rotate 4
+  compress
+  delaycompress
+  missingok
+  notifempty
+  copytruncate
+}

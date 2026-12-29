@@ -65,9 +65,13 @@ brand/name/size/id (`/product/<brand-name-size>-<id>`) for PWA links.
 
 `cheapchop ingest prices` was added earlier and continues to use
 `productsInfo`: up to 10 aliases x 35 product IDs = 350 IDs per request
-(complexity cap 100). Once the full catalogue is present, the hourly cron
-with `--min-age-minutes 1440 --limit 1750` (5 requests/hour) refreshes every
-active Coles SKU inside the 7-day freshness window (~20h cycle for ~35k SKUs).
+(complexity cap 100). Once the full catalogue is present, the 15-minute cron
+with `--min-age-minutes 15 --limit 350` (one request/run) refreshes every
+active Coles SKU inside the 7-day freshness window (~18h cycle for ~24.7k
+priced SKUs). Live runs: a challenged batch cleared with one SeleniumBase
+cookie bootstrap and succeeded in ~4m25s; a warm batch took 19s including CLI
+startup for 350 offers. GraphQL blocked/failed runs persist cooldown in
+`source_schedules` (4h→12h→24h→48h) and crons skip while cooling down.
 
 ## Scheduling and boundaries
 
@@ -78,7 +82,7 @@ active Coles SKU inside the 7-day freshness window (~20h cycle for ~35k SKUs).
   still be invoked manually for ad-hoc HTML checks.
 - VM cron:
   - daily: `cheapchop ingest catalogue` (full Rediscovery + refresh)
-  - hourly: `cheapchop ingest prices --min-age-minutes 1440 --limit 1750`
+  - every 15 minutes (minutes 7/22/37/52): `cheapchop ingest prices --min-age-minutes 15 --limit 350` (one 350-ID request per run keeps the session warm; ~18 h full cycle; `flock -n /tmp/cheapchop-coles-graphql.lock` serializes both GraphQL crons)
   - unchanged 5-minute tick for ALDI/IGA/manual (Coles reports skipped manual)
 - Existing `curl_cffi` session, cookie jar (`/data/state/coles_cookies.json`),
   SeleniumBase cookie bootstrap (for challenge recovery), 7-day freshness
@@ -103,8 +107,8 @@ per-offer costs in the generic runner/grouping path. The persistence path now:
   (`ProductGroup`/`ProductGroupMembership` use explicit UUIDs and
   `lookup_existing=False` when the caller already loaded memberships).
 
-This keeps daily full-catalogue refreshes and hourly price batches practical on
-the small VM; correctness is covered by offline tests including a forced small
+This keeps daily full-catalogue refreshes and 15-minute single-batch price
+refreshes practical on the small VM; correctness is covered by offline tests including a forced small
 batch-size test.
 
 ## Validation and follow-ups
