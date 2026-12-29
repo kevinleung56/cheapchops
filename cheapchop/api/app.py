@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from threading import Lock, Thread
-from time import monotonic
+from time import monotonic, monotonic_ns, time as wall_time
 from typing import Any, Iterator
 from uuid import UUID
 
@@ -29,7 +31,8 @@ from cheapchop.catalogue.queries import (
     ProductPriceView,
     ProductSummary,
     SpecialView,
-    build_group_scope,
+    build_group_scope_base,
+    build_group_scope_from_base,
     catalogue_summary,
     compare_items,
     current_inventory,
@@ -68,6 +71,18 @@ def _float(value: Decimal | None) -> float | None:
     return float(value) if value is not None else None
 
 
+_UPLOAD_1500_RE = re.compile(r"/upload/w_1500,h_1500,")
+
+
+def _thumbnail_image_url(url: str | None) -> str | None:
+    """Request display-sized CDN images instead of 1500x1500 originals."""
+    if not url:
+        return url
+    if "cdn.metcash.media/" in url or "res.cloudinary.com/projectmerlin/" in url:
+        return _UPLOAD_1500_RE.sub("/upload/w_300,h_300,", url, count=1)
+    return url
+
+
 def _item_json(item: ItemView) -> dict[str, Any]:
     return {
         "slug": item.slug,
@@ -89,7 +104,7 @@ def _offer_json(offer: OfferView) -> dict[str, Any]:
         "brand": offer.brand,
         "size_text": offer.size_text,
         "product_url": offer.product_url,
-        "image_url": offer.image_url,
+        "image_url": _thumbnail_image_url(offer.image_url),
         "pack_quantity": _float(offer.pack_quantity),
         "pack_unit": offer.pack_unit,
         "base_quantity": _float(offer.base_quantity),
@@ -200,7 +215,7 @@ def _product_json(product: ProductDetail) -> dict[str, Any]:
         "pack_quantity": _float(product.pack_quantity),
         "pack_unit": product.pack_unit,
         "product_url": product.product_url,
-        "image_url": product.image_url,
+        "image_url": _thumbnail_image_url(product.image_url),
         "gtin": product.gtin,
         "active": product.active,
         "unit_price_cents": _float(product.unit_price_cents),
@@ -298,7 +313,7 @@ def _product_summary_json(product: ProductSummary) -> dict[str, Any]:
         "pack_quantity": _float(product.pack_quantity),
         "pack_unit": product.pack_unit,
         "product_url": product.product_url,
-        "image_url": product.image_url,
+        "image_url": _thumbnail_image_url(product.image_url),
         "category_path": product.category_path,
         "group_slug": product.group_slug,
         "group_name": product.group_name,
@@ -435,10 +450,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        _load_persisted_cache()
         if warm_runner is not None:
-            # Warm once before accepting traffic so the first visitor after a
-            # deploy gets cached responses instead of paying cold-build latency.
-            warm_runner()
+            Thread(
+                target=warm_runner, daemon=True, name="cheapchop-cache-warmer"
+            ).start()
         yield
 
     app = FastAPI(
@@ -454,11 +470,18 @@ def create_app(
     app.state.session_factory = session_factory
     read_cache_ttl_seconds = max(0.0, float(settings.read_cache_ttl_seconds))
     read_cache_max_entries = max(16, int(settings.read_cache_max_entries))
+    cache_dir = settings.read_cache_dir
     read_cache: dict[Any, tuple[float, Any]] = {}
     read_cache_lock = Lock()
     scope_build_lock = Lock()
     build_locks: dict[Any, Lock] = {}
     stale_refreshing: set[Any] = set()
+    persisted_cache_names = {
+        ("groups", None, "", 60, 0, True): "groups-default.v1.json",
+        "sources": "sources.v1.json",
+        ("recipes", None): "recipes.v1.json",
+        ("specials:page", None, None, "", "discount", 60, 0): "specials-default.v1.json",
+    }
 
     def cache_get(key: Any) -> Any:
         now_mono = monotonic()
@@ -506,37 +529,84 @@ def create_app(
                 build_locks[key] = lock
             return lock
 
+    def _persist_encoded(key: Any, encoded: bytes) -> None:
+        filename = persisted_cache_names.get(key)
+        if cache_dir is None or filename is None:
+            return
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            target = cache_dir / filename
+            tmp = cache_dir / f".{filename}.{monotonic_ns()}.tmp"
+            tmp.write_bytes(encoded)
+            os.replace(tmp, target)
+        except OSError:
+            return
+
+    def _store_encoded(key: Any, encoded: bytes) -> None:
+        cache_set(key, encoded)
+        _persist_encoded(key, encoded)
+
+    def _load_persisted_cache() -> None:
+        if cache_dir is None or not cache_dir.is_dir():
+            return
+        now_wall = wall_time()
+        for key, filename in persisted_cache_names.items():
+            path = cache_dir / filename
+            try:
+                stat = path.stat()
+                if now_wall - stat.st_mtime > 7 * 86400:
+                    continue
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if not data:
+                continue
+            with read_cache_lock:
+                read_cache[key] = (stat.st_mtime + read_cache_ttl_seconds, data)
+
+    def _build_and_store(key: Any, builder) -> None:
+        with _key_lock(key):
+            with read_cache_lock:
+                entry = read_cache.get(key)
+                if entry is not None and entry[0] > monotonic():
+                    return
+            with session_factory() as refresh_session:
+                payload = builder(refresh_session)
+            _store_encoded(key, _json_bytes(payload))
+
+    def _refresh_worker(key: Any, builder) -> None:
+        try:
+            _build_and_store(key, builder)
+        except Exception:
+            pass
+        finally:
+            with read_cache_lock:
+                stale_refreshing.discard(key)
+
     def cached_json(key: Any, builder, session: Session) -> Response:
         """Return cached JSON bytes; serve stale immediately and refresh behind it."""
         now_mono = monotonic()
+        serve: bytes | None = None
+        spawn = False
         with read_cache_lock:
             entry = read_cache.get(key)
             if entry is not None:
                 read_cache.pop(key)
                 read_cache[key] = entry
                 expires_at, encoded = entry
-                if expires_at > now_mono:
-                    return _json_response(encoded)
-                if key not in stale_refreshing:
+                serve = encoded
+                if expires_at <= now_mono and key not in stale_refreshing:
                     stale_refreshing.add(key)
-
-                    def refresh() -> None:
-                        try:
-                            with session_factory() as refresh_session:
-                                payload = builder(refresh_session)
-                            cache_set(key, _json_bytes(payload))
-                        except Exception:
-                            pass
-                        finally:
-                            with read_cache_lock:
-                                stale_refreshing.discard(key)
-
-                    Thread(
-                        target=refresh,
-                        daemon=True,
-                        name="cheapchop-cache-refresh",
-                    ).start()
-                return _json_response(encoded)
+                    spawn = True
+        if spawn:
+            Thread(
+                target=_refresh_worker,
+                args=(key, builder),
+                daemon=True,
+                name="cheapchop-cache-refresh",
+            ).start()
+        if serve is not None:
+            return _json_response(serve)
         lock = _key_lock(key)
         with lock:
             with read_cache_lock:
@@ -545,7 +615,7 @@ def create_app(
                     return _json_response(entry[1])
             payload = builder(session)
             encoded = _json_bytes(payload)
-            cache_set(key, encoded)
+            _store_encoded(key, encoded)
             return _json_response(encoded)
 
     def cached_group_scope(
@@ -559,13 +629,19 @@ def create_app(
             with scope_build_lock:
                 scope = cache_get(key)
                 if scope is None:
-                    if collapse_units:
-                        built = build_group_scope(
-                            session, q=needle or None, collapse_units=True
-                        )
-                    else:
-                        built = build_group_scope(session, q=needle or None)
-                    scope = cache_set(key, built)
+                    base = cache_get(("group_scope_base",))
+                    if base is None:
+                        base = build_group_scope_base(session)
+                        cache_set(("group_scope_base",), base)
+                    scope = cache_set(
+                        key,
+                        build_group_scope_from_base(
+                            session,
+                            base,
+                            q=needle or None,
+                            collapse_units=collapse_units,
+                        ),
+                    )
         return scope
 
     if settings.api_token:
@@ -1129,11 +1205,14 @@ def create_app(
 
         def warm_cache() -> None:
             for key, builder in warm_jobs:
-                try:
-                    with session_factory() as warm_session:
-                        cached_json(key, builder, warm_session)
-                except Exception:
-                    continue
+                with read_cache_lock:
+                    entry = read_cache.get(key)
+                    if entry is not None and entry[0] > monotonic():
+                        continue
+                    if key in stale_refreshing:
+                        continue
+                    stale_refreshing.add(key)
+                _refresh_worker(key, builder)
 
         warm_runner = warm_cache
 

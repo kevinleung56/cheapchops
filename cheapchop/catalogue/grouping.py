@@ -15,6 +15,7 @@ from typing import Any, Iterable
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
+from .constants import COMPARABLE_CONFIDENCE
 from cheapchop.models import (
     CanonicalItem,
     CurrentPrice,
@@ -26,7 +27,6 @@ from cheapchop.models import (
     SkuMatch,
 )
 
-COMPARABLE_CONFIDENCE = Decimal("0.75")
 AUTO_CONFIDENCE = Decimal("0.8000")
 GTIN_CONFIDENCE = Decimal("0.9900")
 LOW_CONFIDENCE = Decimal("0.6500")

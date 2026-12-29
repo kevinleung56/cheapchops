@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     read_cache_ttl_seconds: float = 300.0
     read_cache_max_entries: int = 256
     read_cache_warmer: bool = False
+    read_cache_dir: Path | None = None
     # Comma-separated origins for a separately hosted PWA (e.g. https://cheapchop.pages.dev).
     # Empty means same-origin only; no CORS headers are sent.
     cors_origins: str = ""

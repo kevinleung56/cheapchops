@@ -7,7 +7,6 @@ from decimal import ROUND_HALF_UP, Decimal, DecimalException
 from pathlib import Path
 from typing import Any
 
-import yaml
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -207,6 +206,8 @@ def _validate_entries(entries: Any, *, label: str) -> list[dict[str, Any]]:
 
 
 def load_recipes_seed(session: Session, seed_path: Path) -> RecipeSeedSummary:
+    import yaml
+
     data = yaml.safe_load(seed_path.read_text()) or {}
     rows = data.get("recipes") or []
     if not isinstance(rows, list):

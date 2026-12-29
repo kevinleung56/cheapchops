@@ -46,6 +46,7 @@ services:
       CHEAPCHOP_FETCH_MIN_DELAY_SECONDS: ${CHEAPCHOP_FETCH_MIN_DELAY_SECONDS:-1.5}
       CHEAPCHOP_FETCH_MAX_RETRIES: ${CHEAPCHOP_FETCH_MAX_RETRIES:-2}
       CHEAPCHOP_READ_CACHE_WARMER: "true"
+      CHEAPCHOP_READ_CACHE_DIR: /data/cache
       TZ: Australia/Sydney
     volumes:
       - cheapchop_data:/data

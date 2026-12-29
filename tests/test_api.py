@@ -327,32 +327,47 @@ def test_groups_endpoint_caches_shared_scope_across_requests(
         session.commit()
 
     calls = []
-    original = app_module.build_group_scope
+    base_calls = []
+    original = app_module.build_group_scope_from_base
+    original_base = app_module.build_group_scope_base
 
-    def counting_build_group_scope(session, *, q=None):
+    def counting_build_group_scope_from_base(
+        session, base, *, q=None, collapse_units=False
+    ):
         calls.append(q)
-        return original(session, q=q)
+        return original(session, base, q=q, collapse_units=collapse_units)
 
-    monkeypatch.setattr(app_module, "build_group_scope", counting_build_group_scope)
+    def counting_build_group_scope_base(session):
+        base_calls.append(1)
+        return original_base(session)
+
+    monkeypatch.setattr(
+        app_module, "build_group_scope_from_base", counting_build_group_scope_from_base
+    )
+    monkeypatch.setattr(app_module, "build_group_scope_base", counting_build_group_scope_base)
 
     default = seeded_client.get("/v1/groups").json()
     assert calls == [None]
+    assert len(base_calls) == 1
 
     category = default["categories"][0]["category"]
     filtered = seeded_client.get(
         "/v1/groups", params={"category": category, "limit": 1}
     ).json()
     assert calls == [None]
+    assert len(base_calls) == 1
     assert filtered["summary"] == default["summary"]
     assert filtered["categories"] == default["categories"]
     assert filtered["total"] == default["categories"][0]["count"]
 
     searched = seeded_client.get("/v1/groups", params={"q": "truss"}).json()
     assert calls == [None, "truss"]
+    assert len(base_calls) == 1
     searched_page = seeded_client.get(
         "/v1/groups", params={"q": " truss ", "limit": 1}
     ).json()
     assert calls == [None, "truss"]
+    assert len(base_calls) == 1
     assert searched_page["categories"] == searched["categories"]
     assert searched_page["summary"] == default["summary"]
 
@@ -759,3 +774,91 @@ def test_read_cache_serves_stale_response_then_refreshes_in_background(
                 break
             time.sleep(0.02)
         assert slugs == ["alpha-apples", "beta-beans"]
+
+
+def test_thumbnail_image_url_resizes_iga_cdn_uploads():
+    from cheapchop.api.app import _thumbnail_image_url
+
+    original = (
+        "https://cdn.metcash.media/image/upload/"
+        "w_1500,h_1500,c_pad,b_auto/igashop/images/457252.jpg"
+    )
+    assert _thumbnail_image_url(original) == (
+        "https://cdn.metcash.media/image/upload/"
+        "w_300,h_300,c_pad,b_auto/igashop/images/457252.jpg"
+    )
+    assert "w_300,h_300" in _thumbnail_image_url(
+        original.replace("cdn.metcash.media", "res.cloudinary.com/projectmerlin")
+    )
+    assert _thumbnail_image_url("https://img.test/mango.jpg") == "https://img.test/mango.jpg"
+    assert _thumbnail_image_url(None) is None
+
+
+def test_persisted_read_cache_survives_app_restart(session_factory, tmp_path):
+    from cheapchop.catalogue.grouping import rebuild_groups
+
+    now = datetime.now(timezone.utc)
+    cache_dir = tmp_path / "cache"
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        config_dir=tmp_path / "config",
+        read_cache_dir=cache_dir,
+        read_cache_ttl_seconds=300,
+    )
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="alpha-1",
+            name="Alpha Apples 1kg",
+            item_slug="alpha-apples",
+            canonical_unit="kg",
+            base_quantity=1,
+            base_unit="kg",
+            pack_quantity=1,
+            pack_unit="kg",
+            price_cents=200,
+            observed_at=now,
+            last_checked_at=now,
+            image_url=(
+                "https://cdn.metcash.media/image/upload/"
+                "w_1500,h_1500,c_pad,b_auto/igashop/images/1.jpg"
+            ),
+        )
+        rebuild_groups(session)
+        session.commit()
+    params = {"limit": 60, "collapse_units": "true"}
+    first_app = create_app(settings=settings, session_factory=session_factory)
+    with TestClient(first_app) as client:
+        first = client.get("/v1/groups", params=params)
+        assert first.status_code == 200
+        assert [g["slug"] for g in first.json()["groups"]] == ["alpha-apples"]
+        assert "w_300,h_300" in first.json()["groups"][0]["cheapest"]["image_url"]
+    assert (cache_dir / "groups-default.v1.json").is_file()
+
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="beta-1",
+            name="Beta Beans 1kg",
+            item_slug="beta-beans",
+            canonical_unit="kg",
+            base_quantity=1,
+            base_unit="kg",
+            pack_quantity=1,
+            pack_unit="kg",
+            price_cents=300,
+            observed_at=now,
+            last_checked_at=now,
+        )
+        rebuild_groups(session)
+        session.commit()
+
+    second_app = create_app(settings=settings, session_factory=session_factory)
+    with TestClient(second_app) as client:
+        # Persisted cache is still within TTL, so the first response after
+        # restart is served from disk rather than waiting on the database.
+        second = client.get("/v1/groups", params=params)
+        assert second.status_code == 200
+        assert [g["slug"] for g in second.json()["groups"]] == ["alpha-apples"]

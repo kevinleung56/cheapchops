@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, case, false, func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
-from .grouping import COMPARABLE_CONFIDENCE, base_measure
+from .constants import COMPARABLE_CONFIDENCE
 from cheapchop.models import (
     CanonicalItem,
     CurrentPrice,
@@ -921,6 +921,8 @@ def get_product_history(
     if sku is None:
         return None
     cutoff = now - timedelta(days=days)
+    from .grouping import base_measure
+
     base_quantity, base_unit = base_measure(sku.pack_quantity, sku.pack_unit)
     rows = session.execute(
         select(
@@ -1707,92 +1709,91 @@ def _member_match_is_meaningful(match_count: int, member_count: int) -> bool:
     return match_count >= 2 or match_count * 2 >= member_count
 
 
-def build_group_scope(
-    session: Session,
-    *,
-    q: str | None = None,
-    collapse_units: bool = False,
-) -> GroupCatalogueScope:
-    """Load visible/searchable active groups once for a catalogue request.
+def _member_match_counts(
+    session: Session, needle: str
+) -> dict[UUID, int]:
+    pattern = f"%{needle}%"
+    rows = session.execute(
+        select(
+            ProductGroupMembership.group_id,
+            func.count(),
+        )
+        .join(
+            RetailerSku,
+            ProductGroupMembership.retailer_sku_id == RetailerSku.id,
+        )
+        .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroup.active.is_(True),
+            RetailerSku.active.is_(True),
+            or_(
+                RetailerSku.name.ilike(pattern),
+                RetailerSku.brand.ilike(pattern),
+                RetailerSku.size_text.ilike(pattern),
+            ),
+        )
+        .group_by(ProductGroupMembership.group_id)
+    ).all()
+    return {group_id: int(count or 0) for group_id, count in rows}
 
-    Default listing visibility is preserved: curated groups stay listed, while
-    auto groups need >= 2 active measured memberships and >= 1 comparable
-    current offer. With an explicit search query, similar-only auto groups
-    (>= 2 active measured memberships but no comparable offer) are also
-    included, ranked after comparable groups.
 
-    Search ranking (within comparable-first):
-      0. group name or slug starts with the query
-      1. query appears in the group name
-      2. query appears in the group slug
-      3. a search term contains the query on a word boundary
-      4. meaningful member-name matches (>= 2 matches, or >= 50% of measured
-         members), ordered by match count then share of the group
-      5. search-term substring matches (not on a word boundary)
-    Single-member matches in large groups and stray substring terms are
-    intentionally weaker than direct/search-term/meaningful member matches.
-    """
-    needle = q.strip() if q else ""
+@dataclass(frozen=True)
+class GroupBaseScope:
+    """Active groups and static membership/comparable counts (query-independent)."""
+
+    rows: tuple[tuple[_GroupRow, int, int], ...]
+
+
+def build_group_scope_base(session: Session) -> GroupBaseScope:
     member_counts = _member_counts_subquery()
     comparable_counts = _comparable_counts_subquery()
-    columns = [
-        *_GROUP_COLUMNS,
-        func.coalesce(member_counts.c.member_count, 0).label("member_count"),
-        func.coalesce(
-            comparable_counts.c.comparable_offer_count, 0
-        ).label("comparable_offer_count"),
-    ]
     stmt = (
-        select(*columns)
+        select(
+            *_GROUP_COLUMNS,
+            func.coalesce(member_counts.c.member_count, 0).label("member_count"),
+            func.coalesce(
+                comparable_counts.c.comparable_offer_count, 0
+            ).label("comparable_offer_count"),
+        )
         .outerjoin(member_counts, member_counts.c.group_id == ProductGroup.id)
         .outerjoin(comparable_counts, comparable_counts.c.group_id == ProductGroup.id)
         .where(ProductGroup.active.is_(True))
     )
-    if needle:
-        pattern = f"%{needle}%"
-        member_match_counts = (
-            select(
-                ProductGroupMembership.group_id.label("group_id"),
-                func.count().label("member_match_count"),
+    rows = session.execute(stmt).all()
+    width = len(_GROUP_COLUMNS)
+    return GroupBaseScope(
+        rows=tuple(
+            (
+                _group_row(row[:width]),
+                int(row[width] or 0),
+                int(row[width + 1] or 0),
             )
-            .join(
-                RetailerSku,
-                ProductGroupMembership.retailer_sku_id == RetailerSku.id,
-            )
-            .where(
-                ProductGroupMembership.active.is_(True),
-                RetailerSku.active.is_(True),
-                or_(
-                    RetailerSku.name.ilike(pattern),
-                    RetailerSku.brand.ilike(pattern),
-                    RetailerSku.size_text.ilike(pattern),
-                ),
-            )
-            .group_by(ProductGroupMembership.group_id)
-            .subquery()
+            for row in rows
         )
-        stmt = stmt.add_columns(
-            func.coalesce(
-                member_match_counts.c.member_match_count, 0
-            ).label("member_match_count")
-        ).outerjoin(
-            member_match_counts,
-            member_match_counts.c.group_id == ProductGroup.id,
-        )
+    )
 
-    rows_raw = session.execute(stmt).all()
+
+def build_group_scope_from_base(
+    session: Session,
+    base: GroupBaseScope,
+    *,
+    q: str | None = None,
+    collapse_units: bool = False,
+) -> GroupCatalogueScope:
+    needle = q.strip() if q else ""
+    member_match_counts = _member_match_counts(session, needle) if needle else {}
     family_member_totals: dict[tuple[str, str], int] = {}
     family_comparable_totals: dict[tuple[str, str], int] = {}
     if collapse_units:
-        for row in rows_raw:
-            group = _group_row(row[: len(_GROUP_COLUMNS)])
+        for group, member_count, comparable_count in base.rows:
             family_key = unit_family_key(group.category, group.name)
-            family_member_totals[family_key] = family_member_totals.get(
-                family_key, 0
-            ) + int(row[len(_GROUP_COLUMNS)] or 0)
-            family_comparable_totals[family_key] = family_comparable_totals.get(
-                family_key, 0
-            ) + int(row[len(_GROUP_COLUMNS) + 1] or 0)
+            family_member_totals[family_key] = (
+                family_member_totals.get(family_key, 0) + member_count
+            )
+            family_comparable_totals[family_key] = (
+                family_comparable_totals.get(family_key, 0) + comparable_count
+            )
     needle_lower = needle.lower()
     token_pattern = (
         re.compile(rf"(?<![a-z0-9]){re.escape(needle_lower)}(?![a-z0-9])")
@@ -1800,14 +1801,8 @@ def build_group_scope(
         else None
     )
     scope_rows: list[GroupScopeRow] = []
-    for row in rows_raw:
-        base = row[: len(_GROUP_COLUMNS)]
-        member_count = int(row[len(_GROUP_COLUMNS)] or 0)
-        comparable_count = int(row[len(_GROUP_COLUMNS) + 1] or 0)
-        member_match_count = (
-            int(row[len(_GROUP_COLUMNS) + 2] or 0) if needle else 0
-        )
-        group = _group_row(base)
+    for group, member_count, comparable_count in base.rows:
+        member_match_count = member_match_counts.get(group.id, 0)
         if group.source != "curated" and member_count < 1:
             continue
         visible_member_count = member_count
@@ -1891,6 +1886,37 @@ def build_group_scope(
         needle=needle,
         rows=tuple(scope_rows),
         collapse_units=collapse_units,
+    )
+
+
+def build_group_scope(
+    session: Session,
+    *,
+    q: str | None = None,
+    collapse_units: bool = False,
+) -> GroupCatalogueScope:
+    """Load visible/searchable active groups once for a catalogue request.
+
+    Default listing visibility is preserved: curated groups stay listed, while
+    auto groups need >= 2 active measured memberships and >= 1 comparable
+    current offer. With an explicit search query, similar-only auto groups
+    (>= 2 active measured memberships but no comparable offer) are also
+    included, ranked after comparable groups.
+
+    Search ranking (within comparable-first):
+      0. group name or slug starts with the query
+      1. query appears in the group name
+      2. query appears in the group slug
+      3. a search term contains the query on a word boundary
+      4. meaningful member-name matches (>= 2 matches, or >= 50% of measured
+         members), ordered by match count then share of the group
+      5. search-term substring matches (not on a word boundary)
+    Single-member matches in large groups and stray substring terms are
+    intentionally weaker than direct/search-term/meaningful member matches.
+    """
+    base = build_group_scope_base(session)
+    return build_group_scope_from_base(
+        session, base, q=q, collapse_units=collapse_units
     )
 
 
