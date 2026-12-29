@@ -2534,6 +2534,30 @@ label {
   color: var(--muted);
 }
 
+.source-inventory-summary {
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border: 1px solid var(--line, #e5e1d8);
+  border-radius: 14px;
+  background: var(--card, #fffdf8);
+}
+
+.source-inventory-summary .inventory-headline {
+  margin: 4px 0 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.source-legend {
+  margin-top: 12px;
+}
+
+.source-sweep {
+  margin: 8px 0 0;
+  font-size: 0.85rem;
+  color: var(--muted, #5f655f);
+}
+
 .source-stats {
   display: grid;
   grid-template-columns: 1fr 1fr;

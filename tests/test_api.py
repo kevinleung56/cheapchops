@@ -650,3 +650,38 @@ def test_groups_collapse_units_api_and_detail_variants(client, session_factory):
         "bread-kg",
         "bread-each",
     ]
+
+
+def test_sources_reports_inventory_coverage_and_tiers(seeded_client, session_factory):
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="unmapped-catalogue-row",
+            name="Unmapped Catalogue Item 1 Each",
+            price_cents=100,
+            observed_at=now,
+            last_checked_at=now,
+        )
+        session.commit()
+
+    response = seeded_client.get("/v1/sources")
+    assert response.status_code == 200
+    body = response.json()
+    inventory = body["inventory"]
+    assert inventory["total"] == 5
+    assert inventory["fresh"] == 4
+    tiers = inventory["by_tier"]
+    assert tiers["tracked"] == {"total": 4, "fresh": 3}
+    assert tiers["catalogue"] == {"total": 1, "fresh": 1}
+    assert tiers["manual"] == {"total": 0, "fresh": 0}
+
+    rows = {(r["source_id"], r["retailer_id"]): r for r in body["sources"]}
+    coles = rows[("coles", "coles")]["inventory"]
+    assert coles["total"] == 2
+    assert coles["fresh"] == 2
+    assert coles["by_tier"]["tracked"] == {"total": 1, "fresh": 1}
+    assert coles["by_tier"]["catalogue"] == {"total": 1, "fresh": 1}
+    assert rows[("manual", "iga")]["inventory"]["total"] == 1
+    assert rows[("manual", "iga")]["inventory"]["fresh"] == 1

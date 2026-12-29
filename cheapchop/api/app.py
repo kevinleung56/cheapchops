@@ -30,6 +30,7 @@ from cheapchop.catalogue.queries import (
     build_group_scope,
     catalogue_summary,
     compare_items,
+    current_inventory,
     get_group_prices,
     get_item_prices,
     get_product,
@@ -563,16 +564,34 @@ def create_app(
             select(CatalogSweep).order_by(CatalogSweep.started_at.asc())
         ).all():
             sweeps[sweep.source_id] = sweep
+        inventory = current_inventory(
+            session, settings=request.app.state.settings
+        )
+        empty = {
+            "total": 0,
+            "fresh": 0,
+            "by_tier": {
+                "catalogue": {"total": 0, "fresh": 0},
+                "tracked": {"total": 0, "fresh": 0},
+                "manual": {"total": 0, "fresh": 0},
+            },
+        }
+        sources_payload = []
+        for row in rows:
+            item = _source_json(
+                row,
+                runs.get(row.last_run_id) if row.last_run_id else None,
+                schedules.get(row.source_id),
+                sweeps.get(row.source_id),
+            )
+            kind = "manual" if row.source_id == "manual" else "automated"
+            item["inventory"] = inventory["sources"].get(
+                (row.retailer_id, kind), empty
+            )
+            sources_payload.append(item)
         payload = {
-            "sources": [
-                _source_json(
-                    row,
-                    runs.get(row.last_run_id) if row.last_run_id else None,
-                    schedules.get(row.source_id),
-                    sweeps.get(row.source_id),
-                )
-                for row in rows
-            ]
+            "sources": sources_payload,
+            "inventory": inventory["overall"],
         }
         return cache_set("sources", payload)
 

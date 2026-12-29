@@ -949,6 +949,7 @@
     groupSearchSeq: 0,
     groupSearchTimer: null,
     sources: null,
+    inventory: null,
     itemsError: null,
     sourcesError: null,
     specials: null,
@@ -2767,6 +2768,28 @@
     return `${(value / 60).toFixed(1)} h`;
   }
 
+  function inventorySummary(inventory) {
+    if (!inventory || !Number(inventory.total)) return "No current prices";
+    const total = Number(inventory.total) || 0;
+    const fresh = Number(inventory.fresh) || 0;
+    const byTier = inventory.by_tier || {};
+    const tierParts = ["tracked", "catalogue", "manual"]
+      .filter((key) => Number(byTier[key]?.total) > 0)
+      .map((key) => `${Number(byTier[key]?.fresh) || 0}/${Number(byTier[key]?.total) || 0} ${key}`);
+    return `${fresh} fresh / ${total} current${tierParts.length ? ` · ${tierParts.join(" · ")}` : ""}`;
+  }
+
+  function sweepProgressText(sweep) {
+    if (!sweep || !Number(sweep.expected_pages)) return "";
+    const done = Number(sweep.succeeded_pages) || 0;
+    const total = Number(sweep.expected_pages) || 0;
+    const percent = Math.round((done / total) * 100);
+    const label = sweep.status === "complete"
+      ? "Crawl complete"
+      : sweep.status === "running" ? "Crawl in progress" : "Last crawl";
+    return `${label}: ${done}/${total} pages (${percent}%)`;
+  }
+
   function sourceRunSummary(run) {
     if (!run) return "No run recorded";
     const catalogue = Number(run.catalogue_offer_count) || 0;
@@ -2796,6 +2819,8 @@
     const cooling = Boolean(
       schedule && schedule.cooldown_until && Date.parse(schedule.cooldown_until) > Date.now()
     );
+    const sweepText = sweepProgressText(source.latest_sweep);
+    const inventoryText = inventorySummary(source.inventory);
     const scheduleMarkup = schedule
       ? `<div class="source-schedule">
           <p class="schedule-line"><span>Next scheduled check</span><strong>${schedule.next_attempt_at ? timeAgoEl(schedule.next_attempt_at) : "not scheduled"}</strong></p>
@@ -2815,8 +2840,10 @@
         <div><dt>Last attempt</dt><dd>${timeAgoEl(source.last_attempt_at)}</dd></div>
         <div><dt>Last success</dt><dd>${timeAgoEl(source.last_success_at)}</dd></div>
         <div><dt>Freshness window</dt><dd>${esc(windowText)}</dd></div>
+        <div><dt>Inventory</dt><dd>${esc(inventoryText)}</dd></div>
         <div><dt>Latest run</dt><dd>${esc(runSummary)}</dd></div>
       </dl>
+      ${sweepText ? `<p class="source-sweep">${esc(sweepText)}</p>` : ""}
       ${run ? `<p class="source-run">${run.replay_of_run_id ? "Replay" : "Run"} <code>${esc(String(run.id).slice(0, 8))}</code>${run.finished_at ? ` finished ${timeAgoEl(run.finished_at)}` : ""} · parser v${esc(run.parser_version)}</p>` : ""}
       ${scheduleMarkup}
       ${source.message ? `<p class="source-message">${esc(source.message)}</p>` : ""}
@@ -2840,7 +2867,12 @@
         <p>Run an ingestion with <code>cheapchop ingest run</code> to populate per-source health and latest run stats.</p>
       </div>`;
     }
-    return `<div class="source-grid">
+    const headline = state.inventory
+      ? `<div class="source-inventory-summary">
+          <div><p class="eyebrow">Catalogue coverage</p><p class="inventory-headline">${esc(inventorySummary(state.inventory))}</p></div>
+        </div>`
+      : "";
+    return `${headline}<div class="source-grid">
       ${sources.map(sourceCardMarkup).join("")}
     </div>
     <p class="micro source-legend"><strong>Catalogue</strong> = bulk browse products; <strong>tracked</strong> = mapped items refreshed for comparisons; <strong>manual</strong> = hand-entered prices.</p>
@@ -3606,6 +3638,7 @@
 
       if (sourcesResult.status === "fulfilled") {
         state.sources = Array.isArray(sourcesResult.value.sources) ? sourcesResult.value.sources : [];
+        state.inventory = sourcesResult.value.inventory || null;
         state.sourcesError = null;
       } else {
         state.sourcesError = errorMessage(sourcesResult.reason);

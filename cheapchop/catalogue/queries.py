@@ -296,6 +296,104 @@ def _health_windows(session: Session) -> dict[str, int]:
     return windows
 
 
+def current_inventory(
+    session: Session,
+    *,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Current-price coverage split by freshness tier and source kind.
+
+    Returns overall counts and per-(retailer, "automated"|"manual") buckets.
+    Tier classification mirrors offer freshness tiers.
+    """
+    settings = settings or Settings()
+    now = _aware(now or datetime.now(timezone.utc))
+    health = _health_windows(session)
+    tracked_ids = set(
+        session.scalars(
+            select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
+        ).all()
+    )
+    rows = session.execute(
+        select(
+            RetailerSku.retailer_id,
+            RetailerSku.id,
+            CurrentPrice.source_type,
+            CurrentPrice.availability,
+            CurrentPrice.valid_until,
+            CurrentPrice.observed_at,
+            CurrentPrice.last_checked_at,
+        )
+        .join(RetailerSku, CurrentPrice.retailer_sku_id == RetailerSku.id)
+        .join(Location, Location.id == CurrentPrice.location_id)
+        .join(Retailer, Retailer.id == RetailerSku.retailer_id)
+        .where(
+            RetailerSku.active.is_(True),
+            Retailer.active.is_(True),
+            Location.is_default.is_(True),
+        )
+    ).all()
+    today = local_today(now, settings.schedule_timezone)
+
+    def empty_bucket() -> dict[str, Any]:
+        return {
+            "total": 0,
+            "fresh": 0,
+            "by_tier": {
+                "catalogue": {"total": 0, "fresh": 0},
+                "tracked": {"total": 0, "fresh": 0},
+                "manual": {"total": 0, "fresh": 0},
+            },
+        }
+
+    overall = empty_bucket()
+    sources: dict[tuple[str, str], dict[str, Any]] = {}
+    for (
+        retailer_id,
+        sku_id,
+        source_type,
+        availability,
+        valid_until,
+        observed_at,
+        last_checked_at,
+    ) in rows:
+        tracked = sku_id in tracked_ids
+        tier = "tracked" if tracked else (
+            "manual" if source_type == "manual" else "catalogue"
+        )
+        if source_type == "manual":
+            window = None
+        elif tracked:
+            window = settings.stale_after_minutes
+        else:
+            window = health.get(retailer_id, settings.stale_after_minutes)
+        freshness = compute_freshness(
+            source_type=source_type,
+            availability=availability,
+            observed_at=observed_at,
+            last_checked_at=last_checked_at,
+            valid_until=valid_until,
+            now=now,
+            source_stale_minutes=window,
+            manual_freshness_days=settings.manual_freshness_days,
+            timezone_name=settings.schedule_timezone,
+            today=today,
+        )
+        is_fresh = freshness == "fresh"
+        kind = "manual" if source_type == "manual" else "automated"
+        bucket = sources.setdefault((retailer_id, kind), empty_bucket())
+        for target in (overall, bucket):
+            target["total"] += 1
+            if is_fresh:
+                target["fresh"] += 1
+            tier_bucket = target["by_tier"][tier]
+            tier_bucket["total"] += 1
+            if is_fresh:
+                tier_bucket["fresh"] += 1
+    return {"overall": overall, "sources": sources}
+
+
 def _freshness_for(
     *,
     source_type: str,

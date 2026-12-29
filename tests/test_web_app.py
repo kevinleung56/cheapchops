@@ -82,8 +82,8 @@ def test_pwa_assets_manifest_icons_and_service_worker(session_factory, tmp_path)
             assert icon_response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         sw = test_client.get("/sw.js").text
-        assert "cheapchop-shell-v8" in sw
-        assert "cheapchop-shell-v7" not in sw
+        assert "cheapchop-shell-v9" in sw
+        assert "cheapchop-shell-v8" not in sw
         assert "cheapchop-shell-v5" not in sw
         assert "cheapchop-api-v1" in sw
         assert "X-Cheapchop-Cache" in sw
@@ -469,8 +469,8 @@ def test_pwa_group_sheet_ux_contract():
     styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
     sw = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
 
-    assert "cheapchop-shell-v8" in sw
-    assert "cheapchop-shell-v7" not in sw
+    assert "cheapchop-shell-v9" in sw
+    assert "cheapchop-shell-v8" not in sw
     assert "cheapchop-shell-v5" not in sw
 
     for marker in [
@@ -1141,3 +1141,38 @@ process.stdout.write(JSON.stringify(out));
     assert result["mixed"] == "10 catalogue · 2 tracked · 2 requests · 0 errors"
     assert result["manual"] == "0 catalogue · 0 tracked · 2 manual · 1 request · 0 errors"
     assert result["legacy"] == "57 offers · 1 request · 0 errors"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is needed to run the inventory helpers")
+def test_pwa_inventory_and_sweep_progress_helpers():
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    start = app_js.index("function inventorySummary(")
+    end = app_js.index("\n  function ", start + 1)
+    source = app_js[start:end]
+    sweep_start = app_js.index("function sweepProgressText(")
+    sweep_end = app_js.index("\n  function ", sweep_start + 1)
+    sweep_source = app_js[sweep_start:sweep_end]
+    script = f"""
+const helpers = {json.dumps(source + ";" + sweep_source)};
+const api = new Function(helpers + ";return {{ inventorySummary, sweepProgressText }};")();
+const out = {{
+  coles: api.inventorySummary({{total: 2, fresh: 2, by_tier: {{tracked: {{total: 1, fresh: 1}}, catalogue: {{total: 1, fresh: 1}}, manual: {{total: 0, fresh: 0}}}}}}),
+  empty: api.inventorySummary({{total: 0, fresh: 0, by_tier: {{}}}}),
+  running: api.sweepProgressText({{status: "running", succeeded_pages: 8, expected_pages: 709}}),
+  complete: api.sweepProgressText({{status: "complete", succeeded_pages: 100, expected_pages: 100}}),
+  none: api.sweepProgressText(null)
+}};
+process.stdout.write(JSON.stringify(out));
+"""
+    completed = subprocess.run(
+        ["node", "-e", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    result = json.loads(completed.stdout)
+    assert result["coles"] == "2 fresh / 2 current · 1/1 tracked · 1/1 catalogue"
+    assert result["empty"] == "No current prices"
+    assert result["running"] == "Crawl in progress: 8/709 pages (1%)"
+    assert result["complete"] == "Crawl complete: 100/100 pages (100%)"
+    assert result["none"] == ""
