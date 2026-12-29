@@ -67,8 +67,9 @@ brand/name/size/id (`/product/<brand-name-size>-<id>`) for PWA links.
 `productsInfo`: up to 10 aliases x 35 product IDs = 350 IDs per request
 (complexity cap 100). Once the full catalogue is present, the 15-minute cron
 with `--min-age-minutes 15 --limit 350` (one request/run) refreshes every
-active Coles SKU inside the 7-day freshness window (~18h cycle for ~24.7k
-priced SKUs). Live runs: a challenged batch cleared with one SeleniumBase
+active Coles SKU inside the 48h freshness window (`stale_after_minutes: 2880`;
+~18-24h normal max age, 48h tolerates a cooldown cycle while flagging stalled
+crons; ~18h price cycle for ~24.7k priced SKUs). Live runs: a challenged batch cleared with one SeleniumBase
 cookie bootstrap and succeeded in ~4m25s; a warm batch took 19s including CLI
 startup for 350 offers. GraphQL blocked/failed runs persist cooldown in
 `source_schedules` (4h→12h→24h→48h) and crons skip while cooling down.
@@ -85,7 +86,7 @@ startup for 350 offers. GraphQL blocked/failed runs persist cooldown in
   - every 15 minutes (minutes 7/22/37/52): `cheapchop ingest prices --min-age-minutes 15 --limit 350` (one 350-ID request per run keeps the session warm; ~18 h full cycle; `flock -n /tmp/cheapchop-coles-graphql.lock` serializes both GraphQL crons)
   - unchanged 5-minute tick for ALDI/IGA/manual (Coles reports skipped manual)
 - Existing `curl_cffi` session, cookie jar (`/data/state/coles_cookies.json`),
-  minimal SeleniumBase cookie bootstrap (for challenge recovery), 7-day
+  minimal SeleniumBase cookie bootstrap (for challenge recovery), 48h
   freshness window, no `/search/`, no login/paywall/CAPTCHA solving and
   Oracle-VM-only constraints remain unchanged. The browser only mints cookies:
   the rendered-HTML `bootstrap_page` path, `ChallengeBootstrapResult` page

@@ -12,7 +12,9 @@ sources:
     # manual so `ingest tick` never crawls /browse pages; the curl_cffi session
     # and cookie bootstrap remain for GraphQL challenge handling. Requests stay
     # on public site endpoints and never use /search/ or login/paywall paths.
-    stale_after_minutes: 10080
+    # 48h: normal max age is ~18-24h (daily catalogue + 15-min price batches);
+    # this tolerates a cooldown cycle but flags stalled crons within two days.
+    stale_after_minutes: 2880
     config:
       base_url: https://www.coles.com.au
       # 138 GraphQL catalogue pages + probes + price batches fit comfortably.

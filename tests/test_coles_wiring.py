@@ -203,6 +203,7 @@ def test_checked_in_coles_config_uses_manual_schedule_and_no_browse_crawl():
     coles = data["sources"]["coles"]
 
     assert coles["enabled"] is True
+    assert coles["stale_after_minutes"] == 2880
     assert coles["schedule"] == {"mode": "manual"}
     config = coles["config"]
     assert "browse_paths" not in config
