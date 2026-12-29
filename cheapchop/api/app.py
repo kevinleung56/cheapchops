@@ -8,8 +8,8 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from threading import Lock, Thread
-from time import monotonic, monotonic_ns, time as wall_time
+from threading import Event, Lock, Thread
+from time import monotonic, monotonic_ns, sleep, time as wall_time
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -346,12 +346,23 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        nonlocal groups_snapshot_stop
         _load_persisted_cache()
+        stop = Event()
+        groups_snapshot_stop = stop
+        if groups_snapshot_file is not None:
+            Thread(
+                target=_watch_groups_snapshot,
+                args=(stop,),
+                daemon=True,
+                name="cheapchop-groups-snapshot-watch",
+            ).start()
         if warm_runner is not None:
             Thread(
                 target=warm_runner, daemon=True, name="cheapchop-cache-warmer"
             ).start()
         yield
+        stop.set()
 
     app = FastAPI(
         title="cheapchop API",
@@ -390,8 +401,9 @@ def create_app(
     )
     groups_snapshot: dict[str, Any] | None = None
     groups_snapshot_expires_at = 0.0
-    groups_snapshot_refreshing = False
+    groups_snapshot_initial_building = False
     groups_snapshot_lock = Lock()
+    groups_snapshot_stop = None
     persisted_cache_names = {
         "sources": "sources.v1.json",
         ("recipes", None): "recipes.v1.json",
@@ -540,46 +552,70 @@ def create_app(
         with get_session_factory()() as session:
             return build_groups_snapshot(session, settings=settings)
 
-    def _refresh_groups_snapshot_worker() -> None:
-        nonlocal groups_snapshot_refreshing
+    def _initial_groups_snapshot_build() -> None:
+        nonlocal groups_snapshot_initial_building
         try:
             snapshot = _build_groups_snapshot_from_db()
             _store_groups_snapshot(snapshot)
         except Exception:
-            logger.warning("groups snapshot refresh failed", exc_info=True)
+            logger.warning("groups snapshot initial build failed", exc_info=True)
         finally:
             with groups_snapshot_lock:
-                groups_snapshot_refreshing = False
+                groups_snapshot_initial_building = False
 
-    def _start_groups_snapshot_refresh() -> None:
-        nonlocal groups_snapshot_refreshing
-        with groups_snapshot_lock:
-            if groups_snapshot_refreshing:
-                return
-            groups_snapshot_refreshing = True
-        Thread(
-            target=_refresh_groups_snapshot_worker,
-            daemon=True,
-            name="cheapchop-groups-snapshot-refresh",
-        ).start()
+    def _watch_groups_snapshot(stop: Event) -> None:
+        nonlocal groups_snapshot, groups_snapshot_expires_at
+        if groups_snapshot_file is None:
+            return
+        try:
+            last_mtime = groups_snapshot_file.stat().st_mtime_ns
+        except OSError:
+            last_mtime = -1
+        while not stop.wait(0.25):
+            try:
+                stat = groups_snapshot_file.stat()
+            except OSError:
+                continue
+            if stat.st_mtime_ns == last_mtime:
+                continue
+            last_mtime = stat.st_mtime_ns
+            try:
+                raw = groups_snapshot_file.read_text()
+                snapshot = json.loads(raw)
+            except (OSError, ValueError):
+                continue
+            if not (
+                isinstance(snapshot, dict)
+                and isinstance(snapshot.get("rows"), list)
+                and snapshot.get("built_at")
+            ):
+                continue
+            with groups_snapshot_lock:
+                groups_snapshot = snapshot
+                groups_snapshot_expires_at = monotonic() + read_cache_ttl_seconds
+            logger.info(
+                "groups serving snapshot reloaded: version=%s rows=%s",
+                snapshot.get("version"),
+                len(snapshot["rows"]),
+            )
 
     def get_groups_snapshot() -> dict[str, Any]:
-        nonlocal groups_snapshot_refreshing
-        now_mono = monotonic()
-        with groups_snapshot_lock:
-            snapshot = groups_snapshot
-            expired = snapshot is None or groups_snapshot_expires_at <= now_mono
-        if snapshot is not None:
-            if expired:
-                _start_groups_snapshot_refresh()
-            return snapshot
-        with _key_lock(("groups_snapshot_sync",)):
+        nonlocal groups_snapshot_initial_building
+        while True:
             with groups_snapshot_lock:
                 if groups_snapshot is not None:
                     return groups_snapshot
+                if not groups_snapshot_initial_building:
+                    groups_snapshot_initial_building = True
+                    break
+            sleep(0.05)
+        try:
             snapshot = _build_groups_snapshot_from_db()
             _store_groups_snapshot(snapshot)
             return snapshot
+        finally:
+            with groups_snapshot_lock:
+                groups_snapshot_initial_building = False
 
     def _refresh_worker(key: Any, builder) -> None:
         try:
@@ -1187,13 +1223,20 @@ def create_app(
         )
 
         def warm_cache() -> None:
+            nonlocal groups_snapshot_initial_building
             with groups_snapshot_lock:
                 need_snapshot = (
                     groups_snapshot is None
-                    or groups_snapshot_expires_at <= monotonic()
+                    and not groups_snapshot_initial_building
                 )
+                if need_snapshot:
+                    groups_snapshot_initial_building = True
             if need_snapshot:
-                _start_groups_snapshot_refresh()
+                Thread(
+                    target=_initial_groups_snapshot_build,
+                    daemon=True,
+                    name="cheapchop-groups-snapshot-init",
+                ).start()
             for key, builder in warm_jobs:
                 with read_cache_lock:
                     entry = read_cache.get(key)

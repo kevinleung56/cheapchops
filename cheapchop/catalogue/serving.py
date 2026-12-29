@@ -417,3 +417,39 @@ def build_groups_from_snapshot(
         "categories": categories,
         "summary": _summary_from_scope(default_scope, collapse_units=collapse_units),
     }
+
+
+def write_groups_snapshot(
+    cache_dir=None,
+    *,
+    settings=None,
+    session_factory=None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Build and atomically publish the group serving snapshot file."""
+    import json
+    import os
+    from pathlib import Path
+
+    if settings is None:
+        from cheapchop.settings import Settings
+
+        settings = Settings()
+    target_dir = Path(cache_dir) if cache_dir is not None else settings.read_cache_dir
+    if target_dir is None:
+        raise ValueError("read_cache_dir is not configured")
+    if session_factory is None:
+        from cheapchop.db import create_db_engine, create_session_factory
+
+        session_factory = create_session_factory(create_db_engine(settings.database_url))
+    with session_factory() as session:
+        snapshot = build_groups_snapshot(session, settings=settings, now=now)
+    encoded = json.dumps(
+        snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode("utf-8")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "groups-serving.v1.json"
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(encoded)
+    os.replace(tmp, target)
+    return snapshot

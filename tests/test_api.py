@@ -689,16 +689,18 @@ def test_sources_reports_inventory_coverage_and_tiers(seeded_client, session_fac
     assert rows[("manual", "iga")]["inventory"]["fresh"] == 1
 
 
-def test_read_cache_serves_stale_response_then_refreshes_in_background(
+def test_groups_snapshot_hot_swaps_when_version_changes(
     session_factory, tmp_path
 ):
     import time
 
     from cheapchop.catalogue.grouping import rebuild_groups
+    from cheapchop.catalogue.serving import write_groups_snapshot
 
     settings = Settings(
         raw_data_dir=tmp_path / "raw",
         config_dir=tmp_path / "config",
+        read_cache_dir=tmp_path / "cache",
         read_cache_ttl_seconds=0.15,
     )
     app = create_app(settings=settings, session_factory=session_factory)
@@ -726,7 +728,6 @@ def test_read_cache_serves_stale_response_then_refreshes_in_background(
         assert first.status_code == 200
         assert [g["slug"] for g in first.json()["groups"]] == ["alpha-apples"]
 
-        time.sleep(0.2)
         with session_factory() as session:
             add_offer(
                 session,
@@ -746,10 +747,12 @@ def test_read_cache_serves_stale_response_then_refreshes_in_background(
             rebuild_groups(session)
             session.commit()
 
-        # Expired entry is returned immediately while one background thread refreshes.
-        stale = client.get("/v1/groups", params={"limit": 10}).json()
-        assert [g["slug"] for g in stale["groups"]] == ["alpha-apples"]
-
+        # The worker publishes a new snapshot generation; the API hot-swaps it.
+        write_groups_snapshot(
+            tmp_path / "cache",
+            settings=settings,
+            session_factory=session_factory,
+        )
         deadline = time.time() + 3
         slugs = []
         while time.time() < deadline:
@@ -759,7 +762,7 @@ def test_read_cache_serves_stale_response_then_refreshes_in_background(
             ]
             if "beta-beans" in slugs:
                 break
-            time.sleep(0.02)
+            time.sleep(0.05)
         assert slugs == ["alpha-apples", "beta-beans"]
 
 

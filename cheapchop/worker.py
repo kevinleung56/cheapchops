@@ -18,6 +18,8 @@ logger = logging.getLogger("cheapchop.worker")
 
 TICK_MINUTE_MULTIPLE = 5
 PRICE_MINUTES = (7, 22, 37, 52)
+SNAPSHOT_MINUTE_MODULO = 10
+SNAPSHOT_MINUTE_OFFSET = 3
 CATALOGUE_HOUR_UTC = 15
 CATALOGUE_MINUTE = 13
 
@@ -36,6 +38,10 @@ def should_run_prices(now: datetime) -> bool:
 
 def should_run_catalogue(now: datetime) -> bool:
     return now.hour == CATALOGUE_HOUR_UTC and now.minute == CATALOGUE_MINUTE
+
+
+def should_run_snapshot(now: datetime) -> bool:
+    return now.minute % SNAPSHOT_MINUTE_MODULO == SNAPSHOT_MINUTE_OFFSET
 
 
 def _run_job(label: str, fn: Callable[[], object]) -> None:
@@ -98,6 +104,7 @@ def tick_once(
     run_tick: Callable[[], object],
     run_prices: Callable[[], object],
     run_catalogue: Callable[[], object],
+    run_snapshot: Callable[[], object] | None = None,
     run_job: Callable[[str, Callable[[], object]], None] | None = None,
 ) -> None:
     """Execute any jobs due for the given wall-clock minute."""
@@ -109,6 +116,9 @@ def tick_once(
     if should_run_prices(now) and last_slots.get("prices") != slot:
         last_slots["prices"] = slot
         job_runner("prices", run_prices)
+    if run_snapshot is not None and should_run_snapshot(now) and last_slots.get("snapshot") != slot:
+        last_slots["snapshot"] = slot
+        job_runner("snapshot", run_snapshot)
     if should_run_catalogue(now) and last_slots.get("catalogue") != slot:
         last_slots["catalogue"] = slot
         job_runner("catalogue", run_catalogue)
@@ -151,6 +161,20 @@ def main() -> None:
             reconcile=True,
         )
 
+    def run_snapshot() -> None:
+        from cheapchop.catalogue.serving import write_groups_snapshot
+        from cheapchop.settings import Settings
+
+        build_settings = Settings()
+        snapshot = write_groups_snapshot(
+            build_settings.read_cache_dir, settings=build_settings
+        )
+        logger.info(
+            "groups snapshot built version=%s rows=%s",
+            snapshot.get("version"),
+            len(snapshot.get("rows") or []),
+        )
+
     logger.info("worker started")
     last_slots: dict[str, tuple] = {}
     while True:
@@ -161,6 +185,7 @@ def main() -> None:
                 run_tick=run_tick,
                 run_prices=run_prices,
                 run_catalogue=run_catalogue,
+                run_snapshot=run_snapshot,
                 run_job=_fork_job,
             )
         except Exception:

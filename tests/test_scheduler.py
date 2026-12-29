@@ -1073,3 +1073,36 @@ def test_worker_fork_job_failure_does_not_kill_parent(caplog, tmp_path):
     _fork_job("ok", lambda: None)
     assert marker.read_text() == "still alive"
     assert "ok completed" in caplog.text
+
+
+def test_worker_schedules_materialized_groups_snapshot_refresh():
+    from datetime import datetime, timezone
+
+    from cheapchop.worker import tick_once
+
+    calls = []
+    slots = {}
+
+    def run_snapshot():
+        calls.append("snapshot")
+
+    # :03/:13/:23/... UTC refresh the group snapshot.
+    tick_once(
+        datetime(2026, 12, 29, 8, 13, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: calls.append("tick"),
+        run_prices=lambda: calls.append("prices"),
+        run_catalogue=lambda: calls.append("catalogue"),
+        run_snapshot=run_snapshot,
+    )
+    assert calls == ["snapshot"]
+    # Re-running within the same minute does not duplicate the job.
+    tick_once(
+        datetime(2026, 12, 29, 8, 13, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: calls.append("tick"),
+        run_prices=lambda: calls.append("prices"),
+        run_catalogue=lambda: calls.append("catalogue"),
+        run_snapshot=run_snapshot,
+    )
+    assert calls == ["snapshot"]
