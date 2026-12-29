@@ -121,6 +121,22 @@ def main() -> None:
     )
     from cheapchop import cli
 
+    # Load the PostgreSQL driver/dialect once before forking so short jobs do
+    # not pay the first-import/first-connect cost on every tick. Disposing the
+    # engine leaves the parent with no open connections to inherit across fork.
+    try:
+        from sqlalchemy import text
+
+        from cheapchop.db import create_db_engine
+        from cheapchop.settings import Settings
+
+        warm_engine = create_db_engine(Settings().database_url)
+        with warm_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        warm_engine.dispose()
+    except Exception:
+        logger.warning("worker warm-up connection failed", exc_info=True)
+
     def run_tick() -> None:
         cli.ingest_tick(source="all", json_output=False)
 
