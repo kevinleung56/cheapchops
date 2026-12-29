@@ -9,6 +9,7 @@ from cheapchop.ingestion.coles_graphql import (
     GRAPHQL_URL,
     build_price_refresh_requests,
     build_products_info_query,
+    due_coles_product_ids,
     extract_coles_runtime_config,
     parse_products_info_payload,
 )
@@ -100,6 +101,45 @@ def test_build_price_refresh_requests_uses_post_headers_and_batches():
     body = json.loads(first.body or "{}")
     assert body["variables"]["store"] == "COL:7674"
     assert body["query"].count("productsInfo(") == 10
+
+
+def test_due_coles_product_ids_selects_oldest_with_limit(session_factory):
+    from datetime import timedelta
+
+    from .helpers import add_offer
+
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="old-sku",
+            name="Old product",
+            price_cents=100,
+            pack_quantity=1,
+            pack_unit="each",
+            observed_at=now - timedelta(days=2),
+            last_checked_at=now - timedelta(days=2),
+        )
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="new-sku",
+            name="New product",
+            price_cents=200,
+            pack_quantity=1,
+            pack_unit="each",
+            observed_at=now,
+            last_checked_at=now,
+        )
+        session.commit()
+
+        assert due_coles_product_ids(
+            session, min_age_minutes=1440, now=now
+        ) == ["old-sku"]
+        assert due_coles_product_ids(
+            session, min_age_minutes=0, limit=1, now=now
+        ) == ["new-sku"]
 
 
 def test_coles_adapter_parses_graphql_prices_payload():

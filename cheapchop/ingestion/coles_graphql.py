@@ -4,10 +4,15 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from cheapchop.ingestion.adapters.base import ParseError
 from cheapchop.ingestion.schemas import FetchRequest
+from cheapchop.models import CurrentPrice, RetailerSku
 
 GRAPHQL_URL = "https://www.coles.com.au/api/graphql"
 PRODUCTS_INFO_CHUNK_SIZE = 35
@@ -102,6 +107,42 @@ def parse_products_info_payload(text: str) -> list[dict[str, Any]]:
             continue
         items.extend(item for item in results if isinstance(item, dict))
     return items
+
+
+def due_coles_product_ids(
+    session: Session,
+    *,
+    min_age_minutes: int = 0,
+    limit: int | None = None,
+    now: datetime | None = None,
+) -> list[str]:
+    stmt = select(RetailerSku.external_sku).where(
+        RetailerSku.retailer_id == "coles",
+        RetailerSku.active.is_(True),
+    )
+    if min_age_minutes > 0:
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        cutoff = current - timedelta(minutes=min_age_minutes)
+        latest = (
+            select(
+                CurrentPrice.retailer_sku_id.label("sku_id"),
+                func.max(CurrentPrice.last_checked_at).label("last_checked"),
+            )
+            .group_by(CurrentPrice.retailer_sku_id)
+            .subquery()
+        )
+        stmt = (
+            stmt.join(latest, latest.c.sku_id == RetailerSku.id)
+            .where(latest.c.last_checked <= cutoff)
+            .order_by(latest.c.last_checked.asc(), RetailerSku.external_sku)
+        )
+    else:
+        stmt = stmt.order_by(RetailerSku.external_sku)
+    if limit is not None and limit > 0:
+        stmt = stmt.limit(limit)
+    return list(session.scalars(stmt).all())
 
 
 def build_price_refresh_requests(
