@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from cheapchop.catalogue.serving import build_groups_from_snapshot
 from cheapchop.settings import Settings, get_settings
 
 logger = logging.getLogger("cheapchop.api")
@@ -51,103 +52,15 @@ if TYPE_CHECKING:
     )
 
 
-def _dt(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
-
-
-def _date(value: date | None) -> str | None:
-    return value.isoformat() if value is not None else None
-
-
-def _float(value: Decimal | None) -> float | None:
-    return float(value) if value is not None else None
-
-
-_UPLOAD_1500_RE = re.compile(r"/upload/w_1500,h_1500,")
-
-
-def _thumbnail_image_url(url: str | None) -> str | None:
-    """Request display-sized CDN images instead of 1500x1500 originals."""
-    if not url:
-        return url
-    if "cdn.metcash.media/" in url or "res.cloudinary.com/projectmerlin/" in url:
-        return _UPLOAD_1500_RE.sub("/upload/w_300,h_300,", url, count=1)
-    return url
-
-
-def _item_json(item: ItemView) -> dict[str, Any]:
-    return {
-        "slug": item.slug,
-        "name": item.name,
-        "category": item.category,
-        "default_unit": item.default_unit,
-        "search_terms": item.search_terms,
-        "active": item.active,
-        "mapped_offer_count": item.mapped_offer_count,
-    }
-
-
-def _offer_json(offer: OfferView) -> dict[str, Any]:
-    return {
-        "public_id": offer.public_id,
-        "retailer_id": offer.retailer_id,
-        "retailer_name": offer.retailer_name,
-        "name": offer.name,
-        "brand": offer.brand,
-        "size_text": offer.size_text,
-        "product_url": offer.product_url,
-        "image_url": _thumbnail_image_url(offer.image_url),
-        "pack_quantity": _float(offer.pack_quantity),
-        "pack_unit": offer.pack_unit,
-        "base_quantity": _float(offer.base_quantity),
-        "base_unit": offer.base_unit,
-        "location_id": str(offer.location_id),
-        "location_name": offer.location_name,
-        "price_cents": offer.price_cents,
-        "regular_price_cents": offer.regular_price_cents,
-        "unit_price_cents": offer.unit_price_cents,
-        "currency": offer.currency,
-        "offer_kind": offer.offer_kind,
-        "promotion_type": offer.promotion_type,
-        "promotion_label": offer.promotion_label,
-        "valid_from": _date(offer.valid_from),
-        "valid_until": _date(offer.valid_until),
-        "availability": offer.availability,
-        "multibuy_quantity": offer.multibuy_quantity,
-        "multibuy_total_cents": offer.multibuy_total_cents,
-        "retailer_store_id": offer.retailer_store_id,
-        "store_context": offer.store_context,
-        "source_type": offer.source_type,
-        "observed_at": _dt(offer.observed_at),
-        "last_checked_at": _dt(offer.last_checked_at),
-        "freshness": offer.freshness,
-        "is_stale": offer.is_stale,
-        "raw_document_id": str(offer.raw_document_id) if offer.raw_document_id else None,
-        "run_id": str(offer.run_id) if offer.run_id else None,
-        "confidence": _float(offer.confidence),
-        "freshness_tier": offer.freshness_tier,
-        "is_comparable": offer.is_comparable,
-        "variant": offer.variant,
-    }
-
-
-def _group_json(group: GroupView) -> dict[str, Any]:
-    return {
-        "slug": group.slug,
-        "name": group.name,
-        "category": group.category,
-        "default_unit": group.default_unit,
-        "search_terms": group.search_terms,
-        "source": group.source,
-        "active": group.active,
-        "attributes": group.attributes,
-        "offer_count": group.offer_count,
-        "fresh_offer_count": group.fresh_offer_count,
-        "similar_count": group.similar_count,
-        "comparable": group.comparable,
-        "cheapest": _offer_json(group.cheapest) if group.cheapest else None,
-        "unit_variants": group.unit_variants,
-    }
+from cheapchop.api.serializers import (
+    _date,
+    _dt,
+    _float,
+    _group_json,
+    _item_json,
+    _offer_json,
+    _thumbnail_image_url,
+)
 
 
 def _group_prices_json(result: GroupPrices) -> dict[str, Any]:
@@ -472,8 +385,14 @@ def create_app(
     read_cache_lock = Lock()
     build_locks: dict[Any, Lock] = {}
     stale_refreshing: set[Any] = set()
+    groups_snapshot_file = (
+        cache_dir / "groups-serving.v1.json" if cache_dir is not None else None
+    )
+    groups_snapshot: dict[str, Any] | None = None
+    groups_snapshot_expires_at = 0.0
+    groups_snapshot_refreshing = False
+    groups_snapshot_lock = Lock()
     persisted_cache_names = {
-        ("groups", None, "", 60, 0, True): "groups-default.v1.json",
         "sources": "sources.v1.json",
         ("recipes", None): "recipes.v1.json",
         ("specials:page", None, None, "", "discount", 60, 0): "specials-default.v1.json",
@@ -543,6 +462,7 @@ def create_app(
         _persist_encoded(key, encoded)
 
     def _load_persisted_cache() -> None:
+        nonlocal groups_snapshot, groups_snapshot_expires_at
         if cache_dir is None or not cache_dir.is_dir():
             return
         now_wall = wall_time()
@@ -561,6 +481,27 @@ def create_app(
             expires_at = monotonic() + max(0.0, read_cache_ttl_seconds - age)
             with read_cache_lock:
                 read_cache[key] = (expires_at, data)
+        if groups_snapshot_file is None:
+            return
+        try:
+            stat = groups_snapshot_file.stat()
+            age = max(0.0, now_wall - stat.st_mtime)
+            if age > 7 * 86400:
+                return
+            data = json.loads(groups_snapshot_file.read_text())
+        except (OSError, ValueError):
+            return
+        if not (
+            isinstance(data, dict)
+            and isinstance(data.get("rows"), list)
+            and data.get("built_at")
+        ):
+            return
+        with groups_snapshot_lock:
+            groups_snapshot = data
+            groups_snapshot_expires_at = monotonic() + max(
+                0.0, read_cache_ttl_seconds - age
+            )
 
     def _build_and_store(key: Any, builder) -> None:
         with _key_lock(key):
@@ -571,6 +512,74 @@ def create_app(
             with get_session_factory()() as refresh_session:
                 payload = builder(refresh_session)
             _store_encoded(key, _json_bytes(payload))
+
+    def _persist_groups_snapshot(encoded: bytes) -> None:
+        if groups_snapshot_file is None:
+            return
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = groups_snapshot_file.with_name(
+                f".{groups_snapshot_file.name}.{monotonic_ns()}.tmp"
+            )
+            tmp.write_bytes(encoded)
+            os.replace(tmp, groups_snapshot_file)
+        except OSError:
+            return
+
+    def _store_groups_snapshot(snapshot: dict[str, Any]) -> None:
+        nonlocal groups_snapshot, groups_snapshot_expires_at
+        encoded = _json_bytes(snapshot)
+        _persist_groups_snapshot(encoded)
+        with groups_snapshot_lock:
+            groups_snapshot = snapshot
+            groups_snapshot_expires_at = monotonic() + read_cache_ttl_seconds
+
+    def _build_groups_snapshot_from_db() -> dict[str, Any]:
+        from cheapchop.catalogue.serving import build_groups_snapshot
+
+        with get_session_factory()() as session:
+            return build_groups_snapshot(session, settings=settings)
+
+    def _refresh_groups_snapshot_worker() -> None:
+        nonlocal groups_snapshot_refreshing
+        try:
+            snapshot = _build_groups_snapshot_from_db()
+            _store_groups_snapshot(snapshot)
+        except Exception:
+            logger.warning("groups snapshot refresh failed", exc_info=True)
+        finally:
+            with groups_snapshot_lock:
+                groups_snapshot_refreshing = False
+
+    def _start_groups_snapshot_refresh() -> None:
+        nonlocal groups_snapshot_refreshing
+        with groups_snapshot_lock:
+            if groups_snapshot_refreshing:
+                return
+            groups_snapshot_refreshing = True
+        Thread(
+            target=_refresh_groups_snapshot_worker,
+            daemon=True,
+            name="cheapchop-groups-snapshot-refresh",
+        ).start()
+
+    def get_groups_snapshot() -> dict[str, Any]:
+        nonlocal groups_snapshot_refreshing
+        now_mono = monotonic()
+        with groups_snapshot_lock:
+            snapshot = groups_snapshot
+            expired = snapshot is None or groups_snapshot_expires_at <= now_mono
+        if snapshot is not None:
+            if expired:
+                _start_groups_snapshot_refresh()
+            return snapshot
+        with _key_lock(("groups_snapshot_sync",)):
+            with groups_snapshot_lock:
+                if groups_snapshot is not None:
+                    return groups_snapshot
+            snapshot = _build_groups_snapshot_from_db()
+            _store_groups_snapshot(snapshot)
+            return snapshot
 
     def _refresh_worker(key: Any, builder) -> None:
         try:
@@ -667,32 +676,6 @@ def create_app(
                 value = builder(session)
             cache_set(key, value)
             return value
-
-    def cached_group_scope(
-        session: Session, needle: str, collapse_units: bool = False
-    ):
-        from cheapchop.catalogue.queries import (
-            build_group_scope_base,
-            build_group_scope_from_base,
-        )
-
-        def build_base(scope_session: Session):
-            return build_group_scope_base(scope_session)
-
-        cached_object(("group_scope_base",), build_base)
-
-        def build_scope(scope_session: Session):
-            base = cached_object(("group_scope_base",), build_base)
-            return build_group_scope_from_base(
-                scope_session,
-                base,
-                q=needle or None,
-                collapse_units=collapse_units,
-            )
-
-        return cached_object(
-            ("group_scope", needle, collapse_units), build_scope
-        )
 
     if settings.api_token:
         @app.middleware("http")
@@ -920,59 +903,6 @@ def create_app(
             "categories": categories,
         }
 
-    def build_groups(
-        session: Session,
-        *,
-        category: str | None,
-        needle: str,
-        limit: int,
-        offset: int,
-        collapse_units: bool,
-    ) -> dict[str, Any]:
-        from cheapchop.catalogue.queries import (
-            catalogue_summary,
-            group_category_counts,
-            list_groups_page,
-        )
-
-        scope = cached_group_scope(session, needle, collapse_units)
-        page, total = list_groups_page(
-            session,
-            q=needle or None,
-            category=category,
-            limit=limit,
-            offset=offset,
-            settings=settings,
-            scope=scope,
-            collapse_units=collapse_units,
-        )
-        category_cache_key = ("group_categories", needle, collapse_units)
-        categories = cache_get(category_cache_key)
-        if categories is None:
-            categories = cache_set(
-                category_cache_key,
-                group_category_counts(session, q=needle or None, scope=scope),
-            )
-        summary_cache_key = ("groups", "summary", collapse_units)
-        summary = cache_get(summary_cache_key)
-        if summary is None:
-            summary_scope = (
-                scope
-                if not needle
-                else cached_group_scope(session, "", collapse_units)
-            )
-            summary = cache_set(
-                summary_cache_key,
-                catalogue_summary(session, scope=summary_scope),
-            )
-        return {
-            "groups": [_group_json(g) for g in page],
-            "count": len(page),
-            "total": total,
-            "categories": categories,
-            "summary": summary,
-        }
-
     def build_group_prices(
         session: Session, slug: str, location_id: UUID | None
     ) -> dict[str, Any]:
@@ -1174,24 +1104,17 @@ def create_app(
         offset: int = Query(default=0, ge=0),
     ) -> Response:
         needle = q.strip() if q else ""
-        cache_key = (
-            "groups",
-            category,
-            needle,
-            limit,
-            offset,
-            collapse_units,
+        snapshot = get_groups_snapshot()
+        payload = build_groups_from_snapshot(
+            snapshot,
+            q=needle,
+            category=category,
+            limit=limit,
+            offset=offset,
+            collapse_units=collapse_units,
         )
-        return cached_json(
-            cache_key,
-            lambda s: build_groups(
-                s,
-                category=category,
-                needle=needle,
-                limit=limit,
-                offset=offset,
-                collapse_units=collapse_units,
-            ),
+        return Response(
+            content=_json_bytes(payload), media_type="application/json"
         )
 
     @app.get("/v1/groups/{slug}/prices")
@@ -1247,17 +1170,6 @@ def create_app(
 
     if settings.read_cache_warmer:
         warm_jobs = (
-            (
-                ("groups", None, "", 60, 0, True),
-                lambda s: build_groups(
-                    s,
-                    category=None,
-                    needle="",
-                    limit=60,
-                    offset=0,
-                    collapse_units=True,
-                ),
-            ),
             ("sources", build_sources),
             (("recipes", None), lambda s: build_recipes(s, retailer=None)),
             (
@@ -1275,6 +1187,13 @@ def create_app(
         )
 
         def warm_cache() -> None:
+            with groups_snapshot_lock:
+                need_snapshot = (
+                    groups_snapshot is None
+                    or groups_snapshot_expires_at <= monotonic()
+                )
+            if need_snapshot:
+                _start_groups_snapshot_refresh()
             for key, builder in warm_jobs:
                 with read_cache_lock:
                     entry = read_cache.get(key)
@@ -1284,13 +1203,6 @@ def create_app(
                         continue
                     stale_refreshing.add(key)
                 _refresh_worker(key, builder)
-            # Persisted group payloads skip the groups job above; still warm the
-            # shared base/scope counts so the first category or search is fast.
-            try:
-                with get_session_factory()() as warm_scope_session:
-                    cached_group_scope(warm_scope_session, "", True)
-            except Exception:
-                pass
             try:
                 from cheapchop.catalogue.queries import build_specials_base
 

@@ -316,10 +316,10 @@ def test_groups_and_product_search_endpoints(seeded_client, session_factory):
     assert searched["summary"] == groups["summary"]
 
 
-def test_groups_endpoint_caches_shared_scope_across_requests(
+def test_groups_endpoint_serves_from_materialized_snapshot_across_requests(
     seeded_client, session_factory, monkeypatch
 ):
-    from cheapchop.catalogue import queries as queries_module
+    from cheapchop.catalogue import serving as serving_module
     from cheapchop.catalogue.grouping import rebuild_groups
 
     with session_factory() as session:
@@ -327,51 +327,34 @@ def test_groups_endpoint_caches_shared_scope_across_requests(
         session.commit()
 
     calls = []
-    base_calls = []
-    original = queries_module.build_group_scope_from_base
-    original_base = queries_module.build_group_scope_base
+    original = serving_module.build_groups_snapshot
 
-    def counting_build_group_scope_from_base(
-        session, base, *, q=None, collapse_units=False
-    ):
-        calls.append(q)
-        return original(session, base, q=q, collapse_units=collapse_units)
-
-    def counting_build_group_scope_base(session):
-        base_calls.append(1)
-        return original_base(session)
+    def counting_build_groups_snapshot(session, *, settings=None, now=None):
+        calls.append(1)
+        return original(session, settings=settings, now=now)
 
     monkeypatch.setattr(
-        queries_module,
-        "build_group_scope_from_base",
-        counting_build_group_scope_from_base,
-    )
-    monkeypatch.setattr(
-        queries_module, "build_group_scope_base", counting_build_group_scope_base
+        serving_module, "build_groups_snapshot", counting_build_groups_snapshot
     )
 
     default = seeded_client.get("/v1/groups").json()
-    assert calls == [None]
-    assert len(base_calls) == 1
+    assert len(calls) == 1
 
     category = default["categories"][0]["category"]
     filtered = seeded_client.get(
         "/v1/groups", params={"category": category, "limit": 1}
     ).json()
-    assert calls == [None]
-    assert len(base_calls) == 1
+    assert len(calls) == 1
     assert filtered["summary"] == default["summary"]
     assert filtered["categories"] == default["categories"]
     assert filtered["total"] == default["categories"][0]["count"]
 
     searched = seeded_client.get("/v1/groups", params={"q": "truss"}).json()
-    assert calls == [None, "truss"]
-    assert len(base_calls) == 1
+    assert len(calls) == 1
     searched_page = seeded_client.get(
         "/v1/groups", params={"q": " truss ", "limit": 1}
     ).json()
-    assert calls == [None, "truss"]
-    assert len(base_calls) == 1
+    assert len(calls) == 1
     assert searched_page["categories"] == searched["categories"]
     assert searched_page["summary"] == default["summary"]
 
@@ -838,7 +821,7 @@ def test_persisted_read_cache_survives_app_restart(session_factory, tmp_path):
         assert first.status_code == 200
         assert [g["slug"] for g in first.json()["groups"]] == ["alpha-apples"]
         assert "w_300,h_300" in first.json()["groups"][0]["cheapest"]["image_url"]
-    assert (cache_dir / "groups-default.v1.json").is_file()
+    assert (cache_dir / "groups-serving.v1.json").is_file()
 
     with session_factory() as session:
         add_offer(
@@ -868,6 +851,72 @@ def test_persisted_read_cache_survives_app_restart(session_factory, tmp_path):
         assert [g["slug"] for g in second.json()["groups"]] == ["alpha-apples"]
 
 
+def test_groups_snapshot_materialization_persists_versioned_cards_and_member_search(
+    session_factory, tmp_path
+):
+    import json
+
+    from cheapchop.catalogue.grouping import rebuild_groups
+
+    now = datetime.now(timezone.utc)
+    cache_dir = tmp_path / "cache"
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        config_dir=tmp_path / "config",
+        read_cache_dir=cache_dir,
+        read_cache_ttl_seconds=300,
+    )
+    with session_factory() as session:
+        add_offer(
+            session,
+            retailer_id="coles",
+            external_sku="alpha-1",
+            name="Alpha Apples 1kg",
+            item_slug="alpha-apples",
+            canonical_unit="kg",
+            base_quantity=1,
+            base_unit="kg",
+            pack_quantity=1,
+            pack_unit="kg",
+            price_cents=200,
+            observed_at=now,
+            last_checked_at=now,
+        )
+        add_offer(
+            session,
+            retailer_id="aldi",
+            external_sku="alpha-2",
+            name="Alpha Apples 2kg",
+            item_slug="alpha-apples",
+            canonical_unit="kg",
+            base_quantity=2,
+            base_unit="kg",
+            pack_quantity=2,
+            pack_unit="kg",
+            price_cents=350,
+            observed_at=now,
+            last_checked_at=now,
+        )
+        rebuild_groups(session)
+        session.commit()
+    app = create_app(settings=settings, session_factory=session_factory)
+    with TestClient(app) as client:
+        response = client.get("/v1/groups", params={"q": "apples", "limit": 10})
+        assert response.status_code == 200
+        body = response.json()
+        assert [g["slug"] for g in body["groups"]] == ["alpha-apples"]
+        assert body["groups"][0]["offer_count"] == 2
+        assert body["groups"][0]["cheapest"]["public_id"] == "aldi_alpha-2"
+    snapshot_file = cache_dir / "groups-serving.v1.json"
+    assert snapshot_file.is_file()
+    snapshot = json.loads(snapshot_file.read_text())
+    assert snapshot["version"]
+    row = next(r for r in snapshot["rows"] if r["slug"] == "alpha-apples")
+    assert "alpha apples" in row["member_texts"][0]
+    assert row["card"]["offer_count"] == 2
+    assert row["card"]["cheapest"]["public_id"] == "aldi_alpha-2"
+
+
 def test_stale_persisted_cache_refreshes_after_restart(session_factory, tmp_path):
     import os
     import time
@@ -877,7 +926,7 @@ def test_stale_persisted_cache_refreshes_after_restart(session_factory, tmp_path
     now = datetime.now(timezone.utc)
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
-    groups_file = cache_dir / "groups-default.v1.json"
+    groups_file = cache_dir / "groups-serving.v1.json"
     groups_file.write_bytes(b'{"old":true}')
     old = time.time() - 3600
     os.utime(groups_file, (old, old))
