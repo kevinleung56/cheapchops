@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Sequence
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, func, or_, select, tuple_
+from sqlalchemy import and_, case, false, func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from .grouping import COMPARABLE_CONFIDENCE, base_measure
@@ -296,6 +297,86 @@ def _health_windows(session: Session) -> dict[str, int]:
     return windows
 
 
+def _active_mapped_sku_ids(session: Session) -> set[UUID]:
+    return set(
+        session.scalars(
+            select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
+        ).all()
+    )
+
+
+def _offer_freshness_sql(
+    *,
+    now: datetime,
+    settings: Settings,
+    health: dict[str, int],
+    tracked_sku_ids: set[UUID],
+    today: date | None = None,
+    require_comparable: bool = False,
+):
+    """SQL predicate matching fresh (and optionally comparable) current offers.
+
+    Mirrors ``compute_freshness`` and ``_is_comparable`` so hot catalogue scans
+    can filter in Postgres instead of decoding thousands of rows in Python.
+    References RetailerSku, CurrentPrice and Retailer columns.
+    """
+    today = today or local_today(now, settings.schedule_timezone)
+    tz = ZoneInfo(settings.schedule_timezone)
+    manual_cutoff = datetime.combine(
+        today - timedelta(days=settings.manual_freshness_days),
+        datetime_time.min,
+        tzinfo=tz,
+    )
+    manual_condition = and_(
+        CurrentPrice.source_type == "manual",
+        or_(
+            CurrentPrice.valid_until.is_not(None),
+            CurrentPrice.observed_at >= manual_cutoff,
+        ),
+    )
+    tracked_cutoff = now - timedelta(minutes=settings.stale_after_minutes)
+    tracked_condition = (
+        RetailerSku.id.in_(list(tracked_sku_ids)) if tracked_sku_ids else false()
+    )
+    cutoff_groups: dict[datetime, list[str]] = {}
+    if require_comparable:
+        for retailer_id, window in health.items():
+            cutoff = now - timedelta(
+                minutes=min(window, settings.catalogue_compare_minutes)
+            )
+            cutoff_groups.setdefault(cutoff, []).append(retailer_id)
+        default_window = min(
+            settings.stale_after_minutes, settings.catalogue_compare_minutes
+        )
+    else:
+        for retailer_id, window in health.items():
+            cutoff = now - timedelta(minutes=window)
+            cutoff_groups.setdefault(cutoff, []).append(retailer_id)
+        default_window = settings.stale_after_minutes
+    default_cutoff = now - timedelta(minutes=default_window)
+    cutoff_cases = []
+    if tracked_sku_ids:
+        cutoff_cases.append((tracked_condition, tracked_cutoff))
+    for cutoff, retailer_ids in cutoff_groups.items():
+        condition = (
+            RetailerSku.retailer_id == retailer_ids[0]
+            if len(retailer_ids) == 1
+            else RetailerSku.retailer_id.in_(retailer_ids)
+        )
+        cutoff_cases.append((condition, cutoff))
+    auto_cutoff = case(*cutoff_cases, else_=default_cutoff) if cutoff_cases else default_cutoff
+    automated_condition = and_(
+        CurrentPrice.source_type != "manual",
+        CurrentPrice.last_checked_at.is_not(None),
+        CurrentPrice.last_checked_at >= auto_cutoff,
+    )
+    return and_(
+        CurrentPrice.availability != "unavailable",
+        or_(CurrentPrice.valid_until.is_(None), CurrentPrice.valid_until >= today),
+        or_(manual_condition, automated_condition),
+    )
+
+
 def current_inventory(
     session: Session,
     *,
@@ -304,27 +385,40 @@ def current_inventory(
 ) -> dict[str, Any]:
     """Current-price coverage split by freshness tier and source kind.
 
-    Returns overall counts and per-(retailer, "automated"|"manual") buckets.
-    Tier classification mirrors offer freshness tiers.
+    Counts are aggregated in SQL and returned overall and per-(retailer,
+    "automated"|"manual") bucket. Tier classification mirrors offer tiers.
     """
     settings = settings or Settings()
     now = _aware(now or datetime.now(timezone.utc))
     health = _health_windows(session)
-    tracked_ids = set(
-        session.scalars(
-            select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
-        ).all()
+    tracked_ids = _active_mapped_sku_ids(session)
+    today = local_today(now, settings.schedule_timezone)
+    fresh_expr = _offer_freshness_sql(
+        now=now,
+        settings=settings,
+        health=health,
+        tracked_sku_ids=tracked_ids,
+        today=today,
     )
-    rows = session.execute(
+    kind_expr = case(
+        (CurrentPrice.source_type == "manual", "manual"), else_="automated"
+    )
+    tier_expr = case(
+        (
+            RetailerSku.id.in_(list(tracked_ids)) if tracked_ids else false(),
+            "tracked",
+        ),
+        (CurrentPrice.source_type == "manual", "manual"),
+        else_="catalogue",
+    )
+    inner = (
         select(
-            RetailerSku.retailer_id,
-            RetailerSku.id,
-            CurrentPrice.source_type,
-            CurrentPrice.availability,
-            CurrentPrice.valid_until,
-            CurrentPrice.observed_at,
-            CurrentPrice.last_checked_at,
+            RetailerSku.retailer_id.label("retailer_id"),
+            kind_expr.label("kind"),
+            tier_expr.label("tier"),
+            fresh_expr.label("fresh"),
         )
+        .select_from(CurrentPrice)
         .join(RetailerSku, CurrentPrice.retailer_sku_id == RetailerSku.id)
         .join(Location, Location.id == CurrentPrice.location_id)
         .join(Retailer, Retailer.id == RetailerSku.retailer_id)
@@ -333,8 +427,17 @@ def current_inventory(
             Retailer.active.is_(True),
             Location.is_default.is_(True),
         )
+        .subquery()
+    )
+    rows = session.execute(
+        select(
+            inner.c.retailer_id,
+            inner.c.kind,
+            inner.c.tier,
+            inner.c.fresh,
+            func.count(),
+        ).group_by(inner.c.retailer_id, inner.c.kind, inner.c.tier, inner.c.fresh)
     ).all()
-    today = local_today(now, settings.schedule_timezone)
 
     def empty_bucket() -> dict[str, Any]:
         return {
@@ -349,48 +452,16 @@ def current_inventory(
 
     overall = empty_bucket()
     sources: dict[tuple[str, str], dict[str, Any]] = {}
-    for (
-        retailer_id,
-        sku_id,
-        source_type,
-        availability,
-        valid_until,
-        observed_at,
-        last_checked_at,
-    ) in rows:
-        tracked = sku_id in tracked_ids
-        tier = "tracked" if tracked else (
-            "manual" if source_type == "manual" else "catalogue"
-        )
-        if source_type == "manual":
-            window = None
-        elif tracked:
-            window = settings.stale_after_minutes
-        else:
-            window = health.get(retailer_id, settings.stale_after_minutes)
-        freshness = compute_freshness(
-            source_type=source_type,
-            availability=availability,
-            observed_at=observed_at,
-            last_checked_at=last_checked_at,
-            valid_until=valid_until,
-            now=now,
-            source_stale_minutes=window,
-            manual_freshness_days=settings.manual_freshness_days,
-            timezone_name=settings.schedule_timezone,
-            today=today,
-        )
-        is_fresh = freshness == "fresh"
-        kind = "manual" if source_type == "manual" else "automated"
+    for retailer_id, kind, tier, is_fresh, count in rows:
         bucket = sources.setdefault((retailer_id, kind), empty_bucket())
         for target in (overall, bucket):
-            target["total"] += 1
+            target["total"] += count
             if is_fresh:
-                target["fresh"] += 1
+                target["fresh"] += count
             tier_bucket = target["by_tier"][tier]
-            tier_bucket["total"] += 1
+            tier_bucket["total"] += count
             if is_fresh:
-                tier_bucket["fresh"] += 1
+                tier_bucket["fresh"] += count
     return {"overall": overall, "sources": sources}
 
 
@@ -1904,6 +1975,24 @@ def _group_summaries_map(
     if not groups:
         return {}
     by_id = {group.id: group for group in groups}
+    health = _health_windows(session)
+    mapped_ids = _active_mapped_sku_ids(session)
+    today = local_today(now, settings.schedule_timezone)
+    fresh_expr = _offer_freshness_sql(
+        now=now,
+        settings=settings,
+        health=health,
+        tracked_sku_ids=mapped_ids,
+        today=today,
+    )
+    comparable_expr = _offer_freshness_sql(
+        now=now,
+        settings=settings,
+        health=health,
+        tracked_sku_ids=mapped_ids,
+        today=today,
+        require_comparable=True,
+    )
     stmt = (
         select(
             ProductGroupMembership.group_id,
@@ -1914,11 +2003,8 @@ def _group_summaries_map(
             RetailerSku.external_sku,
             RetailerSku.retailer_id,
             CurrentPrice.current_price_cents,
-            CurrentPrice.source_type,
-            CurrentPrice.availability,
-            CurrentPrice.valid_until,
-            CurrentPrice.observed_at,
-            CurrentPrice.last_checked_at,
+            fresh_expr.label("is_fresh"),
+            comparable_expr.label("is_comparable"),
             CurrentPrice.location_id,
         )
         .join(RetailerSku, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
@@ -1934,10 +2020,7 @@ def _group_summaries_map(
             Location.is_default.is_(True),
         )
     )
-    health = _health_windows(session)
     rows = session.execute(stmt).all()
-    mapped_ids = _mapped_sku_ids(session, list({row[4] for row in rows}))
-    today = local_today(now, settings.schedule_timezone)
 
     counts: dict[UUID, list[int]] = {gid: [0, 0, 0] for gid in by_id}
     best: dict[UUID, tuple[tuple, tuple[UUID, UUID, UUID]]] = {}
@@ -1951,11 +2034,8 @@ def _group_summaries_map(
             external_sku,
             retailer_id,
             price_cents,
-            source_type,
-            availability,
-            valid_until,
-            observed_at,
-            last_checked_at,
+            is_fresh,
+            is_comparable,
             location_id,
         ) = row
         group = by_id.get(group_id)
@@ -1965,32 +2045,10 @@ def _group_summaries_map(
             counts[group_id][2] += 1
             continue
         counts[group_id][0] += 1
-        tracked = sku_id in mapped_ids
-        freshness = _freshness_for(
-            source_type=source_type,
-            availability=availability,
-            observed_at=observed_at,
-            last_checked_at=last_checked_at,
-            valid_until=valid_until,
-            now=now,
-            retailer_id=retailer_id,
-            health=health,
-            settings=settings,
-            tracked=tracked,
-            today=today,
-        )
-        if freshness != "fresh":
+        if not is_fresh:
             continue
         counts[group_id][1] += 1
-        if not _is_comparable(
-            source_type=source_type,
-            freshness=freshness,
-            tracked=tracked,
-            last_checked_at=last_checked_at,
-            observed_at=observed_at,
-            now=now,
-            settings=settings,
-        ):
+        if not is_comparable:
             continue
         unit_price = float(
             (Decimal(price_cents) / base_quantity).quantize(Decimal("0.0001"))
@@ -2186,9 +2244,21 @@ def list_specials_page(
         ),
         special_signal,
     )
-    # First pass: compact rows for every special candidate. This avoids
-    # decoding variant attributes or building OfferViews for offers that are
-    # filtered out, sorted after the requested page, or past the page slice.
+    needle = q.strip() if q else ""
+    tokens = needle.lower().split()
+    health = _health_windows(session)
+    mapped_ids = _active_mapped_sku_ids(session)
+    today = local_today(now, settings.schedule_timezone)
+    fresh_expr = _offer_freshness_sql(
+        now=now,
+        settings=settings,
+        health=health,
+        tracked_sku_ids=mapped_ids,
+        today=today,
+        require_comparable=True,
+    )
+    # First pass: compact rows for every fresh special candidate. Filtering
+    # freshness/comparability in SQL avoids decoding stale rows in Python.
     candidate_stmt = (
         select(
             ProductGroupMembership.group_id,
@@ -2204,11 +2274,7 @@ def list_specials_page(
             CurrentPrice.current_price_cents,
             CurrentPrice.regular_price_cents,
             CurrentPrice.promotion_label,
-            CurrentPrice.source_type,
-            CurrentPrice.availability,
             CurrentPrice.valid_until,
-            CurrentPrice.observed_at,
-            CurrentPrice.last_checked_at,
             CurrentPrice.location_id,
             ProductGroup.slug,
             ProductGroup.name,
@@ -2229,6 +2295,7 @@ def list_specials_page(
             Retailer.active.is_(True),
             Location.is_default.is_(True),
             special_filter,
+            fresh_expr,
         )
         .order_by(
             RetailerSku.id,
@@ -2238,9 +2305,6 @@ def list_specials_page(
         )
     )
     rows = session.execute(candidate_stmt).all()
-    health = _health_windows(session)
-    mapped_ids = _mapped_sku_ids(session, list({row[3] for row in rows}))
-    today = local_today(now, settings.schedule_timezone)
     seen: set[tuple[UUID, UUID]] = set()
     candidates: list[_SpecialCandidate] = []
     for row in rows:
@@ -2258,11 +2322,7 @@ def list_specials_page(
             price_cents,
             regular_price_cents,
             promotion_label,
-            source_type,
-            availability,
             valid_until,
-            observed_at,
-            last_checked_at,
             location_id,
             group_slug,
             group_name,
@@ -2275,52 +2335,30 @@ def list_specials_page(
         if key in seen:
             continue
         seen.add(key)
-        tracked = sku_id in mapped_ids
-        freshness = _freshness_for(
-            source_type=source_type,
-            availability=availability,
-            observed_at=observed_at,
-            last_checked_at=last_checked_at,
-            valid_until=valid_until,
-            now=now,
-            retailer_id=sku_retailer_id,
-            health=health,
-            settings=settings,
-            tracked=tracked,
-            today=today,
-        )
-        if freshness != "fresh" or availability == "unavailable":
-            continue
-        if not _is_comparable(
-            source_type=source_type,
-            freshness=freshness,
-            tracked=tracked,
-            last_checked_at=last_checked_at,
-            observed_at=observed_at,
-            now=now,
-            settings=settings,
-        ):
-            continue
         discount_cents: int | None = None
         discount_percent: float | None = None
         if regular_price_cents is not None and regular_price_cents > price_cents:
             discount_cents = regular_price_cents - price_cents
             discount_percent = round(discount_cents / regular_price_cents * 100, 1)
         public_id = f"{sku_retailer_id}_{external_sku}"
-        search_blob = "\n".join(
-            str(value).lower()
-            for value in (
-                sku_name,
-                brand,
-                size_text,
-                promotion_label,
-                group_name,
-                group_slug,
-                group_category,
-                retailer_name,
+        search_blobs: list[str] = []
+        if tokens:
+            search_blobs.append(
+                "\n".join(
+                    str(value).lower()
+                    for value in (
+                        sku_name,
+                        brand,
+                        size_text,
+                        promotion_label,
+                        group_name,
+                        group_slug,
+                        group_category,
+                        retailer_name,
+                    )
+                    if value
+                )
             )
-            if value
-        )
         candidates.append(
             _SpecialCandidate(
                 sort_key=(
@@ -2343,7 +2381,7 @@ def list_specials_page(
                 regular_price_cents=regular_price_cents,
                 discount_percent=discount_percent,
                 valid_until=valid_until,
-                search_blobs=[search_blob],
+                search_blobs=search_blobs,
             )
         )
 
@@ -2360,8 +2398,6 @@ def list_specials_page(
         by_bucket[bucket] = candidate
         collapsed.append(candidate)
 
-    needle = q.strip() if q else ""
-    tokens = needle.lower().split()
     sort_name = normalize_specials_sort(sort)
 
     def matches_query(item: _SpecialCandidate) -> bool:
@@ -2599,33 +2635,6 @@ def list_products(
 ) -> tuple[list[ProductSummary], int]:
     settings = settings or Settings()
     now = _aware(now or datetime.now(timezone.utc))
-
-    def _group_scalar(column):
-        return (
-            select(column)
-            .select_from(ProductGroup)
-            .join(
-                ProductGroupMembership,
-                ProductGroupMembership.group_id == ProductGroup.id,
-            )
-            .where(
-                ProductGroupMembership.retailer_sku_id == RetailerSku.id,
-                ProductGroupMembership.active.is_(True),
-                ProductGroup.active.is_(True),
-            )
-            .order_by(
-                ProductGroupMembership.confidence.desc(),
-                ProductGroupMembership.source.desc(),
-            )
-            .limit(1)
-            .scalar_subquery()
-        )
-
-    group_slug = _group_scalar(ProductGroup.slug).label("group_slug")
-    group_name = _group_scalar(ProductGroup.name).label("group_name")
-    group_confidence = _group_scalar(ProductGroupMembership.confidence).label(
-        "group_confidence"
-    )
     conditions = [RetailerSku.active.is_(True), Retailer.active.is_(True)]
     if retailer_id:
         conditions.append(RetailerSku.retailer_id == retailer_id)
@@ -2682,9 +2691,6 @@ def list_products(
             CurrentPrice.last_checked_at,
             CurrentPrice.last_run_id,
             PriceObservation.raw_document_id,
-            group_slug,
-            group_name,
-            group_confidence,
         )
         .join(Retailer, RetailerSku.retailer_id == Retailer.id)
         .outerjoin(
@@ -2753,8 +2759,31 @@ def list_products(
     rows = session.execute(
         ordered.offset(offset).limit(limit)
     ).all()
+    sku_ids = [row[0] for row in rows]
+    group_map: dict[UUID, tuple[str, str, Decimal]] = {}
+    if sku_ids:
+        membership_rows = session.execute(
+            select(
+                ProductGroupMembership.retailer_sku_id,
+                ProductGroup.slug,
+                ProductGroup.name,
+                ProductGroupMembership.confidence,
+            )
+            .join(ProductGroup, ProductGroupMembership.group_id == ProductGroup.id)
+            .where(
+                ProductGroupMembership.retailer_sku_id.in_(sku_ids),
+                ProductGroupMembership.active.is_(True),
+                ProductGroup.active.is_(True),
+            )
+            .order_by(
+                ProductGroupMembership.confidence.desc(),
+                ProductGroupMembership.source.desc(),
+            )
+        ).all()
+        for member_sku_id, slug, name, confidence in membership_rows:
+            group_map.setdefault(member_sku_id, (slug, name, confidence))
     health = _health_windows(session)
-    mapped_ids = _mapped_sku_ids(session, [row[0] for row in rows])
+    tracked_ids = _active_mapped_sku_ids(session)
     results: list[ProductSummary] = []
     for (
         sku_id,
@@ -2797,13 +2826,11 @@ def list_products(
         last_checked_at,
         last_run_id,
         raw_document_id,
-        g_slug,
-        g_name,
-        g_conf,
     ) in rows:
+        g_slug, g_name, g_conf = group_map.get(sku_id, (None, None, None))
         current = None
         if observed_at is not None and location_id is not None:
-            tracked = sku_id in mapped_ids
+            tracked = sku_id in tracked_ids
             freshness = _freshness_for(
                 source_type=source_type,
                 availability=availability,

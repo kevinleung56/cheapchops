@@ -685,3 +685,77 @@ def test_sources_reports_inventory_coverage_and_tiers(seeded_client, session_fac
     assert coles["by_tier"]["catalogue"] == {"total": 1, "fresh": 1}
     assert rows[("manual", "iga")]["inventory"]["total"] == 1
     assert rows[("manual", "iga")]["inventory"]["fresh"] == 1
+
+
+def test_read_cache_serves_stale_response_then_refreshes_in_background(
+    session_factory, tmp_path
+):
+    import time
+
+    from cheapchop.catalogue.grouping import rebuild_groups
+
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        config_dir=tmp_path / "config",
+        read_cache_ttl_seconds=0.15,
+    )
+    app = create_app(settings=settings, session_factory=session_factory)
+    now = datetime.now(timezone.utc)
+    with TestClient(app) as client:
+        with session_factory() as session:
+            add_offer(
+                session,
+                retailer_id="coles",
+                external_sku="alpha-1",
+                name="Alpha Apples 1kg",
+                item_slug="alpha-apples",
+                canonical_unit="kg",
+                base_quantity=1,
+                base_unit="kg",
+                pack_quantity=1,
+                pack_unit="kg",
+                price_cents=200,
+                observed_at=now,
+                last_checked_at=now,
+            )
+            rebuild_groups(session)
+            session.commit()
+        first = client.get("/v1/groups", params={"limit": 10})
+        assert first.status_code == 200
+        assert [g["slug"] for g in first.json()["groups"]] == ["alpha-apples"]
+
+        time.sleep(0.2)
+        with session_factory() as session:
+            add_offer(
+                session,
+                retailer_id="coles",
+                external_sku="beta-1",
+                name="Beta Beans 1kg",
+                item_slug="beta-beans",
+                canonical_unit="kg",
+                base_quantity=1,
+                base_unit="kg",
+                pack_quantity=1,
+                pack_unit="kg",
+                price_cents=300,
+                observed_at=now,
+                last_checked_at=now,
+            )
+            rebuild_groups(session)
+            session.commit()
+
+        # Expired entry is returned immediately while one background thread refreshes.
+        stale = client.get("/v1/groups", params={"limit": 10}).json()
+        assert [g["slug"] for g in stale["groups"]] == ["alpha-apples"]
+
+        deadline = time.time() + 3
+        slugs = []
+        while time.time() < deadline:
+            slugs = [
+                g["slug"]
+                for g in client.get("/v1/groups", params={"limit": 10}).json()["groups"]
+            ]
+            if "beta-beans" in slugs:
+                break
+            time.sleep(0.02)
+        assert slugs == ["alpha-apples", "beta-beans"]

@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     fetch_timeout_seconds: float = 30.0
     fetch_max_retries: int = 2
     api_token: str | None = None
+    # In-process read cache for catalogue responses. Stale entries are served
+    # immediately while one background thread refreshes them.
+    read_cache_ttl_seconds: float = 300.0
+    read_cache_max_entries: int = 256
+    read_cache_warmer: bool = False
     # Comma-separated origins for a separately hosted PWA (e.g. https://cheapchop.pages.dev).
     # Empty means same-origin only; no CORS headers are sent.
     cors_origins: str = ""

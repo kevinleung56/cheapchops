@@ -291,11 +291,15 @@ def _enrich_recipe(
     settings: Settings,
     now: datetime,
     group_cache: dict[str, Any],
+    retailer_names: dict[str, str] | None = None,
 ) -> RecipeView:
     from cheapchop.models import Retailer
 
-    retailer_row = session.get(Retailer, recipe.retailer_id)
-    retailer_name = retailer_row.name if retailer_row is not None else recipe.retailer_id
+    if retailer_names is not None and recipe.retailer_id in retailer_names:
+        retailer_name = retailer_names[recipe.retailer_id]
+    else:
+        retailer_row = session.get(Retailer, recipe.retailer_id)
+        retailer_name = retailer_row.name if retailer_row is not None else recipe.retailer_id
 
     def group_data(group_slug: str) -> tuple[str | None, str | None, OfferView | None]:
         if group_slug not in group_cache:
@@ -409,8 +413,28 @@ def list_recipes(
         stmt = stmt.where(Recipe.retailer_id == retailer_id)
     rows = list(session.scalars(stmt.order_by(Recipe.created_at, Recipe.slug)).all())
     group_cache = _load_recipe_group_cache(session, rows, settings=settings, now=now)
+    retailer_ids = {recipe.retailer_id for recipe in rows}
+    retailer_names: dict[str, str] = {}
+    if retailer_ids:
+        from cheapchop.models import Retailer
+
+        retailer_names = {
+            retailer_id: name
+            for retailer_id, name in session.execute(
+                select(Retailer.id, Retailer.name).where(
+                    Retailer.id.in_(retailer_ids)
+                )
+            ).all()
+        }
     return [
-        _enrich_recipe(session, recipe, settings=settings, now=now, group_cache=group_cache)
+        _enrich_recipe(
+            session,
+            recipe,
+            settings=settings,
+            now=now,
+            group_cache=group_cache,
+            retailer_names=retailer_names,
+        )
         for recipe in rows
     ]
 

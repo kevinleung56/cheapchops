@@ -1080,3 +1080,101 @@ def test_source_health_window_uses_retailer_even_when_source_id_differs(session)
     # global fallback window is 30h and the source id is "igashop".
     assert offer.freshness == "stale"
     assert offer.is_comparable is False
+
+
+def test_current_inventory_counts_freshness_tiers_and_windows(session):
+    from datetime import datetime, timezone
+
+    from cheapchop.catalogue.queries import current_inventory
+    from cheapchop.models import SourceHealth
+    from cheapchop.settings import Settings
+
+    from .helpers import ensure_retailer
+
+    now = datetime(2026, 12, 26, 2, 0, tzinfo=timezone.utc)
+    ensure_retailer(session, "aldi")
+    session.add(
+        SourceHealth(
+            source_id="aldi",
+            retailer_id="aldi",
+            last_status="succeeded",
+            last_attempt_at=now,
+            last_success_at=now,
+            stale_after_minutes=30,
+        )
+    )
+    # ALDI has a 30-minute window: 45 minutes old is stale.
+    add_offer(
+        session,
+        retailer_id="aldi",
+        external_sku="aldi-stale",
+        name="Stale Aldi Item",
+        price_cents=100,
+        last_checked_at=now - timedelta(minutes=45),
+    )
+    # Coles falls back to 30h: fresh.
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="coles-fresh",
+        name="Fresh Coles Item",
+        price_cents=120,
+        last_checked_at=now - timedelta(minutes=30),
+    )
+    # Tracked mapped SKU uses the global tracked window.
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="coles-tracked",
+        name="Tracked Coles Item",
+        item_slug="tracked-item",
+        canonical_unit="each",
+        base_quantity=1,
+        base_unit="each",
+        price_cents=130,
+        last_checked_at=now - timedelta(hours=5),
+    )
+    # Unavailable stock is excluded from fresh coverage.
+    add_offer(
+        session,
+        retailer_id="coles",
+        external_sku="coles-unavailable",
+        name="Unavailable Coles Item",
+        price_cents=140,
+        availability="unavailable",
+        last_checked_at=now - timedelta(minutes=5),
+    )
+    # Manual offer fresh for 14 days.
+    add_offer(
+        session,
+        retailer_id="iga",
+        external_sku="manual-fresh",
+        name="Manual Fresh Item",
+        source_type="manual",
+        price_cents=150,
+        observed_at=now - timedelta(days=2),
+    )
+    # Manual offer with explicit expiry in the past is not fresh.
+    add_offer(
+        session,
+        retailer_id="iga",
+        external_sku="manual-expired",
+        name="Manual Expired Item",
+        source_type="manual",
+        price_cents=160,
+        observed_at=now - timedelta(days=2),
+        valid_until=(now - timedelta(days=1)).date(),
+    )
+    session.commit()
+
+    inventory = current_inventory(session, settings=Settings(), now=now)
+    overall = inventory["overall"]
+    assert overall["total"] == 6
+    assert overall["fresh"] == 3
+    assert overall["by_tier"] == {
+        "catalogue": {"total": 3, "fresh": 1},
+        "tracked": {"total": 1, "fresh": 1},
+        "manual": {"total": 2, "fresh": 1},
+    }
+    assert inventory["sources"][("aldi", "automated")]["fresh"] == 0
+    assert inventory["sources"][("iga", "manual")]["fresh"] == 1

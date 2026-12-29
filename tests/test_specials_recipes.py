@@ -972,3 +972,82 @@ def test_specials_excludes_promotions_without_discount_label_or_multibuy(
             {"category": "pantry", "count": 1},
         ]
         assert sum(retailer["count"] for retailer in body["retailers"]) == 2
+
+
+def test_specials_sql_freshness_filter_handles_windows_tracked_and_manual(session):
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    from cheapchop.catalogue.queries import list_specials_page
+    from cheapchop.models import SourceHealth
+    from cheapchop.settings import Settings
+
+    from .helpers import ensure_group, ensure_retailer, link_group
+
+    now = datetime(2026, 12, 26, 2, 0, tzinfo=timezone.utc)
+    ensure_retailer(session, "aldi")
+    session.add(
+        SourceHealth(
+            source_id="aldi",
+            retailer_id="aldi",
+            last_status="succeeded",
+            last_attempt_at=now,
+            last_success_at=now,
+            stale_after_minutes=30,
+        )
+    )
+
+    def add_special(retailer, sku, checked, **kwargs):
+        sku_row, _ = add_offer(
+            session,
+            retailer_id=retailer,
+            external_sku=sku,
+            name=f"Special {sku}",
+            price_cents=100,
+            regular_price_cents=200,
+            offer_kind="promotion",
+            last_checked_at=checked,
+            observed_at=checked,
+            **kwargs,
+        )
+        group = ensure_group(session, f"special-{sku}")
+        link_group(session, group, sku_row, confidence=Decimal("0.8000"))
+        return sku_row
+
+    add_special("coles", "fresh-coles", now - timedelta(minutes=30))
+    add_special("aldi", "stale-aldi", now - timedelta(minutes=45))
+    add_special(
+        "iga",
+        "fresh-manual",
+        now - timedelta(days=2),
+        source_type="manual",
+    )
+    add_special(
+        "iga",
+        "old-manual",
+        now - timedelta(days=15),
+        source_type="manual",
+    )
+    add_special(
+        "coles",
+        "expired-promo",
+        now - timedelta(minutes=10),
+        valid_until=(now - timedelta(days=1)).date(),
+    )
+    add_special(
+        "coles",
+        "tracked-coles",
+        now - timedelta(hours=5),
+        item_slug="tracked-special-item",
+        canonical_unit="each",
+        base_quantity=1,
+        base_unit="each",
+    )
+    session.commit()
+
+    page = list_specials_page(session, limit=50, settings=Settings(), now=now)
+    assert {item.offer.public_id for item in page.specials} == {
+        "coles_fresh-coles",
+        "iga_fresh-manual",
+        "coles_tracked-coles",
+    }
