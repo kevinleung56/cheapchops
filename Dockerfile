@@ -13,11 +13,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium chromium-driver xvfb xauth x11-utils tk fonts-liberation ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml README.md alembic.ini ./
+COPY pyproject.toml ./
 # Install third-party dependencies in their own cached layer so source/config
-# changes do not force a full wheel build on the small VM.
+# and documentation changes do not force a full wheel build on the small VM.
 RUN python -c "import subprocess, tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call(['pip', 'install', '--no-cache-dir', *deps])"
 
+COPY README.md alembic.ini ./
 COPY cheapchop ./cheapchop
 COPY migrations ./migrations
 COPY config ./config
