@@ -128,9 +128,9 @@ def test_woolworths_catalogue_run_persists_pages_and_pages_by_cursor(
         ).first()
         assert price is not None
         assert price.current_price_cents == 690
-        assert price.regular_price_cents == 950
-        assert price.offer_kind == "promotion"
-        assert price.promotion_label == "Was $9.50"
+        assert price.regular_price_cents is None
+        assert price.offer_kind == "regular"
+        assert price.promotion_label is None
         assert price.store_context == "network_default"
         milklab_price = session.scalars(
             select(CurrentPrice).where(

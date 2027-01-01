@@ -178,10 +178,12 @@ def test_parse_catalogue_page_maps_offers():
     assert blueberries.brand == "Woolworths"
     assert blueberries.gtin == "9342373000265"
     assert blueberries.price_cents == 690
-    assert blueberries.regular_price_cents == 950
-    assert blueberries.offer_kind == "promotion"
-    assert blueberries.promotion_type == "SPECIAL"
-    assert blueberries.promotion_label == "Was $9.50"
+    # Woolworths Storefront compareAtPrice is unreliable (e.g. $12 "was" for
+    # a $0.75 pouch), so it must not be shown as a promotion.
+    assert blueberries.regular_price_cents is None
+    assert blueberries.offer_kind == "regular"
+    assert blueberries.promotion_type is None
+    assert blueberries.promotion_label is None
     assert blueberries.pack_quantity == Decimal("300")
     assert blueberries.pack_unit == "g"
     assert blueberries.size_text == "300 g"
@@ -233,6 +235,40 @@ def test_parse_catalogue_page_maps_offers():
     assert lemonade.unit_price_cents is None
     assert lemonade.unit_price_measure is None
     assert lemonade.category_path == "Drinks > Soft Drinks Mixers > Soft Drink Bottles"
+
+
+def test_unreliable_compare_at_price_is_ignored():
+    adapter = _adapter()
+    request = adapter.plan_requests(PlanContext())[0]
+    pouch = _product(
+        title="Woolworths Banana Yoghurt Pouch 70g",
+        handle="woolworths-banana-yoghurt-pouch-70g-6010720",
+        variants={
+            "nodes": [
+                {
+                    **_product()["variants"]["nodes"][0],
+                    "sku": "6010720",
+                    "price": {"amount": "0.75"},
+                    "compareAtPrice": {"amount": "12.0"},
+                    "unitPrice": {"amount": "1.07"},
+                    "unitPriceMeasurement": {
+                        "quantityUnit": "G",
+                        "quantityValue": 70.0,
+                        "referenceUnit": "G",
+                        "referenceValue": 100,
+                    },
+                }
+            ]
+        },
+    )
+    offers = adapter.parse(_json_response(_payload(pouch)), request)
+    assert len(offers) == 1
+    offer = offers[0]
+    assert offer.price_cents == 75
+    assert offer.regular_price_cents is None
+    assert offer.offer_kind == "regular"
+    assert offer.promotion_type is None
+    assert offer.promotion_label is None
 
 
 def test_parse_page2_and_title_fallback_cases():

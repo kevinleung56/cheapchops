@@ -335,21 +335,14 @@ class WoolworthsAdapter(SourceAdapter):
         if price_cents is None or price_cents <= 0:
             return None
 
-        compare_block = variant.get("compareAtPrice")
-        compare_cents = (
-            _to_cents(compare_block.get("amount"))
-            if isinstance(compare_block, dict)
-            else None
-        )
+        # Woolworths' Storefront compareAtPrice is not a reliable was-price:
+        # e.g. it returns $12.00 for a $0.75 70g yoghurt pouch, and across the
+        # catalogue it is drawn from the same small $4-$18 value set. Keep
+        # offers regular until the storefront exposes trustworthy promo data.
         regular_price_cents = None
         offer_kind = "regular"
         promotion_type = None
         promotion_label = None
-        if compare_cents is not None and compare_cents > price_cents:
-            regular_price_cents = compare_cents
-            offer_kind = "promotion"
-            promotion_type = "SPECIAL"
-            promotion_label = f"Was ${compare_cents / 100:.2f}"
 
         variant_title = str(variant.get("title") or "").strip()
         size_source_title = title
