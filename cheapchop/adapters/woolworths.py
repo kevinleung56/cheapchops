@@ -122,9 +122,10 @@ def _title_pack(title: str) -> tuple[Decimal | None, str | None]:
         unit = _TITLE_UNIT_MAP.get(size_x_count.group(2).lower())
         if unit is not None:
             quantity = Decimal(size_x_count.group(1)) * Decimal(size_x_count.group(3))
-            return _canonical_pack(quantity, unit)
+            if quantity > 0:
+                return _canonical_pack(quantity, unit)
     title_quantity, title_unit = parse_pack_size(cleaned)
-    if title_quantity is not None and title_unit is not None:
+    if title_quantity is not None and title_unit is not None and title_quantity > 0:
         return _canonical_pack(title_quantity, title_unit)
     if _EACH_RE.search(text):
         return Decimal("1"), "each"

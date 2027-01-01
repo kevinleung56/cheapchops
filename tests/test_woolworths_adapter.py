@@ -354,6 +354,26 @@ def test_title_fallback_handles_size_x_count_and_weight_range_traps():
     assert little_ones.size_text == "36 pack"
 
 
+def test_title_fallback_rejects_zero_pack_quantity_and_falls_back_to_each():
+    adapter = _adapter()
+    product = _product(title="Maybelline Instant Age Rewind Concealer Ivory 00 each")
+    product["variants"]["nodes"][0]["unitPriceMeasurement"] = {
+        "quantityUnit": None,
+        "quantityValue": 0.0,
+        "referenceUnit": None,
+        "referenceValue": 0,
+    }
+    request = FetchRequest(
+        key="woolworths:catalogue:page=49",
+        url=f"{BASE}/api/2026-01/graphql.json",
+        kind="catalogue",
+    )
+    offers = adapter.parse(_json_response(_payload(product)), request)
+    assert len(offers) == 1
+    assert offers[0].pack_quantity == Decimal("1")
+    assert offers[0].pack_unit == "each"
+
+
 def test_parse_multiple_variants_and_skips_unusable():
     adapter = _adapter()
     request = adapter.plan_requests(PlanContext())[0]
