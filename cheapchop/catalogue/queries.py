@@ -13,7 +13,6 @@ from sqlalchemy.orm import Session
 
 from .constants import COMPARABLE_CONFIDENCE
 from cheapchop.models import (
-    CanonicalItem,
     CurrentPrice,
     Location,
     PriceObservation,
@@ -21,9 +20,10 @@ from cheapchop.models import (
     ProductGroupMembership,
     Retailer,
     RetailerSku,
-    SkuMatch,
     SourceHealth,
 )
+
+TRACKED_MEMBERSHIP_SOURCES = ("curated", "manual")
 from cheapchop.settings import Settings
 
 from .freshness import compute_freshness, local_today
@@ -43,18 +43,6 @@ def _as_uuid(value: UUID | str | None) -> UUID | None:
     if value is None:
         return None
     return value if isinstance(value, UUID) else UUID(str(value))
-
-
-@dataclass(frozen=True)
-class ItemView:
-    id: UUID
-    slug: str
-    name: str
-    category: str
-    default_unit: str
-    search_terms: list[str]
-    active: bool
-    mapped_offer_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -102,12 +90,6 @@ class OfferView:
 
 
 @dataclass(frozen=True)
-class ItemPrices:
-    item: ItemView
-    offers: list[OfferView]
-
-
-@dataclass(frozen=True)
 class GroupView:
     id: UUID
     slug: str
@@ -151,13 +133,6 @@ class SpecialsPage:
     total: int
     retailer_counts: dict[str, tuple[str, int]]
     category_counts: dict[str, int]
-
-
-@dataclass(frozen=True)
-class ItemComparison:
-    item: ItemView
-    offers: list[OfferView]
-    cheapest: OfferView | None
 
 
 @dataclass(frozen=True)
@@ -263,19 +238,6 @@ class ProductSummary:
     removal_reason: str | None = None
 
 
-def _item_view(item: CanonicalItem, mapped_offer_count: int = 0) -> ItemView:
-    return ItemView(
-        id=item.id,
-        slug=item.slug,
-        name=item.name,
-        category=item.category,
-        default_unit=item.default_unit,
-        search_terms=list(item.search_terms or []),
-        active=item.active,
-        mapped_offer_count=mapped_offer_count,
-    )
-
-
 def _health_windows(session: Session) -> dict[str, int]:
     """Latest configured source freshness window keyed by retailer.
 
@@ -297,42 +259,40 @@ def _health_windows(session: Session) -> dict[str, int]:
     return windows
 
 
-def _active_mapped_sku_ids(session: Session) -> set[UUID]:
-    return set(
-        session.scalars(
-            select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
-        ).all()
+def _tracked_sku_predicate():
+    return RetailerSku.id.in_(
+        select(ProductGroupMembership.retailer_sku_id).where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.source.in_(TRACKED_MEMBERSHIP_SOURCES),
+        )
     )
 
 
 def _freshness_metadata(session: Session) -> tuple[dict[str, int], set[UUID]]:
-    """Fetch health windows and tracked SKU ids in one round-trip."""
+    """Fetch health windows and tracked (curated/manual) SKU ids."""
+    health: dict[str, int] = {}
     rows = session.execute(
         text(
             """
-            SELECT 'h' AS kind, retailer_id AS key, max(stale_after_minutes)::text AS value
+            SELECT retailer_id, max(stale_after_minutes)
             FROM source_health
             WHERE stale_after_minutes IS NOT NULL
             GROUP BY retailer_id
-            UNION ALL
-            SELECT 'm' AS kind, retailer_sku_id::text AS key, NULL AS value
-            FROM sku_matches
-            WHERE active IS TRUE
             """
         )
     ).all()
-    health: dict[str, int] = {}
-    mapped: set[UUID] = set()
-    for kind, key, value in rows:
-        if kind == "h":
-            if value is not None:
-                health[key] = int(value)
-        elif kind == "m":
-            try:
-                mapped.add(UUID(key))
-            except (TypeError, ValueError):
-                continue
-    return health, mapped
+    for retailer_id, stale_after_minutes in rows:
+        if stale_after_minutes is not None:
+            health[retailer_id] = int(stale_after_minutes)
+    tracked = set(
+        session.scalars(
+            select(ProductGroupMembership.retailer_sku_id).where(
+                ProductGroupMembership.active.is_(True),
+                ProductGroupMembership.source.in_(TRACKED_MEMBERSHIP_SOURCES),
+            )
+        ).all()
+    )
+    return health, tracked
 
 
 def _offer_freshness_sql(
@@ -365,13 +325,7 @@ def _offer_freshness_sql(
         ),
     )
     tracked_cutoff = now - timedelta(minutes=settings.stale_after_minutes)
-    tracked_condition = (
-        RetailerSku.id.in_(
-            select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
-        )
-        if tracked_sku_ids
-        else false()
-    )
+    tracked_condition = _tracked_sku_predicate() if tracked_sku_ids else false()
     cutoff_groups: dict[datetime, list[str]] = {}
     if require_comparable:
         for retailer_id, window in health.items():
@@ -438,11 +392,7 @@ def current_inventory(
     )
     tier_expr = case(
         (
-            RetailerSku.id.in_(
-                select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
-            )
-            if tracked_ids
-            else false(),
+            _tracked_sku_predicate() if tracked_ids else false(),
             "tracked",
         ),
         (CurrentPrice.source_type == "manual", "manual"),
@@ -566,198 +516,6 @@ def _offer_sort_key(offer: OfferView) -> tuple:
     )
 
 
-def _active_match_counts(session: Session, item_ids: list[UUID]) -> dict[UUID, int]:
-    if not item_ids:
-        return {}
-    rows = session.execute(
-        select(SkuMatch.canonical_item_id, func.count(SkuMatch.id))
-        .join(RetailerSku, SkuMatch.retailer_sku_id == RetailerSku.id)
-        .where(
-            SkuMatch.canonical_item_id.in_(item_ids),
-            SkuMatch.active.is_(True),
-            RetailerSku.active.is_(True),
-        )
-        .group_by(SkuMatch.canonical_item_id)
-    ).all()
-    return {row[0]: int(row[1]) for row in rows}
-
-
-def list_items(session: Session, *, category: str | None = None, q: str | None = None) -> list[ItemView]:
-    stmt = select(CanonicalItem).where(CanonicalItem.active.is_(True))
-    if category:
-        stmt = stmt.where(CanonicalItem.category == category)
-    if q:
-        pattern = f"%{q}%"
-        stmt = stmt.where(
-            or_(CanonicalItem.name.ilike(pattern), CanonicalItem.slug.ilike(pattern))
-        )
-    stmt = stmt.order_by(CanonicalItem.category, CanonicalItem.name)
-    items = list(session.scalars(stmt).all())
-    counts = _active_match_counts(session, [item.id for item in items])
-    return [_item_view(item, counts.get(item.id, 0)) for item in items]
-
-
-def get_item_prices(
-    session: Session,
-    slug: str,
-    *,
-    location_id: UUID | str | None = None,
-    settings: Settings | None = None,
-    now: datetime | None = None,
-) -> ItemPrices | None:
-    settings = settings or Settings()
-    now = _aware(now or datetime.now(timezone.utc))
-    location_uuid = _as_uuid(location_id)
-    item = session.scalars(
-        select(CanonicalItem).where(
-            CanonicalItem.slug == slug, CanonicalItem.active.is_(True)
-        )
-    ).first()
-    if item is None:
-        return None
-
-    stmt = (
-        select(SkuMatch, RetailerSku, Retailer, CurrentPrice, Location, PriceObservation.raw_document_id)
-        .join(RetailerSku, SkuMatch.retailer_sku_id == RetailerSku.id)
-        .join(Retailer, RetailerSku.retailer_id == Retailer.id)
-        .join(CurrentPrice, CurrentPrice.retailer_sku_id == RetailerSku.id)
-        .join(Location, Location.id == CurrentPrice.location_id)
-        .join(PriceObservation, PriceObservation.id == CurrentPrice.last_observation_id)
-        .where(
-            SkuMatch.canonical_item_id == item.id,
-            SkuMatch.active.is_(True),
-            SkuMatch.base_unit == item.default_unit,
-            RetailerSku.active.is_(True),
-            Retailer.active.is_(True),
-        )
-    )
-    if location_uuid is not None:
-        stmt = stmt.where(CurrentPrice.location_id == location_uuid)
-    else:
-        stmt = stmt.where(Location.is_default.is_(True))
-
-    health = _health_windows(session)
-    offers: list[OfferView] = []
-    for match, sku, retailer, cp, location, raw_document_id in session.execute(stmt).all():
-        freshness = _freshness_for(
-            source_type=cp.source_type,
-            availability=cp.availability,
-            observed_at=cp.observed_at,
-            last_checked_at=cp.last_checked_at,
-            valid_until=cp.valid_until,
-            now=now,
-            retailer_id=retailer.id,
-            health=health,
-            settings=settings,
-            tracked=True,
-        )
-        unit_price = float(
-            (Decimal(cp.current_price_cents) / match.base_quantity).quantize(Decimal("0.0001"))
-        )
-        offers.append(
-            OfferView(
-                public_id=sku.public_id,
-                retailer_id=retailer.id,
-                retailer_name=retailer.name,
-                sku_id=sku.id,
-                name=sku.name,
-                brand=sku.brand,
-                size_text=sku.size_text,
-                product_url=sku.product_url,
-                image_url=sku.image_url,
-                pack_quantity=sku.pack_quantity,
-                pack_unit=sku.pack_unit,
-                base_quantity=match.base_quantity,
-                base_unit=match.base_unit,
-                location_id=location.id,
-                location_name=location.name,
-                price_cents=cp.current_price_cents,
-                regular_price_cents=cp.regular_price_cents,
-                unit_price_cents=unit_price,
-                currency=cp.currency,
-                offer_kind=cp.offer_kind,
-                promotion_type=cp.promotion_type,
-                promotion_label=cp.promotion_label,
-                valid_from=cp.valid_from,
-                valid_until=cp.valid_until,
-                availability=cp.availability,
-                multibuy_quantity=cp.multibuy_quantity,
-                multibuy_total_cents=cp.multibuy_total_cents,
-                retailer_store_id=cp.retailer_store_id,
-                store_context=cp.store_context,
-                source_type=cp.source_type,
-                observed_at=cp.observed_at,
-                last_checked_at=cp.last_checked_at,
-                freshness=freshness,
-                is_stale=freshness != "fresh",
-                raw_document_id=raw_document_id,
-                run_id=cp.last_run_id,
-                freshness_tier="tracked",
-                is_comparable=freshness == "fresh",
-            )
-        )
-
-    offers.sort(key=_offer_sort_key)
-    return ItemPrices(item=_item_view(item), offers=offers)
-
-
-def compare_items(
-    session: Session,
-    slugs: Sequence[str],
-    *,
-    include_stale: bool = False,
-    location_id: UUID | str | None = None,
-    settings: Settings | None = None,
-    now: datetime | None = None,
-) -> list[ItemComparison]:
-    settings = settings or Settings()
-    now = _aware(now or datetime.now(timezone.utc))
-    results: list[ItemComparison] = []
-    for slug in slugs:
-        prices = get_item_prices(
-            session,
-            slug,
-            location_id=location_id,
-            settings=settings,
-            now=now,
-        )
-        if prices is None:
-            group_prices = get_group_prices(
-                session,
-                slug,
-                location_id=location_id,
-                settings=settings,
-                now=now,
-            )
-            if group_prices is None:
-                continue
-            group = group_prices.group
-            item = ItemView(
-                id=group.id,
-                slug=group.slug,
-                name=group.name,
-                category=group.category,
-                default_unit=group.default_unit,
-                search_terms=group.search_terms,
-                active=group.active,
-                mapped_offer_count=group.offer_count,
-            )
-            offers = group_prices.offers
-        else:
-            item = prices.item
-            offers = prices.offers
-        if include_stale:
-            visible = list(offers)
-        else:
-            visible = [o for o in offers if o.freshness in ("fresh", "unavailable")]
-        fresh = [
-            o for o in offers if o.freshness == "fresh" and o.is_comparable
-        ]
-        cheapest = min(fresh, key=_offer_sort_key) if fresh else None
-        results.append(ItemComparison(item=item, offers=visible, cheapest=cheapest))
-    return results
-
-
 def parse_public_id(session: Session, public_id: str) -> tuple[str, str] | None:
     retailer_ids = sorted(
         session.scalars(select(Retailer.id)).all(), key=len, reverse=True
@@ -802,8 +560,12 @@ def get_product(
         settings=settings,
         health=_health_windows(session),
         tracked=session.scalar(
-            select(SkuMatch.id)
-            .where(SkuMatch.retailer_sku_id == sku.id, SkuMatch.active.is_(True))
+            select(ProductGroupMembership.id)
+            .where(
+                ProductGroupMembership.retailer_sku_id == sku.id,
+                ProductGroupMembership.active.is_(True),
+                ProductGroupMembership.source.in_(TRACKED_MEMBERSHIP_SOURCES),
+            )
             .limit(1)
         )
         is not None,
@@ -918,6 +680,174 @@ def _product_current_price(
     )
 
 
+PRICE_STATS_DAYS = 30
+
+
+def _local_day(dt: datetime, settings: Settings) -> date:
+    return _aware(dt).astimezone(ZoneInfo(settings.schedule_timezone)).date()
+
+
+def _median_int(values: list[int | float]) -> int:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return int(round(ordered[mid]))
+    return int(round((ordered[mid - 1] + ordered[mid]) / 2))
+
+
+def _pack_price_stats(days: int, daily: dict[date, int]) -> dict[str, Any]:
+    values = [daily[day] for day in sorted(daily)]
+    if not values:
+        return {
+            "days": days,
+            "basis": "pack_price",
+            "low_cents": None,
+            "high_cents": None,
+            "average_cents": None,
+            "typical_cents": None,
+            "sample_days": 0,
+        }
+    return {
+        "days": days,
+        "basis": "pack_price",
+        "low_cents": int(min(values)),
+        "high_cents": int(max(values)),
+        "average_cents": round(sum(values) / len(values), 2),
+        "typical_cents": _median_int(values),
+        "sample_days": len(values),
+    }
+
+
+def get_product_price_stats_map(
+    session: Session,
+    sku_ids: Sequence[UUID],
+    *,
+    days: int = PRICE_STATS_DAYS,
+    now: datetime | None = None,
+    settings: Settings | None = None,
+) -> dict[UUID, dict[str, Any]]:
+    """Daily-low pack-price stats for each SKU over the trailing window."""
+    settings = settings or Settings()
+    now = _aware(now or datetime.now(timezone.utc))
+    ids = list(dict.fromkeys(sku_ids))
+    daily: dict[UUID, dict[date, int]] = {sku_id: {} for sku_id in ids}
+    if ids:
+        cutoff = now - timedelta(days=days)
+        rows = session.execute(
+            select(
+                PriceObservation.retailer_sku_id,
+                PriceObservation.observed_at,
+                PriceObservation.price_cents,
+            ).where(
+                PriceObservation.retailer_sku_id.in_(ids),
+                PriceObservation.observed_at >= cutoff,
+                PriceObservation.observed_at <= now,
+                PriceObservation.availability != "unavailable",
+                PriceObservation.price_cents > 0,
+            )
+        ).all()
+        for sku_id, observed_at, price_cents in rows:
+            day = _local_day(observed_at, settings)
+            existing = daily[sku_id].get(day)
+            if existing is None or price_cents < existing:
+                daily[sku_id][day] = int(price_cents)
+    return {sku_id: _pack_price_stats(days, daily[sku_id]) for sku_id in ids}
+
+
+def get_product_price_stats(
+    session: Session,
+    sku_id: UUID,
+    *,
+    days: int = PRICE_STATS_DAYS,
+    now: datetime | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    return get_product_price_stats_map(
+        session, [sku_id], days=days, now=now, settings=settings
+    )[sku_id]
+
+
+def get_group_price_stats(
+    session: Session,
+    *,
+    group_id: UUID,
+    default_unit: str,
+    days: int = PRICE_STATS_DAYS,
+    now: datetime | None = None,
+    settings: Settings | None = None,
+    current_cheapest: Any | None = None,
+) -> dict[str, Any] | None:
+    """Daily lowest comparable unit price across active group members."""
+    settings = settings or Settings()
+    now = _aware(now or datetime.now(timezone.utc))
+    cutoff = now - timedelta(days=days)
+    member_rows = session.execute(
+        select(
+            ProductGroupMembership.retailer_sku_id,
+            ProductGroupMembership.base_quantity,
+        )
+        .join(RetailerSku, RetailerSku.id == ProductGroupMembership.retailer_sku_id)
+        .where(
+            ProductGroupMembership.group_id == group_id,
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+            ProductGroupMembership.base_unit == default_unit,
+            ProductGroupMembership.confidence >= COMPARABLE_CONFIDENCE,
+            RetailerSku.active.is_(True),
+        )
+    ).all()
+    bases = {
+        sku_id: Decimal(base_quantity)
+        for sku_id, base_quantity in member_rows
+        if base_quantity is not None and Decimal(base_quantity) > 0
+    }
+    if not bases:
+        return None
+    rows = session.execute(
+        select(
+            PriceObservation.retailer_sku_id,
+            PriceObservation.observed_at,
+            PriceObservation.price_cents,
+        ).where(
+            PriceObservation.retailer_sku_id.in_(list(bases)),
+            PriceObservation.observed_at >= cutoff,
+            PriceObservation.observed_at <= now,
+            PriceObservation.availability != "unavailable",
+            PriceObservation.price_cents > 0,
+        )
+    ).all()
+    daily_min: dict[date, float] = {}
+    for sku_id, observed_at, price_cents in rows:
+        base_quantity = bases.get(sku_id)
+        if base_quantity is None:
+            continue
+        unit_price = float(Decimal(price_cents) / base_quantity)
+        day = _local_day(observed_at, settings)
+        existing = daily_min.get(day)
+        if existing is None or unit_price < existing:
+            daily_min[day] = unit_price
+    if not daily_min:
+        return None
+    values = [daily_min[day] for day in sorted(daily_min)]
+    low_cents = int(round(min(values)))
+    typical_cents = _median_int(values)
+    is_lowest_now = False
+    if current_cheapest is not None:
+        current_unit = float(current_cheapest.unit_price_cents)
+        is_lowest_now = current_unit <= low_cents + 1e-6
+    return {
+        "days": days,
+        "basis": "unit_price",
+        "base_unit": default_unit,
+        "low_cents": low_cents,
+        "high_cents": int(round(max(values))),
+        "average_cents": round(sum(values) / len(values), 2),
+        "typical_cents": typical_cents,
+        "sample_days": len(values),
+        "is_lowest_now": is_lowest_now,
+    }
+
+
 def _group_for_sku(session: Session, sku_id: UUID) -> tuple[str | None, str | None, Decimal | None]:
     row = session.execute(
         select(ProductGroup.slug, ProductGroup.name, ProductGroupMembership.confidence)
@@ -1008,6 +938,20 @@ def get_product_history(
     return points
 
 
+def _normalize_gtin_query(value: str) -> str | None:
+    digits = re.sub(r"\D", "", value or "")
+    return digits if 8 <= len(digits) <= 14 else None
+
+
+def _product_text_or_gtin(query: str):
+    pattern = f"%{query}%"
+    condition = RetailerSku.search_text.ilike(pattern)
+    gtin = _normalize_gtin_query(query)
+    if gtin is not None:
+        condition = or_(condition, RetailerSku.gtin == gtin)
+    return condition
+
+
 def search_products(
     session: Session,
     query: str,
@@ -1021,7 +965,7 @@ def search_products(
         .join(Retailer, RetailerSku.retailer_id == Retailer.id)
         .where(
             RetailerSku.active.is_(True),
-            RetailerSku.search_text.ilike(pattern),
+            _product_text_or_gtin(query),
             or_(
                 RetailerSku.name.ilike(pattern),
                 RetailerSku.brand.ilike(pattern),
@@ -1033,17 +977,6 @@ def search_products(
         stmt = stmt.where(RetailerSku.retailer_id == retailer_id)
     stmt = stmt.order_by(RetailerSku.retailer_id, RetailerSku.name).limit(limit)
     return [(sku, retailer) for sku, retailer in session.execute(stmt).all()]
-
-
-def _mapped_sku_ids(session: Session, sku_ids: list[UUID]) -> set[UUID]:
-    if not sku_ids:
-        return set()
-    wanted = set(sku_ids)
-    # Curated mappings are a small set; fetching them once avoids a huge IN list.
-    mapped = session.scalars(
-        select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
-    ).all()
-    return {sku_id for sku_id in mapped if sku_id in wanted}
 
 
 _OFFER_COLUMNS = (
@@ -2799,8 +2732,9 @@ def list_products(
         conditions.append(RetailerSku.retailer_id == retailer_id)
     needle = q.strip() if q else ""
     pattern = f"%{needle}%" if needle else None
+    gtin_query = _normalize_gtin_query(needle) if needle else None
     if pattern is not None:
-        conditions.append(RetailerSku.search_text.ilike(pattern))
+        conditions.append(_product_text_or_gtin(needle))
     stmt = (
         select(
             RetailerSku.id,
@@ -2873,14 +2807,14 @@ def list_products(
     )
     total = session.scalar(count_stmt) or 0
     if pattern is not None:
+        exact_conditions = [
+            RetailerSku.name.ilike(needle),
+            RetailerSku.external_sku.ilike(needle),
+        ]
+        if gtin_query is not None:
+            exact_conditions.append(RetailerSku.gtin == gtin_query)
         relevance = case(
-            (
-                or_(
-                    RetailerSku.name.ilike(needle),
-                    RetailerSku.external_sku.ilike(needle),
-                ),
-                0,
-            ),
+            (or_(*exact_conditions), 0),
             (RetailerSku.name.ilike(f"{needle}%"), 1),
             (RetailerSku.name.ilike(pattern), 2),
             (

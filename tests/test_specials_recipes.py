@@ -768,7 +768,7 @@ def test_recipes_seed_covers_one_recipe_per_retailer(session_factory):
 
     from cheapchop.models import Recipe
 
-    seed_path = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+    seed_path = Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
     recipes_path = (
         Path(__file__).resolve().parents[1] / "config" / "seed" / "recipes.yml"
     )
@@ -786,7 +786,7 @@ def test_recipes_seed_covers_one_recipe_per_retailer(session_factory):
 def test_recipes_api_enriches_with_retailer_offers(session_factory, tmp_path):
     with session_factory() as session:
         seed_path = (
-            Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+            Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
         )
         load_seed(session, seed_path)
         coles_sku, _ = add_offer(

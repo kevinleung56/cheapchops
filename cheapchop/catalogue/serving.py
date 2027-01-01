@@ -453,3 +453,67 @@ def write_groups_snapshot(
     tmp.write_bytes(encoded)
     os.replace(tmp, target)
     return snapshot
+
+
+_HIERARCHY_CATEGORY_LABELS = {
+    "produce": "Produce",
+    "protein": "Protein",
+    "dairy": "Dairy",
+    "bakery": "Bakery",
+    "pantry": "Pantry",
+    "other": "Other",
+}
+_HIERARCHY_CATEGORY_ORDER = ["produce", "protein", "dairy", "bakery", "pantry", "other"]
+
+
+def build_hierarchy_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Derive a category -> family hierarchy from the serving snapshot."""
+    rows = _snapshot_scope(snapshot.get("rows") or [], needle="", collapse_units=True)
+    cards_by_slug = {row["card"]["slug"]: row["card"] for row in (snapshot.get("rows") or [])}
+    by_category: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        category = row.group.category or "other"
+        card = cards_by_slug.get(row.group.slug) or {}
+        variants = row.unit_variants or (row,)
+        entry = {
+            "slug": row.group.slug,
+            "name": row.group.name,
+            "default_unit": row.group.default_unit,
+            "source": row.group.source,
+            "comparable": any(v.comparable_offer_count >= 1 for v in variants),
+            "offer_count": int(card.get("offer_count", sum(v.comparable_offer_count for v in variants))),
+            "fresh_offer_count": int(card.get("fresh_offer_count", 0)),
+            "unit_variants": [
+                {
+                    "slug": v.group.slug,
+                    "name": v.group.name,
+                    "default_unit": v.group.default_unit,
+                    "comparable_offer_count": v.comparable_offer_count,
+                }
+                for v in variants
+            ]
+            if len(variants) > 1
+            else [],
+        }
+        by_category.setdefault(category, []).append(entry)
+
+    def category_sort_key(category: str) -> tuple[int, str]:
+        if category in _HIERARCHY_CATEGORY_ORDER:
+            return (_HIERARCHY_CATEGORY_ORDER.index(category), category)
+        return (len(_HIERARCHY_CATEGORY_ORDER), category)
+
+    categories = []
+    for category in sorted(by_category, key=category_sort_key):
+        groups = sorted(by_category[category], key=lambda item: (item["name"], item["slug"]))
+        categories.append(
+            {
+                "category": category,
+                "label": _HIERARCHY_CATEGORY_LABELS.get(category, category.title()),
+                "group_count": len(groups),
+                "groups": groups,
+            }
+        )
+    return {
+        "categories": categories,
+        "total_groups": sum(item["group_count"] for item in categories),
+    }

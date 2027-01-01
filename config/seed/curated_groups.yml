@@ -1,0 +1,299 @@
+# Curated product groups, default locations and retailer rows.
+# Generated from the retired canonical_items.yml + mappings.yml.
+# Loaded idempotently with `cheapchop seed load`; embedded membership metadata
+# bootstraps missing SKUs on a fresh database without overwriting ingested data.
+retailers:
+- id: coles
+  name: Coles
+- id: aldi
+  name: ALDI
+- id: woolworths
+  name: Woolworths
+- id: iga
+  name: IGA
+locations:
+- retailer: iga
+  external_id: locali-george-st
+  name: Locali by Romeo's IGA — 388 George St, Sydney
+  suburb: Sydney
+  state: NSW
+  postcode: '2000'
+  is_default: true
+groups:
+- slug: baby-cos-lettuce
+  name: Baby cos lettuce hearts
+  category: produce
+  default_unit: each
+  search_terms:
+  - cos lettuce
+  - baby cos
+  - lettuce hearts
+  - lettuce
+  memberships:
+  - retailer: coles
+    sku: '4646485'
+    base_quantity: 2
+    base_unit: each
+    notes: Lettuce Cos Baby Hearts 2 Pack; base 2 each
+    name: Lettuce Cos Baby Hearts
+    brand: Coles
+    size_text: 2 Pack
+    pack_quantity: 2
+    pack_unit: each
+    product_url: https://www.coles.com.au/product/coles-lettuce-cos-baby-hearts-2-pack-4646485
+    category_path: Fruit & Vegetables > Vegetables > Lettuce
+- slug: brown-onions
+  name: Brown onions
+  category: produce
+  default_unit: kg
+  search_terms:
+  - brown onions
+  - onions
+  - onion
+  memberships:
+  - retailer: coles
+    sku: '4803991'
+    base_quantity: 1
+    base_unit: kg
+    notes: Brown Onions 1kg; base 1 kg
+    name: Brown Onions
+    brand: Coles
+    size_text: 1kg
+    pack_quantity: 1
+    pack_unit: kg
+    product_url: https://www.coles.com.au/product/coles-brown-onions-1kg-4803991
+    category_path: Fruit & Vegetables > Vegetables > Onion & Leeks
+- slug: carisma-potatoes
+  name: Carisma potatoes
+  category: produce
+  default_unit: kg
+  search_terms:
+  - carisma potatoes
+  - washed potatoes
+  - potatoes
+  memberships:
+  - retailer: coles
+    sku: '7712327'
+    base_quantity: 2
+    base_unit: kg
+    notes: Carisma Washed Potatoes 2kg; base 2 kg
+    name: Carisma Washed Potatoes
+    brand: Coles
+    size_text: 2Kg
+    pack_quantity: 2
+    pack_unit: kg
+    product_url: https://www.coles.com.au/product/coles-carisma-washed-potatoes-2kg-7712327
+    category_path: Fruit & Vegetables > Vegetables > Potatoes
+- slug: cucumbers
+  name: Continental cucumbers
+  category: produce
+  default_unit: each
+  search_terms:
+  - continental cucumber
+  - cucumber
+  - telegraph cucumber
+  memberships:
+  - retailer: coles
+    sku: '4575605'
+    base_quantity: 1
+    base_unit: each
+    notes: Cucumbers Continental Loose, 1 each
+    name: Cucumbers Continental Loose
+    brand: Coles
+    size_text: 1 Each
+    pack_quantity: 1
+    pack_unit: each
+    product_url: https://www.coles.com.au/product/coles-cucumbers-continental-loose-1-each-4575605
+    category_path: Fruit & Vegetables > Vegetables > Cucumber
+- slug: diced-tomatoes
+  name: Diced tomatoes
+  category: pantry
+  default_unit: kg
+  search_terms:
+  - diced tomatoes
+  - italian diced tomatoes
+  - canned tomatoes
+  memberships:
+  - retailer: aldi
+    sku: 000000000000278716
+    base_quantity: 0.4
+    base_unit: kg
+    notes: Italian Diced Tomatoes 400g
+    name: Italian Diced Tomatoes 400g
+    brand: REMANO
+    size_text: 400 g
+    pack_quantity: 400
+    pack_unit: g
+    product_url: https://www.aldi.com.au/product/remano-italian-diced-tomatoes-400g-000000000000278716
+- slug: jasmine-rice
+  name: Jasmine rice
+  category: pantry
+  default_unit: kg
+  search_terms:
+  - jasmine rice
+  - rice
+  memberships:
+  - retailer: aldi
+    sku: '000000000000262101'
+    base_quantity: 1
+    base_unit: kg
+    notes: Jasmine Rice 1kg
+    name: Jasmine Rice 1kg
+    brand: IMPERIAL GRAIN
+    size_text: 1 kg
+    pack_quantity: 1
+    pack_unit: kg
+    product_url: https://www.aldi.com.au/product/imperial-grain-jasmine-rice-1kg-000000000000262101
+- slug: kent-pumpkin
+  name: Kent pumpkin
+  category: produce
+  default_unit: kg
+  search_terms:
+  - kent pumpkin
+  - pumpkin
+  - butternut pumpkin
+  memberships:
+  - retailer: coles
+    sku: '4202540'
+    base_quantity: 0.8
+    base_unit: kg
+    notes: Kent Pumpkin Cut approx 800g; base 0.8 kg
+    name: Kent Pumpkin Cut
+    brand: Coles
+    size_text: approx. 800g
+    pack_quantity: 800
+    pack_unit: g
+    product_url: https://www.coles.com.au/product/coles-kent-pumpkin-cut-approx.-800g-4202540
+    category_path: Fruit & Vegetables > Vegetables > Pumpkin
+- slug: mangoes
+  name: Mangoes
+  category: produce
+  default_unit: each
+  search_terms:
+  - mango
+  - kensington pride
+  - r2e2
+  memberships:
+  - retailer: aldi
+    sku: 000000000000380117
+    base_quantity: 1
+    base_unit: each
+    notes: Kensington Pride Mango Each
+    name: Kensington Pride Mango Each
+    size_text: 1 each
+    pack_quantity: 1
+    pack_unit: each
+    product_url: https://www.aldi.com.au/product/no-brand-kensington-pride-mango-each-000000000000380117
+  - retailer: coles
+    sku: '409772'
+    base_quantity: 1
+    base_unit: each
+    notes: Kensington Pride Mangoes Medium, 1 each
+    name: Kensington Pride Mangoes Medium
+    brand: Coles
+    size_text: 1 Each
+    pack_quantity: 1
+    pack_unit: each
+    product_url: https://www.coles.com.au/product/coles-kensington-pride-mangoes-medium-1-each-409772
+    category_path: Fruit & Vegetables > Fruit > Mangoes
+- slug: olive-oil
+  name: Extra virgin olive oil
+  category: pantry
+  default_unit: L
+  search_terms:
+  - extra virgin olive oil
+  - olive oil
+  memberships:
+  - retailer: aldi
+    sku: 000000000000199822
+    base_quantity: 0.5
+    base_unit: L
+    notes: Organic EVOO 500ml
+    name: Organic Extra Virgin Olive Oil 500ml
+    brand: OH SO NATURAL ORGANIC
+    size_text: 500 ml
+    pack_quantity: 500
+    pack_unit: mL
+    product_url: https://www.aldi.com.au/product/oh-so-natural-organic-organic-extra-virgin-olive-oil-500ml-000000000000199822
+- slug: strawberries
+  name: Strawberries
+  category: produce
+  default_unit: kg
+  search_terms:
+  - strawberries
+  - strawberry
+  memberships:
+  - retailer: aldi
+    sku: '000000000000364045'
+    base_quantity: 0.25
+    base_unit: kg
+    notes: Strawberries 250g
+    name: Strawberries 250g
+    size_text: 250 g
+    pack_quantity: 250
+    pack_unit: g
+    product_url: https://www.aldi.com.au/product/no-brand-strawberries-250g-000000000000364045
+  - retailer: coles
+    sku: '5191256'
+    base_quantity: 0.25
+    base_unit: kg
+    notes: Strawberries 250g; base 0.25 kg
+    name: Strawberries
+    brand: Coles
+    size_text: 250g
+    pack_quantity: 250
+    pack_unit: g
+    product_url: https://www.coles.com.au/product/coles-strawberries-250g-5191256
+    category_path: Fruit & Vegetables > Fruit > Berries & Cherries
+- slug: truss-tomatoes
+  name: Truss tomatoes
+  category: produce
+  default_unit: kg
+  search_terms:
+  - truss tomatoes
+  - tomatoes
+  - gourmet tomatoes
+  memberships:
+  - retailer: aldi
+    sku: 000000000000380083
+    base_quantity: 0.5
+    base_unit: kg
+    notes: Gourmet Tomatoes 500g
+    name: Gourmet Tomatoes 500g
+    size_text: 500 g
+    pack_quantity: 500
+    pack_unit: g
+    product_url: https://www.aldi.com.au/product/no-brand-gourmet-tomatoes-500g-000000000000380083
+  - retailer: coles
+    sku: '3088176'
+    base_quantity: 0.25
+    base_unit: kg
+    notes: Cocktail Truss Tomatoes 250g; base 0.25 kg
+    name: Cocktail Truss Tomatoes
+    brand: Coles
+    size_text: 250g
+    pack_quantity: 250
+    pack_unit: g
+    product_url: https://www.coles.com.au/product/coles-cocktail-truss-tomatoes-250g-3088176
+    category_path: Fruit & Vegetables > Vegetables > Tomatoes
+- slug: yellow-nectarines
+  name: Yellow nectarines
+  category: produce
+  default_unit: kg
+  search_terms:
+  - nectarines
+  - yellow nectarines
+  - nectarines yellow
+  memberships:
+  - retailer: coles
+    sku: '409808'
+    base_quantity: 0.12
+    base_unit: kg
+    notes: Yellow Nectarines approx 120g each; base 0.12 kg
+    name: Yellow Nectarines
+    brand: Coles
+    size_text: approx. 120g
+    pack_quantity: 120
+    pack_unit: g
+    product_url: https://www.coles.com.au/product/coles-yellow-nectarines-approx.-120g-409808
+    category_path: Fruit & Vegetables > Fruit > Peaches & Nectarines

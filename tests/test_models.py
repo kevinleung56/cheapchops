@@ -6,15 +6,15 @@ from decimal import Decimal
 from sqlalchemy import select
 
 from cheapchop.models import (
-    CanonicalItem,
     CurrentPrice,
     IngestionRun,
     Location,
     PriceObservation,
+    ProductGroup,
+    ProductGroupMembership,
     RawDocument,
     Retailer,
     RetailerSku,
-    SkuMatch,
     SourceHealth,
 )
 
@@ -29,12 +29,13 @@ def _seed_minimal(session):
         state="NSW",
         is_default=True,
     )
-    item = CanonicalItem(
+    item = ProductGroup(
         slug="mangoes",
         name="Mangoes",
         category="produce",
         default_unit="each",
         search_terms=["mango", "kensington pride"],
+        source="curated",
     )
     session.add_all([loc, item])
     session.flush()
@@ -51,12 +52,13 @@ def _seed_minimal(session):
     session.add(sku)
     session.flush()
 
-    match = SkuMatch(
-        canonical_item_id=item.id,
+    match = ProductGroupMembership(
+        group_id=item.id,
         retailer_sku_id=sku.id,
         base_quantity=Decimal("1"),
         base_unit="each",
-        match_source="manual",
+        confidence=Decimal("1.0"),
+        source="curated",
     )
     run = IngestionRun(
         source_id="manual",
@@ -155,12 +157,11 @@ def test_catalogue_roundtrip_and_composite_source_health(session):
     assert [(h.source_id, h.retailer_id) for h in health_rows] == [("manual", "coles")]
 
 
-def test_sku_match_can_be_suspended(session):
+def test_membership_can_be_deactivated(session):
     ids = _seed_minimal(session)
-    match = session.scalars(select(SkuMatch)).one()
+    match = session.scalars(select(ProductGroupMembership)).one()
     match.active = False
-    match.suspended_reason = "pack_size_changed"
     session.commit()
-    refreshed = session.scalars(select(SkuMatch)).one()
+    refreshed = session.scalars(select(ProductGroupMembership)).one()
     assert refreshed.active is False
-    assert refreshed.suspended_reason == "pack_size_changed"
+    assert refreshed.source == "curated"

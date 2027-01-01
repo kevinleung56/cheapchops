@@ -42,7 +42,7 @@ def test_pwa_shell_is_served_at_root_without_shadowing_api(session_factory, tmp_
 
         # The static mount is last, so API, docs and health keep precedence.
         assert test_client.get("/health").json() == {"status": "ok"}
-        assert test_client.get("/v1/items").status_code == 200
+        assert test_client.get("/v1/groups").status_code == 200
         assert test_client.get("/docs").status_code == 200
 
 
@@ -1087,7 +1087,7 @@ def test_token_auth_and_cors_for_separately_hosted_pwa(session_factory, tmp_path
         assert test_client.get("/health").status_code == 200
 
         preflight = test_client.options(
-            "/v1/items",
+            "/v1/groups",
             headers={
                 "Origin": origin,
                 "Access-Control-Request-Method": "GET",
@@ -1098,13 +1098,13 @@ def test_token_auth_and_cors_for_separately_hosted_pwa(session_factory, tmp_path
         assert preflight.headers["access-control-allow-origin"] == origin
         assert "GET" in preflight.headers["access-control-allow-methods"]
 
-        denied = test_client.get("/v1/items", headers={"Origin": origin})
+        denied = test_client.get("/v1/groups", headers={"Origin": origin})
         assert denied.status_code == 401
         assert denied.json()["error"]["code"] == "unauthorized"
         assert denied.headers["access-control-allow-origin"] == origin
 
         allowed = test_client.get(
-            "/v1/items",
+            "/v1/groups",
             headers={"Origin": origin, "Authorization": "Bearer secret-token"},
         )
         assert allowed.status_code == 200
@@ -1112,7 +1112,7 @@ def test_token_auth_and_cors_for_separately_hosted_pwa(session_factory, tmp_path
         assert "x-cheapchop-cache" in allowed.headers.get("access-control-expose-headers", "").lower()
 
         wrong_origin = test_client.get(
-            "/v1/items",
+            "/v1/groups",
             headers={"Origin": "https://evil.example.test", "Authorization": "Bearer secret-token"},
         )
         assert wrong_origin.status_code == 200

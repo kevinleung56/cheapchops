@@ -36,9 +36,10 @@ def test_cli_db_upgrade_from_other_cwd_and_migration_indexes(monkeypatch, tmp_pa
                     "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
                 )
             }
+            assert "canonical_items" not in tables
+            assert "sku_matches" not in tables
             assert {
                 "retailer_skus",
-                "sku_matches",
                 "price_observations",
                 "current_prices",
                 "source_health",

@@ -9,19 +9,18 @@ from sqlalchemy import func, select
 from pydantic import ValidationError
 
 from cheapchop.adapters.manual import ManualAdapter
-from cheapchop.catalogue.queries import get_item_prices
 from cheapchop.catalogue.seed import load_seed
 from cheapchop.ingestion.runner import IngestionService
 from cheapchop.ingestion.schemas import SourceOffer
 from cheapchop.models import (
-    CanonicalItem,
     CurrentPrice,
     IngestionRun,
     Location,
     PriceObservation,
+    ProductGroup,
+    ProductGroupMembership,
     RawDocument,
     RetailerSku,
-    SkuMatch,
     SourceHealth,
 )
 from cheapchop.settings import Settings
@@ -29,7 +28,7 @@ from cheapchop.timeutil import default_promotion_end, utcnow
 
 from .fakes import FakeAdapter, coles_offer, make_http_client
 
-SEED = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+SEED = Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
 
 
 def make_settings(tmp_path):
@@ -39,6 +38,48 @@ def make_settings(tmp_path):
         fetch_max_retries=0,
         config_dir=tmp_path / "config",
     )
+
+
+
+def add_membership(session, sku, slug="mangoes", unit="each", base_quantity=Decimal("1")):
+    group = session.scalars(select(ProductGroup).where(ProductGroup.slug == slug)).first()
+    if group is None:
+        group = ProductGroup(
+            slug=slug,
+            name=slug.replace("-", " ").title(),
+            category="pantry",
+            default_unit=unit,
+            search_terms=[slug],
+            source="curated",
+        )
+        session.add(group)
+        session.flush()
+    membership = session.scalars(
+        select(ProductGroupMembership).where(
+            ProductGroupMembership.group_id == group.id,
+            ProductGroupMembership.retailer_sku_id == sku.id,
+        )
+    ).first()
+    if membership is None:
+        membership = ProductGroupMembership(
+            group_id=group.id,
+            retailer_sku_id=sku.id,
+            base_quantity=base_quantity,
+            base_unit=unit,
+            confidence=Decimal("1.0"),
+            source="curated",
+            active=True,
+        )
+        session.add(membership)
+    else:
+        membership.active = True
+        membership.source = "curated"
+        membership.confidence = Decimal("1.0")
+        membership.base_quantity = base_quantity
+        membership.base_unit = unit
+    group.source = "curated"
+    session.flush()
+    return membership
 
 
 def seed_db(session_factory):
@@ -209,7 +250,7 @@ def test_promotion_without_end_date_gets_tuesday_default(session_factory, tmp_pa
     assert default_promotion_end(datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)) == date(2026, 12, 22)
 
 
-def test_pack_size_change_suspends_mapping(session_factory, tmp_path):
+def test_pack_size_change_updates_sku_metadata(session_factory, tmp_path):
     seed_db(session_factory)
     adapter = FakeAdapter(payloads={"specials": [coles_offer(750)]})
     service = IngestionService(
@@ -220,17 +261,7 @@ def test_pack_size_change_suspends_mapping(session_factory, tmp_path):
 
     with session_factory() as session:
         sku = session.scalars(select(RetailerSku)).one()
-        item = session.scalars(select(CanonicalItem).where(CanonicalItem.slug == "mangoes")).one()
-        session.add(
-            SkuMatch(
-                canonical_item_id=item.id,
-                retailer_sku_id=sku.id,
-                base_quantity=Decimal("1"),
-                base_unit="each",
-                match_source="manual",
-                active=True,
-            )
-        )
+        add_membership(session, sku)
         session.commit()
 
     adapter.payloads = {
@@ -246,14 +277,12 @@ def test_pack_size_change_suspends_mapping(session_factory, tmp_path):
     second = service.run_source("fake")
     assert second.status == "succeeded"
     with session_factory() as session:
-        match = session.scalars(select(SkuMatch)).one()
-        assert match.active is False
-        assert match.suspended_reason == "pack_size_changed"
         sku = session.scalars(select(RetailerSku)).one()
         assert sku.pack_quantity == Decimal("2")
-        prices = get_item_prices(session, "mangoes")
-        assert prices is not None
-        assert prices.offers == []
+        membership = session.scalars(select(ProductGroupMembership)).one()
+        assert membership.active is True
+        current = session.scalars(select(CurrentPrice)).one()
+        assert current.current_price_cents == 1400
 
 
 def test_mapped_sku_refreshes_via_product_page_even_when_missing_from_discovery(session_factory, tmp_path):
@@ -271,21 +300,11 @@ def test_mapped_sku_refreshes_via_product_page_even_when_missing_from_discovery(
 
     with session_factory() as session:
         sku = session.scalars(select(RetailerSku)).one()
-        item = session.scalars(select(CanonicalItem).where(CanonicalItem.slug == "mangoes")).one()
         sku.product_url = "https://example.test/product/409499"
         current = session.scalars(select(CurrentPrice)).one()
         old_checked = utcnow() - timedelta(hours=40)
         current.last_checked_at = old_checked
-        session.add(
-            SkuMatch(
-                canonical_item_id=item.id,
-                retailer_sku_id=sku.id,
-                base_quantity=Decimal("1"),
-                base_unit="each",
-                match_source="manual",
-                active=True,
-            )
-        )
+        add_membership(session, sku)
         session.commit()
 
     adapter.requests = []  # no discovery/listing requests on this run
@@ -351,9 +370,7 @@ entries:
         assert current.observed_at == datetime(2026, 12, 26, tzinfo=timezone.utc)
 
 
-def test_pack_size_loss_suspends_mapping_instead_of_keeping_stale_conversion(
-    session_factory, tmp_path
-):
+def test_pack_size_loss_keeps_existing_pack_and_membership(session_factory, tmp_path):
     seed_db(session_factory)
     adapter = FakeAdapter(payloads={"specials": [coles_offer(750)]})
     service = IngestionService(
@@ -363,17 +380,7 @@ def test_pack_size_loss_suspends_mapping_instead_of_keeping_stale_conversion(
     assert service.run_source("fake").status == "succeeded"
     with session_factory() as session:
         sku = session.scalars(select(RetailerSku)).one()
-        item = session.scalars(select(CanonicalItem).where(CanonicalItem.slug == "mangoes")).one()
-        session.add(
-            SkuMatch(
-                canonical_item_id=item.id,
-                retailer_sku_id=sku.id,
-                base_quantity=Decimal("1"),
-                base_unit="each",
-                match_source="manual",
-                active=True,
-            )
-        )
+        add_membership(session, sku)
         session.commit()
 
     adapter.payloads = {
@@ -384,15 +391,12 @@ def test_pack_size_loss_suspends_mapping_instead_of_keeping_stale_conversion(
     report = service.run_source("fake")
     assert report.status == "succeeded"
     with session_factory() as session:
-        match = session.scalars(select(SkuMatch)).one()
-        assert match.active is False
-        assert match.suspended_reason == "pack_size_changed"
         sku = session.scalars(select(RetailerSku)).one()
-        # Old pack metadata is retained for review, but the match is suspended.
+        # Old pack metadata is retained when the incoming offer has no usable pack.
         assert sku.pack_quantity == Decimal("1")
         assert sku.pack_unit == "each"
-        prices = get_item_prices(session, "mangoes")
-        assert prices is not None and prices.offers == []
+        membership = session.scalars(select(ProductGroupMembership)).one()
+        assert membership.active is True
 
 
 def test_source_offer_requires_pack_quantity_and_unit_together():
@@ -525,9 +529,6 @@ entries:
 def test_run_counts_catalogue_tracked_and_manual_offers(session_factory, tmp_path):
     seed_db(session_factory)
     with session_factory() as session:
-        item = session.scalars(
-            select(CanonicalItem).where(CanonicalItem.slug == "mangoes")
-        ).one()
         sku = RetailerSku(
             retailer_id="coles",
             external_sku="409499",
@@ -538,16 +539,7 @@ def test_run_counts_catalogue_tracked_and_manual_offers(session_factory, tmp_pat
         )
         session.add(sku)
         session.flush()
-        session.add(
-            SkuMatch(
-                canonical_item_id=item.id,
-                retailer_sku_id=sku.id,
-                base_quantity=Decimal("1"),
-                base_unit="each",
-                match_source="manual",
-                active=True,
-            )
-        )
+        add_membership(session, sku)
         session.commit()
 
     adapter = FakeAdapter(

@@ -12,14 +12,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from cheapchop.ingestion.runner import IngestionService, RunReport
 from cheapchop.ingestion.schemas import FetchRequest
 from cheapchop.models import (
-    CanonicalItem,
     CatalogSweep,
     CatalogSweepPage,
     CurrentPrice,
     Location,
+    ProductGroup,
+    ProductGroupMembership,
     RawDocument,
     RetailerSku,
-    SkuMatch,
     SourceSchedule,
 )
 from cheapchop.timeutil import ensure_aware, utcnow
@@ -187,8 +187,11 @@ def _mapped_last_checked(session: Session, retailer_id: str | None) -> dict[str,
         return {}
     rows = session.execute(
         select(RetailerSku.external_sku, func.max(CurrentPrice.last_checked_at))
-        .join(SkuMatch, SkuMatch.retailer_sku_id == RetailerSku.id)
-        .join(CanonicalItem, CanonicalItem.id == SkuMatch.canonical_item_id)
+        .join(
+            ProductGroupMembership,
+            ProductGroupMembership.retailer_sku_id == RetailerSku.id,
+        )
+        .join(ProductGroup, ProductGroup.id == ProductGroupMembership.group_id)
         .join(
             Location,
             and_(
@@ -206,8 +209,9 @@ def _mapped_last_checked(session: Session, retailer_id: str | None) -> dict[str,
         .where(
             RetailerSku.retailer_id == retailer_id,
             RetailerSku.active.is_(True),
-            SkuMatch.active.is_(True),
-            CanonicalItem.active.is_(True),
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.source.in_(("curated", "manual")),
+            ProductGroup.active.is_(True),
         )
         .group_by(RetailerSku.external_sku)
     ).all()

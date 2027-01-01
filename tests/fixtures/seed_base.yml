@@ -1,0 +1,17 @@
+retailers:
+- id: coles
+  name: Coles
+- id: aldi
+  name: ALDI
+- id: woolworths
+  name: Woolworths
+- id: iga
+  name: IGA
+locations:
+- retailer: iga
+  external_id: locali-george-st
+  name: Locali by Romeo's IGA — 388 George St, Sydney
+  suburb: Sydney
+  state: NSW
+  postcode: '2000'
+  is_default: true

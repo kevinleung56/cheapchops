@@ -6,18 +6,15 @@ from pathlib import Path
 
 from sqlalchemy import func, select
 
-from cheapchop.catalogue.matching import upsert_match
 from cheapchop.catalogue.seed import load_seed
 from cheapchop.ingestion.runner import IngestionService
 from cheapchop.models import (
-    CanonicalItem,
     CurrentPrice,
     IngestionRun,
     Location,
     PriceObservation,
     RawDocument,
     RetailerSku,
-    SkuMatch,
     SourceHealth,
 )
 from cheapchop.settings import Settings
@@ -25,7 +22,7 @@ from cheapchop.timeutil import ensure_aware
 
 from .fakes import FakeAdapter, coles_offer, make_http_client
 
-SEED = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+SEED = Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
 
 
 def make_service(session_factory, tmp_path, adapter):
@@ -178,22 +175,11 @@ def test_replay_of_noop_run_adds_no_observations(session_factory, tmp_path):
         assert current.current_price_cents == 750
 
 
-def test_replay_of_older_raw_cannot_clobber_newer_metadata_or_suspend_confirmed_match(
-    session_factory, tmp_path
-):
+def test_replay_of_older_raw_cannot_clobber_newer_metadata(session_factory, tmp_path):
     adapter = FakeAdapter(payloads={"specials": [coles_offer(750)]})
     service = make_service(session_factory, tmp_path, adapter)
     first = service.run_source("fake")
     assert first.run_id is not None
-    with session_factory() as session:
-        upsert_match(
-            session,
-            item_slug="mangoes",
-            retailer_id="coles",
-            external_sku="409499",
-            base_quantity=1,
-            base_unit="each",
-        )
 
     time.sleep(0.02)
     adapter.payloads = {
@@ -208,19 +194,6 @@ def test_replay_of_older_raw_cannot_clobber_newer_metadata_or_suspend_confirmed_
     }
     second = service.run_source("fake")
     assert second.status == "succeeded"
-    # Pack change suspended the old mapping; operator confirms the 2-pack conversion.
-    with session_factory() as session:
-        suspended = session.scalars(select(SkuMatch)).one()
-        assert suspended.active is False
-        upsert_match(
-            session,
-            item_slug="mangoes",
-            retailer_id="coles",
-            external_sku="409499",
-            base_quantity=2,
-            base_unit="each",
-            notes="confirmed 2-pack",
-        )
 
     # Replay the older run with its old 1-pack payload and a newer parser version.
     adapter.parser_version = 2
@@ -232,10 +205,6 @@ def test_replay_of_older_raw_cannot_clobber_newer_metadata_or_suspend_confirmed_
         assert sku.name == "Kensington Pride Mangoes 2 Pack"
         assert sku.size_text == "2 Each"
         assert sku.pack_quantity == 2
-        match = session.scalars(select(SkuMatch)).one()
-        assert match.active is True
-        assert match.base_quantity == 2
-        assert match.suspended_reason is None
         current = session.scalars(select(CurrentPrice)).one()
         assert current.current_price_cents == 1400
 

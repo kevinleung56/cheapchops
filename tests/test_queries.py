@@ -9,9 +9,7 @@ from sqlalchemy import select
 from cheapchop.catalogue.queries import (
     build_group_scope,
     catalogue_summary,
-    compare_items,
     get_group_prices,
-    get_item_prices,
     group_category_counts,
     list_groups_page,
     list_products,
@@ -22,18 +20,17 @@ from cheapchop.settings import Settings
 
 from .helpers import NOW, add_offer, ensure_group, link_group
 
-SEED = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+SEED = Path(__file__).resolve().parents[1] / "config" / "seed" / "curated_groups.yml"
 
 
-def test_seed_load_is_idempotent_and_creates_24_items(session):
+def test_seed_load_is_idempotent_and_creates_curated_groups(session):
     first = load_seed(session, SEED)
     second = load_seed(session, SEED)
-    assert first.items == 24
+    assert first.groups == 12
+    assert first.memberships == 15
     assert first.retailers == 4
     assert first.locations == 4
-    assert second.items == 24
-    assert second.retailers == 4
-    assert second.locations == 4
+    assert second == first
 
 
 def test_compare_ranks_by_unit_price_not_pack_price(session):
@@ -77,9 +74,8 @@ def test_compare_ranks_by_unit_price_not_pack_price(session):
         base_unit="kg",
         price_cents=160,
     )
-    results = compare_items(session, ["truss-tomatoes"], now=NOW, settings=Settings())
-    assert len(results) == 1
-    result = results[0]
+    result = get_group_prices(session, "truss-tomatoes", now=NOW, settings=Settings())
+    assert result is not None
     assert [o.retailer_id for o in result.offers] == ["aldi", "woolworths", "coles"]
     assert result.cheapest is not None
     assert result.cheapest.retailer_id == "aldi"
@@ -115,7 +111,9 @@ def test_compare_ignores_multibuy_and_uses_single_unit_price(session):
         base_unit="each",
         price_cents=260,
     )
-    offer = compare_items(session, ["mini-tortillas"], now=NOW, settings=Settings())[0].cheapest
+    result = get_group_prices(session, "mini-tortillas", now=NOW, settings=Settings())
+    assert result is not None
+    offer = result.cheapest
     assert offer is not None
     assert offer.retailer_id == "coles"
     assert offer.price_cents == 250
@@ -148,18 +146,14 @@ def test_stale_and_expired_offers_are_excluded_from_cheapest(session):
         base_unit="each",
         price_cents=250,
     )
-    result = compare_items(session, ["mangoes"], now=NOW, settings=Settings())[0]
+    result = get_group_prices(session, "mangoes", now=NOW, settings=Settings())
+    assert result is not None
     assert result.cheapest is not None
     assert result.cheapest.retailer_id == "aldi"
-    assert [o.retailer_id for o in result.offers] == ["aldi"]
-
-    with_stale = compare_items(
-        session, ["mangoes"], include_stale=True, now=NOW, settings=Settings()
-    )[0]
-    assert len(with_stale.offers) == 2
-    assert {o.freshness for o in with_stale.offers} == {"stale", "fresh"}
-    assert with_stale.cheapest is not None
-    assert with_stale.cheapest.retailer_id == "aldi"
+    assert {o.retailer_id: o.freshness for o in result.offers} == {
+        "aldi": "fresh",
+        "coles": "stale",
+    }
 
 
 def test_suspended_or_mismatched_matches_are_not_offered(session):
@@ -197,10 +191,9 @@ def test_suspended_or_mismatched_matches_are_not_offered(session):
         base_unit="kg",
         price_cents=50,
     )
-    offer_ids = {
-        o.retailer_id for o in get_item_prices(session, "mangoes", now=NOW, settings=Settings()).offers
-    }
-    assert offer_ids == {"coles"}
+    result = get_group_prices(session, "mangoes", now=NOW, settings=Settings())
+    assert result is not None
+    assert {o.retailer_id for o in result.offers} == {"coles"}
 
 
 def test_manual_valid_until_and_observed_at_drive_freshness(session):
@@ -229,7 +222,8 @@ def test_manual_valid_until_and_observed_at_drive_freshness(session):
         observed_at=NOW - timedelta(days=15),
         last_checked_at=NOW,  # even a newer import must not extend manual freshness
     )
-    result = compare_items(session, ["mangoes"], include_stale=True, now=NOW, settings=Settings())[0]
+    result = get_group_prices(session, "mangoes", now=NOW, settings=Settings())
+    assert result is not None
     assert result.cheapest is not None
     assert result.cheapest.retailer_id == "coles"
     assert {o.retailer_id: o.freshness for o in result.offers}["iga"] == "stale"

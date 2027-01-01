@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from cheapchop.catalogue.queries import GroupView, ItemView, OfferView
+    from cheapchop.catalogue.queries import GroupView, OfferView
 
 
 def _dt(value: datetime | None) -> str | None:
@@ -32,18 +32,6 @@ def _thumbnail_image_url(url: str | None) -> str | None:
     if "cdn.metcash.media/" in url or "res.cloudinary.com/projectmerlin/" in url:
         return _UPLOAD_1500_RE.sub("/upload/w_300,h_300,", url, count=1)
     return url
-
-
-def _item_json(item: ItemView) -> dict[str, Any]:
-    return {
-        "slug": item.slug,
-        "name": item.name,
-        "category": item.category,
-        "default_unit": item.default_unit,
-        "search_terms": item.search_terms,
-        "active": item.active,
-        "mapped_offer_count": item.mapped_offer_count,
-    }
 
 
 def _offer_json(offer: OfferView) -> dict[str, Any]:

@@ -28,7 +28,6 @@ from cheapchop.ingestion.adapters.base import (
 from cheapchop.ingestion.blob import LocalBlobStore, StoredBlob
 from cheapchop.ingestion.schemas import FetchRequest, SourceOffer
 from cheapchop.models import (
-    CanonicalItem,
     CatalogScope,
     CatalogSkuPresence,
     CatalogSweep,
@@ -37,16 +36,17 @@ from cheapchop.models import (
     IngestionRun,
     Location,
     PriceObservation,
+    ProductGroup,
     ProductGroupMembership,
     RawDocument,
     Retailer,
     RetailerSku,
-    SkuMatch,
     SourceHealth,
     new_uuid,
 )
 from cheapchop.settings import Settings
 from cheapchop.timeutil import ensure_aware, utcnow
+from cheapchop.units import normalize_gtin
 
 
 class OfferValidationError(Exception):
@@ -298,14 +298,18 @@ class IngestionService:
         if not adapter.retailer_id:
             return []
         rows = session.execute(
-            select(RetailerSku.external_sku, RetailerSku.product_url, CanonicalItem.slug)
-            .join(SkuMatch, SkuMatch.retailer_sku_id == RetailerSku.id)
-            .join(CanonicalItem, CanonicalItem.id == SkuMatch.canonical_item_id)
+            select(RetailerSku.external_sku, RetailerSku.product_url, ProductGroup.slug)
+            .join(
+                ProductGroupMembership,
+                ProductGroupMembership.retailer_sku_id == RetailerSku.id,
+            )
+            .join(ProductGroup, ProductGroup.id == ProductGroupMembership.group_id)
             .where(
                 RetailerSku.retailer_id == adapter.retailer_id,
                 RetailerSku.active.is_(True),
-                SkuMatch.active.is_(True),
-                CanonicalItem.active.is_(True),
+                ProductGroupMembership.active.is_(True),
+                ProductGroupMembership.source.in_(("curated", "manual")),
+                ProductGroup.active.is_(True),
             )
             .distinct()
         ).all()
@@ -503,7 +507,7 @@ class IngestionService:
             pack_changed = True
             pack_warning = (
                 f"{offer.retailer_id}/{offer.external_sku}: pack size missing/unparseable; "
-                "existing pack kept for review and mapping suspended"
+                "existing pack kept for review"
             )
         elif (
             existing_known_pack
@@ -517,7 +521,7 @@ class IngestionService:
             pack_warning = (
                 f"{offer.retailer_id}/{offer.external_sku}: pack size changed "
                 f"{existing.pack_quantity}{existing.pack_unit} -> "
-                f"{incoming_pack_q}{offer.pack_unit}; mapping suspended"
+                f"{incoming_pack_q}{offer.pack_unit}"
             )
 
         if existing is not None:
@@ -559,7 +563,7 @@ class IngestionService:
         if offer.product_url is not None:
             sku.product_url = offer.product_url
         if offer.gtin is not None:
-            sku.gtin = offer.gtin
+            sku.gtin = normalize_gtin(offer.gtin) or offer.gtin
         attrs.update(offer.attributes or {})
         attrs["last_request_key"] = prepared.request_key
         attrs["last_request_kind"] = prepared.request_kind
@@ -578,19 +582,7 @@ class IngestionService:
         if ctx is None:
             session.flush()
 
-        suspended = 0
-        if pack_changed:
-            matches = session.scalars(
-                select(SkuMatch).where(
-                    SkuMatch.retailer_sku_id == sku.id, SkuMatch.active.is_(True)
-                )
-            ).all()
-            for match in matches:
-                match.active = False
-                match.suspended_reason = "pack_size_changed"
-                match.suspended_at = now
-                suspended += 1
-        return sku, suspended, pack_warning
+        return sku, 0, pack_warning
 
     @staticmethod
     def _current_matches(
@@ -992,15 +984,6 @@ class IngestionService:
             )
         ).all():
             membership.active = False
-        for match in session.scalars(
-            select(SkuMatch).where(
-                SkuMatch.retailer_sku_id == sku.id,
-                SkuMatch.active.is_(True),
-            )
-        ).all():
-            match.active = False
-            match.suspended_reason = "product_withdrawn"
-            match.suspended_at = now
         return sku.id
 
     def _record_catalog_success(
@@ -1268,9 +1251,12 @@ class IngestionService:
             persisted = 0
             obs_added = 0
             tier_counts = {"catalogue": 0, "tracked": 0, "manual": 0}
-            mapped_sku_ids = set(
+            tracked_sku_ids = set(
                 session.scalars(
-                    select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
+                    select(ProductGroupMembership.retailer_sku_id).where(
+                        ProductGroupMembership.active.is_(True),
+                        ProductGroupMembership.source.in_(("curated", "manual")),
+                    )
                 ).all()
             )
             warnings: list[str] = []
@@ -1295,7 +1281,7 @@ class IngestionService:
                 persisted += 1
                 tier = _offer_tier(
                     source_type=adapter.source_type,
-                    tracked=_sku.id in mapped_sku_ids,
+                    tracked=_sku.id in tracked_sku_ids,
                 )
                 tier_counts[tier] += 1
                 touched_retailers.add(item.offer.retailer_id)
@@ -1604,9 +1590,12 @@ class IngestionService:
             superseded = 0
             persisted = 0
             tier_counts = {"catalogue": 0, "tracked": 0, "manual": 0}
-            mapped_sku_ids = set(
+            tracked_sku_ids = set(
                 session.scalars(
-                    select(SkuMatch.retailer_sku_id).where(SkuMatch.active.is_(True))
+                    select(ProductGroupMembership.retailer_sku_id).where(
+                        ProductGroupMembership.active.is_(True),
+                        ProductGroupMembership.source.in_(("curated", "manual")),
+                    )
                 ).all()
             )
             warnings: list[str] = []
@@ -1686,7 +1675,7 @@ class IngestionService:
                 persisted += 1
                 tier = _offer_tier(
                     source_type=adapter.source_type,
-                    tracked=sku.id in mapped_sku_ids,
+                    tracked=sku.id in tracked_sku_ids,
                 )
                 tier_counts[tier] += 1
 

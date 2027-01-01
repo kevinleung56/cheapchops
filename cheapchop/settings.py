@@ -44,7 +44,7 @@ class Settings(BaseSettings):
 
     @property
     def seed_path(self) -> Path:
-        return self.config_dir / "seed" / "canonical_items.yml"
+        return self.config_dir / "seed" / "curated_groups.yml"
 
     @property
     def sources_path(self) -> Path:
@@ -53,10 +53,6 @@ class Settings(BaseSettings):
     @property
     def manual_prices_path(self) -> Path:
         return self.config_dir / "manual_prices.yml"
-
-    @property
-    def mappings_path(self) -> Path:
-        return self.config_dir / "mappings.yml"
 
     @property
     def recipes_seed_path(self) -> Path:

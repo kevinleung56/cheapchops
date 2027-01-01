@@ -271,7 +271,7 @@ def test_search_is_optional_and_categories_default_empty():
 
 
 def test_aldi_run_end_to_end_with_mock_transport(session_factory, tmp_path):
-    seed_path = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+    seed_path = Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
     with session_factory() as session:
         load_seed(session, seed_path)
     category = (FIXTURES / "category.html").read_text()
@@ -376,7 +376,7 @@ def test_aldi_follow_links_disabled_by_default():
 
 
 def test_aldi_run_fetches_discovered_page_and_subcategory(session_factory, tmp_path):
-    seed_path = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+    seed_path = Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
     with session_factory() as session:
         load_seed(session, seed_path)
     root_page = (FIXTURES / "category.html").read_text().replace(

@@ -25,8 +25,10 @@ def cli_env(monkeypatch, tmp_path):
 def test_help_lists_core_commands(cli_env):
     result = cli_env.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for word in ("db", "seed", "ingest", "match", "mappings", "prices", "sources", "serve"):
+    for word in ("db", "seed", "ingest", "groups", "products", "skus", "sources", "serve"):
         assert word in result.output
+    for removed in ("match", "mappings", "prices"):
+        assert f" {removed} " not in f" {result.output} "
     ingest_help = cli_env.invoke(app, ["ingest", "--help"])
     assert ingest_help.exit_code == 0
     assert "tick" in ingest_help.output and "run" in ingest_help.output
@@ -93,137 +95,14 @@ def test_ingest_tick_skips_when_schedule_not_due(cli_env, session):
     assert bad.exit_code == 2
 
 
-def test_mappings_export_and_import_cli(cli_env, session, session_factory, tmp_path):
-    assert cli_env.invoke(app, ["seed", "load"]).exit_code == 0
-    add_offer(
-        session,
-        retailer_id="aldi",
-        external_sku="000000000000380117",
-        name="Kensington Pride Mango Each",
-        item_slug=None,
-        price_cents=199,
-        pack_quantity=1,
-        pack_unit="each",
-        size_text="1 Each",
-        product_url="https://www.aldi.com.au/product/kensington-pride-mango-each-000000000000380117",
-    )
-    added = cli_env.invoke(
-        app,
-        [
-            "match",
-            "add",
-            "--item",
-            "mangoes",
-            "--retailer",
-            "aldi",
-            "--sku",
-            "000000000000380117",
-            "--base-quantity",
-            "1",
-            "--base-unit",
-            "each",
-            "--notes",
-            "one mango",
-        ],
-    )
-    assert added.exit_code == 0, added.output
-
-    output = tmp_path / "mappings.yml"
-    exported = cli_env.invoke(app, ["mappings", "export", "--output", str(output)])
-    assert exported.exit_code == 0, exported.output
-    assert "Exported 1 active mappings" in exported.output
-    assert "000000000000380117" in output.read_text()
-
-    imported = cli_env.invoke(
-        app, ["mappings", "import", str(output), "--json"]
-    )
-    assert imported.exit_code == 0, imported.output
-    payload = json.loads(imported.output)
-    assert payload["total"] == 1
-    assert payload["created"] == 0
-    assert payload["updated"] == 1
-
-    missing = cli_env.invoke(app, ["mappings", "import", str(tmp_path / "nope.yml")])
-    assert missing.exit_code == 1
-    assert "not found" in missing.output
-
-
 def test_seed_load_and_sources_status(cli_env, session):
     result = cli_env.invoke(app, ["seed", "load"])
     assert result.exit_code == 0, result.output
-    assert "Seeded 24 items" in result.output
+    assert "Seeded 12 curated groups (15 memberships)" in result.output
 
     result = cli_env.invoke(app, ["sources", "status", "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == []
-
-
-def test_match_add_list_and_prices_show(cli_env, session_factory):
-    assert cli_env.invoke(app, ["seed", "load"]).exit_code == 0
-    with session_factory() as session:
-        add_offer(
-            session,
-            retailer_id="coles",
-            external_sku="409499",
-            name="Kensington Pride Mangoes Medium",
-            item_slug=None,
-            price_cents=250,
-            pack_quantity=1,
-            pack_unit="each",
-            product_url="https://www.coles.com.au/product/mangoes-409499",
-        )
-
-    added = cli_env.invoke(
-        app,
-        [
-            "match",
-            "add",
-            "--item",
-            "mangoes",
-            "--retailer",
-            "coles",
-            "--sku",
-            "409499",
-            "--base-quantity",
-            "1",
-            "--base-unit",
-            "each",
-        ],
-    )
-    assert added.exit_code == 0, added.output
-    assert "Match saved" in added.output
-
-    listed = cli_env.invoke(app, ["match", "list", "--item", "mangoes"])
-    assert listed.exit_code == 0, listed.output
-    assert "coles/409499" in listed.output
-
-    shown = cli_env.invoke(app, ["prices", "show", "mangoes"])
-    assert shown.exit_code == 0, shown.output
-    assert "$2.50" in shown.output
-    assert "Coles" in shown.output
-
-    bad_unit = cli_env.invoke(
-        app,
-        [
-            "match",
-            "add",
-            "--item",
-            "mangoes",
-            "--retailer",
-            "coles",
-            "--sku",
-            "409499",
-            "--base-quantity",
-            "1",
-            "--base-unit",
-            "kg",
-        ],
-    )
-    assert bad_unit.exit_code != 0
-    assert "base unit" in bad_unit.output
-
-    missing = cli_env.invoke(app, ["prices", "show", "not-a-thing"])
-    assert missing.exit_code != 0
 
 
 def test_groups_rebuild_list_and_show_cli(cli_env, session):

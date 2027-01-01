@@ -17,7 +17,7 @@ from cheapchop.models import Location, RetailerSku, SourceHealth
 from cheapchop.settings import Settings
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "igashop"
-SEED = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+SEED = Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
 BASE = "https://www.igashop.com.au"
 SHOPPING_MODE = "11111111-1111-1111-1111-111111111111"
 NOW = datetime(2026, 12, 26, 4, 0, tzinfo=timezone.utc)

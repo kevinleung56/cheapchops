@@ -24,7 +24,7 @@ from cheapchop.models import (
 from cheapchop.settings import Settings
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "coles"
-SEED = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+SEED = Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
 BASE = "https://www.coles.com.au"
 NOW = datetime(2026, 12, 26, 4, 0, tzinfo=timezone.utc)
 

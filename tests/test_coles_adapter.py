@@ -114,7 +114,7 @@ def test_coles_parser_raises_blocked_for_imperva_check_page():
 
 
 def test_blocked_coles_run_is_reported_failed(session_factory, tmp_path):
-    seed_path = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+    seed_path = Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
     with session_factory() as session:
         load_seed(session, seed_path)
     challenge = (FIXTURES / "challenge.html").read_text()
@@ -189,7 +189,7 @@ def test_search_is_optional():
 
 
 def test_coles_run_end_to_end_with_mock_transport(session_factory, tmp_path):
-    seed_path = Path(__file__).resolve().parents[1] / "config" / "seed" / "canonical_items.yml"
+    seed_path = Path(__file__).resolve().parent / "fixtures" / "seed_base.yml"
     with session_factory() as session:
         load_seed(session, seed_path)
 

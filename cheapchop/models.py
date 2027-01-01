@@ -67,33 +67,6 @@ class Location(Base):
     )
 
 
-class CanonicalItem(Base):
-    __tablename__ = "canonical_items"
-
-    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
-    slug: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
-    name: Mapped[str] = mapped_column(String(160), nullable=False)
-    category: Mapped[str] = mapped_column(String(32), nullable=False)
-    default_unit: Mapped[str] = mapped_column(String(16), nullable=False)
-    gpc_code: Mapped[str | None] = mapped_column(String(16))
-    gtin: Mapped[str | None] = mapped_column(String(32))
-    search_terms: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
-    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    notes: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utcnow
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
-    )
-
-    __table_args__ = (
-        CheckConstraint(
-            "default_unit IN ('kg', 'L', 'each')", name="ck_canonical_default_unit"
-        ),
-    )
-
-
 class RetailerSku(Base):
     __tablename__ = "retailer_skus"
     __table_args__ = (
@@ -165,39 +138,6 @@ class RetailerSku(Base):
     @property
     def public_id(self) -> str:
         return f"{self.retailer_id}_{self.external_sku}"
-
-
-class SkuMatch(Base):
-    __tablename__ = "sku_matches"
-    __table_args__ = (
-        UniqueConstraint(
-            "canonical_item_id", "retailer_sku_id", name="uq_match_item_sku"
-        ),
-        CheckConstraint("base_quantity > 0", name="ck_match_base_quantity_positive"),
-        CheckConstraint("base_unit IN ('kg', 'L', 'each')", name="ck_match_base_unit"),
-    )
-
-    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
-    canonical_item_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("canonical_items.id"), nullable=False, index=True
-    )
-    retailer_sku_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("retailer_skus.id"), nullable=False, index=True
-    )
-    base_quantity: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False)
-    base_unit: Mapped[str] = mapped_column(String(16), nullable=False)
-    match_source: Mapped[str] = mapped_column(String(16), nullable=False, default="manual")
-    confidence: Mapped[Decimal | None] = mapped_column(Numeric(5, 4))
-    notes: Mapped[str | None] = mapped_column(Text)
-    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    suspended_reason: Mapped[str | None] = mapped_column(String(80))
-    suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utcnow
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
-    )
 
 
 class CatalogScope(Base):

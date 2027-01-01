@@ -158,22 +158,11 @@ def test_health(client):
     assert client.get("/health").json() == {"status": "ok"}
 
 
-def test_items_lists_seeded_items(seeded_client):
-    response = seeded_client.get("/v1/items")
+def test_group_prices_returns_units_freshness_and_provenance(seeded_client):
+    response = seeded_client.get("/v1/groups/truss-tomatoes/prices")
     assert response.status_code == 200
     body = response.json()
-    assert body["count"] == 2
-    items = {item["slug"]: item for item in body["items"]}
-    assert set(items) == {"truss-tomatoes", "mangoes"}
-    assert items["truss-tomatoes"]["mapped_offer_count"] == 3
-    assert items["mangoes"]["mapped_offer_count"] == 1
-
-
-def test_item_prices_returns_units_freshness_and_provenance(seeded_client):
-    response = seeded_client.get("/v1/items/truss-tomatoes/prices")
-    assert response.status_code == 200
-    body = response.json()
-    assert body["item"]["slug"] == "truss-tomatoes"
+    assert body["group"]["slug"] == "truss-tomatoes"
     offers = {o["retailer_id"]: o for o in body["offers"]}
     assert offers["coles"]["price_cents"] == 390
     assert offers["coles"]["unit_price_cents"] == 780.0
@@ -186,33 +175,6 @@ def test_item_prices_returns_units_freshness_and_provenance(seeded_client):
     assert offers["woolworths"]["is_stale"] is True
     assert "raw_document_id" in offers["coles"]
     assert offers["coles"]["currency"] == "AUD"
-
-
-def test_compare_uses_unit_price_and_excludes_stale_by_default(seeded_client):
-    response = seeded_client.get("/v1/compare", params={"items": "truss-tomatoes"})
-    assert response.status_code == 200
-    result = response.json()["comparisons"][0]
-    assert [o["retailer_id"] for o in result["offers"]] == ["aldi", "coles"]
-    assert result["cheapest"]["retailer_id"] == "aldi"
-    assert result["cheapest"]["unit_price_cents"] == 450.0
-
-    with_stale = seeded_client.get(
-        "/v1/compare", params={"items": "truss-tomatoes", "include_stale": "true"}
-    )
-    assert with_stale.status_code == 200
-    result2 = with_stale.json()["comparisons"][0]
-    assert len(result2["offers"]) == 3
-    assert {o["retailer_id"]: o["freshness"] for o in result2["offers"]}["woolworths"] == "stale"
-    assert result2["cheapest"]["retailer_id"] == "aldi"
-
-
-def test_compare_works_for_manual_offer(seeded_client):
-    response = seeded_client.get("/v1/compare", params={"items": "mangoes"})
-    assert response.status_code == 200
-    result = response.json()["comparisons"][0]
-    assert result["cheapest"]["retailer_id"] == "iga"
-    assert result["cheapest"]["offer_kind"] == "regular"
-    assert result["cheapest"]["source_type"] == "manual"
 
 
 def test_product_by_public_id(seeded_client):
@@ -269,19 +231,19 @@ def test_api_requires_bearer_token_when_configured(session_factory, tmp_path):
     app = create_app(settings=settings, session_factory=session_factory)
     with TestClient(app) as protected:
         assert protected.get("/health").status_code == 200
-        missing = protected.get("/v1/items")
+        missing = protected.get("/v1/groups")
         assert missing.status_code == 401
         assert missing.json()["error"]["code"] == "unauthorized"
-        wrong = protected.get("/v1/items", headers={"Authorization": "Bearer nope"})
+        wrong = protected.get("/v1/groups", headers={"Authorization": "Bearer nope"})
         assert wrong.status_code == 401
         ok = protected.get(
-            "/v1/items", headers={"Authorization": "Bearer top-secret-token"}
+            "/v1/groups", headers={"Authorization": "Bearer top-secret-token"}
         )
         assert ok.status_code == 200
 
 
 def test_unknown_item_and_product_return_error_envelope(seeded_client):
-    r1 = seeded_client.get("/v1/items/not-a-thing/prices")
+    r1 = seeded_client.get("/v1/groups/not-a-thing/prices")
     assert r1.status_code == 404
     assert r1.json()["error"]["code"] == "not_found"
     r2 = seeded_client.get("/v1/products/coles_missing")
@@ -398,10 +360,6 @@ def test_group_endpoint_separates_low_confidence_similar_products(seeded_client,
     assert prices["cheapest"] is None
     assert len(prices["similar"]) == 1
     assert prices["similar"][0]["confidence"] < 0.75
-
-    compared = seeded_client.get("/v1/compare", params={"items": "toothpaste"}).json()
-    assert compared["comparisons"][0]["offers"] == []
-    assert compared["comparisons"][0]["cheapest"] is None
 
     products = seeded_client.get("/v1/products", params={"q": "mystery"}).json()
     assert products["total"] == 1

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 _UNIT_BASE = {
     "g": (Decimal("0.001"), "kg"),
@@ -38,3 +40,11 @@ def base_measure(
     factor, base_unit = scale
     converted = (quantity * factor).quantize(Decimal("0.0001"))
     return converted, base_unit
+
+
+def normalize_gtin(value: Any) -> str | None:
+    """Return digits-only GTIN (8-14 digits) or None when malformed/absent."""
+    if value is None:
+        return None
+    digits = re.sub(r"\D", "", str(value))
+    return digits if 8 <= len(digits) <= 14 else None

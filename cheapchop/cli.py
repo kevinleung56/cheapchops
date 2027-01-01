@@ -25,17 +25,11 @@ from cheapchop.catalogue.grouping import (
     audit_groups,
     merge_groups,
     rebuild_groups,
+    review_grouping,
     unassign_sku_grouping,
 )
-from cheapchop.catalogue.mapping_io import (
-    MappingImportSummary,
-    import_mappings,
-    write_mappings,
-)
-from cheapchop.catalogue.matching import list_matches, upsert_match
 from cheapchop.catalogue.queries import (
     get_group_prices,
-    get_item_prices,
     list_groups,
     search_products,
 )
@@ -69,9 +63,9 @@ from cheapchop.maintenance import run_maintenance
 from cheapchop.ingestion.scheduler import IngestionScheduler, SchedulePolicy, TickResult
 from cheapchop.models import (
     IngestionRun,
+    ProductGroupMembership,
     RawDocument,
     RetailerSku,
-    SkuMatch,
     SourceHealth,
     SourceSchedule,
 )
@@ -86,9 +80,6 @@ ingest_app = typer.Typer(help="Run or replay ingestion")
 products_app = typer.Typer(help="Browse ingested retailer products")
 groups_app = typer.Typer(help="Inspect derived product groups")
 skus_app = typer.Typer(help="Inspect retailer SKUs")
-match_app = typer.Typer(help="Confirm canonical item mappings")
-mappings_app = typer.Typer(help="Import or export versioned confirmed mappings")
-prices_app = typer.Typer(help="Show price comparisons")
 runs_app = typer.Typer(help="Inspect ingestion runs")
 sources_app = typer.Typer(help="Inspect source health")
 maintenance_app = typer.Typer(help="Retention and storage maintenance")
@@ -100,9 +91,6 @@ for name, sub in [
     ("products", products_app),
     ("groups", groups_app),
     ("skus", skus_app),
-    ("match", match_app),
-    ("mappings", mappings_app),
-    ("prices", prices_app),
     ("runs", runs_app),
     ("sources", sources_app),
     ("maintenance", maintenance_app),
@@ -316,7 +304,7 @@ def db_upgrade() -> None:
 
 @seed_app.command("load")
 def seed_load(path: Path | None = typer.Option(None, "--path", help="Seed YAML path")) -> None:
-    """Upsert tracked canonical items, retailers and default catalogue locations."""
+    """Upsert curated groups, retailers and default catalogue locations."""
     settings = _settings()
     seed_path = path or settings.seed_path
     if not seed_path.exists():
@@ -326,8 +314,8 @@ def seed_load(path: Path | None = typer.Option(None, "--path", help="Seed YAML p
     with factory() as session:
         summary = load_seed(session, seed_path)
     typer.echo(
-        f"Seeded {summary.items} items, {summary.retailers} retailers, "
-        f"{summary.locations} catalogue locations."
+        f"Seeded {summary.groups} curated groups ({summary.memberships} memberships), "
+        f"{summary.retailers} retailers, {summary.locations} catalogue locations."
     )
 
 
@@ -960,6 +948,44 @@ def groups_audit(json_output: bool = typer.Option(False, "--json")) -> None:
         typer.echo(f"{key}: {value}")
 
 
+@groups_app.command("review")
+def groups_review(
+    limit: int = typer.Option(50, "--limit", min=1, max=500),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """List grouping correction candidates: low-confidence, multi-group and ungrouped SKUs."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    with factory() as session:
+        report = review_grouping(session, limit=limit)
+    if json_output:
+        _echo_json(report)
+        return
+    typer.echo(
+        f"Review candidates: {len(report['low_confidence'])} low-confidence, "
+        f"{len(report['multiple_groups'])} multi-group, "
+        f"{report['ungrouped_count']} ungrouped."
+    )
+    for item in report["low_confidence"]:
+        typer.echo(
+            f"  low-confidence  {item['public_id']} -> {item['group_slug']} "
+            f"({item['confidence']:.2f} {item['source']})  {item['name']}"
+        )
+    for item in report["multiple_groups"]:
+        typer.echo(
+            f"  multi-group     {item['public_id']} in {', '.join(item['groups'])}  {item['name']}"
+        )
+    if report["ungrouped_count"]:
+        typer.echo(f"  ungrouped sample ({min(len(report['ungrouped_sample']), limit)} shown):")
+        for item in report["ungrouped_sample"]:
+            typer.echo(f"    {item['public_id']}  {item['name']}")
+    typer.echo(
+        "Resolve with: cheapchop groups assign --sku <public_id> --group <slug> | "
+        "cheapchop groups unassign --sku <public_id> | "
+        "cheapchop groups merge --source <slug> --target <slug>"
+    )
+
+
 @groups_app.command("assign")
 def groups_assign(
     sku: str = typer.Option(..., "--sku", help="Product public id, e.g. aldi_000000000000380117"),
@@ -1164,10 +1190,10 @@ def skus_list(
             stmt = stmt.where(RetailerSku.retailer_id == retailer)
         if unmapped:
             stmt = stmt.where(
-                ~select(SkuMatch.id)
+                ~select(ProductGroupMembership.id)
                 .where(
-                    SkuMatch.retailer_sku_id == RetailerSku.id,
-                    SkuMatch.active.is_(True),
+                    ProductGroupMembership.retailer_sku_id == RetailerSku.id,
+                    ProductGroupMembership.active.is_(True),
                 )
                 .exists()
             )
@@ -1196,200 +1222,6 @@ def skus_list(
         typer.echo(
             f"{row['public_id']}  {row['name']}  [{row['size_text'] or 'size?'}]  "
             f"({row['last_request_key'] or 'unknown source'})"
-        )
-
-
-def _match_save(
-    item: str,
-    retailer: str,
-    sku: str,
-    base_quantity: Decimal,
-    base_unit: str,
-    notes: str | None,
-) -> None:
-    settings = _settings()
-    factory = _session_factory(settings)
-    with factory() as session:
-        try:
-            upsert_match(
-                session,
-                item_slug=item,
-                retailer_id=retailer,
-                external_sku=sku,
-                base_quantity=base_quantity,
-                base_unit=base_unit,
-                notes=notes,
-            )
-        except ValueError as exc:
-            typer.echo(f"Could not save match: {exc}", err=True)
-            raise typer.Exit(1) from exc
-    typer.echo(f"Match saved: {item} ← {retailer}/{sku} ({base_quantity} {base_unit})")
-
-
-@match_app.command("add")
-def match_add(
-    item: str = typer.Option(..., "--item", help="Canonical item slug"),
-    retailer: str = typer.Option(..., "--retailer"),
-    sku: str = typer.Option(..., "--sku", help="Retailer external SKU"),
-    base_quantity: Decimal = typer.Option(..., "--base-quantity"),
-    base_unit: str = typer.Option(..., "--base-unit", help="kg, L or each"),
-    notes: str | None = typer.Option(None, "--notes"),
-) -> None:
-    """Confirm a retailer SKU → canonical item mapping."""
-    _match_save(item, retailer, sku, base_quantity, base_unit, notes)
-
-
-@match_app.command("update")
-def match_update(
-    item: str = typer.Option(..., "--item"),
-    retailer: str = typer.Option(..., "--retailer"),
-    sku: str = typer.Option(..., "--sku"),
-    base_quantity: Decimal = typer.Option(..., "--base-quantity"),
-    base_unit: str = typer.Option(..., "--base-unit"),
-    notes: str | None = typer.Option(None, "--notes"),
-) -> None:
-    """Re-confirm a mapping (also reactivates a suspended match)."""
-    _match_save(item, retailer, sku, base_quantity, base_unit, notes)
-
-
-@mappings_app.command("export")
-def mappings_export(
-    output: Path | None = typer.Option(
-        None, "--output", "-o", help="Output YAML path (default: configured mappings.yml)"
-    ),
-    json_output: bool = typer.Option(False, "--json", help="Print exported entries as JSON"),
-) -> None:
-    """Export active confirmed mappings to a versioned YAML file."""
-    settings = _settings()
-    destination = output or settings.mappings_path
-    factory = _session_factory(settings)
-    with factory() as session:
-        try:
-            entries = write_mappings(session, destination)
-        except OSError as exc:
-            typer.echo(f"Could not write mappings: {exc}", err=True)
-            raise typer.Exit(1) from exc
-    if json_output:
-        _echo_json(entries)
-        return
-    typer.echo(f"Exported {len(entries)} active mappings to {destination}.")
-
-
-@mappings_app.command("import")
-def mappings_import(
-    path: Path | None = typer.Argument(
-        None, help="Mappings YAML path (default: configured mappings.yml)"
-    ),
-    json_output: bool = typer.Option(False, "--json", help="Print an import summary as JSON"),
-) -> None:
-    """Import confirmed mappings; create missing SKUs from embedded bootstrap metadata."""
-    settings = _settings()
-    source = path or settings.mappings_path
-    if not source.exists():
-        typer.echo(f"Mappings file not found: {source}", err=True)
-        raise typer.Exit(1)
-    factory = _session_factory(settings)
-    summary: MappingImportSummary | None = None
-    with factory() as session:
-        try:
-            summary = import_mappings(session, source)
-        except (ValueError, yaml.YAMLError) as exc:
-            typer.echo(f"Could not import mappings: {exc}", err=True)
-            raise typer.Exit(1) from exc
-    payload = {
-        "path": str(source),
-        "total": summary.total,
-        "created": summary.created,
-        "updated": summary.updated,
-    }
-    if json_output:
-        _echo_json(payload)
-        return
-    typer.echo(
-        f"Imported {summary.total} mappings from {source} "
-        f"({summary.created} created, {summary.updated} updated)."
-    )
-
-
-@match_app.command("list")
-def match_list(
-    item: str = typer.Option(..., "--item"),
-    json_output: bool = typer.Option(False, "--json"),
-) -> None:
-    """List mappings for a canonical item."""
-    settings = _settings()
-    factory = _session_factory(settings)
-    with factory() as session:
-        rows = list_matches(session, item)
-    payload = [
-        {
-            "item": item,
-            "public_id": row["public_id"],
-            "retailer_id": row["sku"].retailer_id,
-            "external_sku": row["sku"].external_sku,
-            "sku_name": row["sku"].name,
-            "base_quantity": row["match"].base_quantity,
-            "base_unit": row["match"].base_unit,
-            "active": row["match"].active,
-            "suspended_reason": row["match"].suspended_reason,
-            "match_source": row["match"].match_source,
-            "notes": row["match"].notes,
-        }
-        for row in rows
-    ]
-    if json_output:
-        _echo_json(payload)
-        return
-    if not payload:
-        typer.echo(f"No matches for {item}.")
-    for row in payload:
-        status = "active" if row["active"] else f"suspended ({row['suspended_reason']})"
-        typer.echo(
-            f"{row['retailer_id']}/{row['external_sku']}  {row['sku_name']}  "
-            f"← {row['base_quantity']} {row['base_unit']}  [{status}]"
-        )
-
-
-@prices_app.command("show")
-def prices_show(
-    slug: str = typer.Argument(...),
-    json_output: bool = typer.Option(False, "--json"),
-) -> None:
-    """Show offers and cheapest fresh option for a canonical item."""
-    settings = _settings()
-    factory = _session_factory(settings)
-    with factory() as session:
-        result = get_item_prices(session, slug, settings=settings)
-    if result is None:
-        typer.echo(f"Item not found: {slug}", err=True)
-        raise typer.Exit(1)
-    if json_output:
-        _echo_json(
-            {
-                "item": asdict(result.item) | {"id": str(result.item.id)},
-                "offers": [
-                    asdict(o)
-                    | {
-                        "sku_id": str(o.sku_id),
-                        "location_id": str(o.location_id),
-                        "raw_document_id": str(o.raw_document_id) if o.raw_document_id else None,
-                        "run_id": str(o.run_id) if o.run_id else None,
-                    }
-                    for o in result.offers
-                ],
-            }
-        )
-        return
-    typer.echo(f"{result.item.name} ({result.item.slug}) — base unit: {result.item.default_unit}")
-    if not result.offers:
-        typer.echo("  No confirmed offers.")
-    for offer in result.offers:
-        money = f"${offer.price_cents / 100:.2f}"
-        unit = f"${offer.unit_price_cents / 100:.2f}/{offer.base_unit}"
-        typer.echo(
-            f"  {offer.retailer_name:<10} {money:>8}  {unit:>14}  "
-            f"{offer.freshness:<10} {offer.name} "
-            f"[{offer.public_id}; {offer.source_type}]"
         )
 
 

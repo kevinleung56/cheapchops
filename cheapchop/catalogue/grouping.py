@@ -2,7 +2,7 @@
 
 Retailer products stay as independent SKUs. This module derives comparable
 product groups from their titles/categories/pack sizes and keeps curated
-canonical mappings as high-confidence memberships in the same model.
+seed groups as high-confidence memberships in the same model.
 """
 from __future__ import annotations
 
@@ -16,17 +16,15 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from .constants import COMPARABLE_CONFIDENCE
-from cheapchop.units import _UNIT_BASE, base_measure
+from cheapchop.units import _UNIT_BASE, base_measure, normalize_gtin
 
 from cheapchop.models import (
-    CanonicalItem,
     CurrentPrice,
     Location,
     ProductGroup,
     ProductGroupMembership,
     Retailer,
     RetailerSku,
-    SkuMatch,
     new_uuid,
 )
 
@@ -3733,7 +3731,12 @@ def semantic_spec(
             return finish("coconut-cream", "Coconut Cream", family_category="pantry")
         if type_tokens == "sour cream" and not cream_non_dairy_guard:
             return finish("sour-cream", "Sour Cream", family_category="dairy")
-        if type_tokens == "cream" and "tartar" not in tokens and not cream_non_dairy_guard:
+        if (
+            type_tokens == "cream"
+            and "tartar" not in tokens
+            and not cream_non_dairy_guard
+            and not ("milk" in tokens and ("milk" in leaf or "milk" in path_lower))
+        ):
             return finish("cream", "Cream", family_category="dairy")
 
         milk_phrase_head = has_phrase("milk chocolate") or type_tokens == "milk chocolate"
@@ -4912,23 +4915,30 @@ def _rebuild_groups_incremental(
     if not ids:
         return builder.summary
     touched_gtins = {
-        gtin
+        normalize_gtin(gtin)
         for gtin in session.scalars(
             select(RetailerSku.gtin).where(
                 RetailerSku.id.in_(ids), RetailerSku.gtin.is_not(None)
             )
         ).all()
-        if gtin
+        if normalize_gtin(gtin)
+    }
+    active_gtin_rows = session.execute(
+        select(RetailerSku.id, RetailerSku.gtin).where(
+            RetailerSku.active.is_(True), RetailerSku.gtin.is_not(None)
+        )
+    ).all()
+    normalized_active_gtins = {
+        row_id: gtin
+        for row_id, raw_gtin in active_gtin_rows
+        if (gtin := normalize_gtin(raw_gtin))
     }
     if touched_gtins:
-        extra_ids = set(
-            session.scalars(
-                select(RetailerSku.id).where(
-                    RetailerSku.active.is_(True),
-                    RetailerSku.gtin.in_(touched_gtins),
-                )
-            ).all()
-        )
+        extra_ids = {
+            row_id
+            for row_id, gtin in normalized_active_gtins.items()
+            if gtin in touched_gtins
+        }
         ids = list(set(ids) | extra_ids)
     skus = session.scalars(select(RetailerSku).where(RetailerSku.id.in_(ids))).all()
     memberships = session.scalars(
@@ -4940,17 +4950,10 @@ def _rebuild_groups_incremental(
     for membership in memberships:
         memberships_by_sku.setdefault(membership.retailer_sku_id, []).append(membership)
 
-    gtins = {sku.gtin for sku in skus if sku.gtin}
-    shared_gtins: set[str] = set()
-    if gtins:
-        shared_gtins = set(
-            session.scalars(
-                select(RetailerSku.gtin)
-                .where(RetailerSku.active.is_(True), RetailerSku.gtin.in_(gtins))
-                .group_by(RetailerSku.gtin)
-                .having(func.count(RetailerSku.id) >= 2)
-            ).all()
-        )
+    gtin_counts: dict[str, int] = {}
+    for gtin in normalized_active_gtins.values():
+        gtin_counts[gtin] = gtin_counts.get(gtin, 0) + 1
+    shared_gtins = {gtin for gtin, count in gtin_counts.items() if count >= 2}
 
     affected_groups: set[Any] = set()
     for sku in skus:
@@ -4963,7 +4966,7 @@ def _rebuild_groups_incremental(
                     builder.summary.memberships_updated += 1
             continue
         if any(
-            membership.active and membership.source in ("canonical", "manual")
+            membership.active and membership.source in ("curated", "manual")
             for membership in existing_for_sku
         ):
             continue
@@ -4989,8 +4992,9 @@ def _rebuild_groups_incremental(
                     affected_groups.add(membership.group_id)
                     builder.summary.memberships_updated += 1
             continue
-        if sku.gtin and sku.gtin in shared_gtins:
-            group = builder.resolve_gtin(sku, spec, sku.gtin)
+        normalized_gtin = normalized_active_gtins.get(sku.id)
+        if normalized_gtin and normalized_gtin in shared_gtins:
+            group = builder.resolve_gtin(sku, spec, normalized_gtin)
             membership_source = "gtin"
             confidence = GTIN_CONFIDENCE
         else:
@@ -5128,111 +5132,8 @@ def rebuild_groups(
         return _rebuild_groups_incremental(session, sku_ids)
     builder = _GroupBuilder(session)
 
-    # 1) Curated groups from canonical items that currently have active mappings.
-    canonical_rows = session.execute(
-        select(CanonicalItem, SkuMatch, RetailerSku)
-        .join(SkuMatch, SkuMatch.canonical_item_id == CanonicalItem.id)
-        .join(RetailerSku, SkuMatch.retailer_sku_id == RetailerSku.id)
-        .where(
-            CanonicalItem.active.is_(True),
-            SkuMatch.active.is_(True),
-            RetailerSku.active.is_(True),
-        )
-        .order_by(CanonicalItem.slug, RetailerSku.retailer_id, RetailerSku.external_sku)
-    ).all()
-
-    by_item: dict[Any, list[tuple[SkuMatch, RetailerSku]]] = {}
-    item_by_id: dict[Any, CanonicalItem] = {}
-    for item, match, sku in canonical_rows:
-        by_item.setdefault(item.id, []).append((match, sku))
-        item_by_id[item.id] = item
-
-    active_canonical_pairs: set[tuple[Any, Any]] = set()
-    for item_id, rows in by_item.items():
-        item = item_by_id[item_id]
-        spec = SemanticSpec(
-            slug=item.slug,
-            name=item.name,
-            category=item.category,
-            default_unit=item.default_unit,
-            base_quantity=Decimal("1"),
-            base_unit=item.default_unit,
-            confidence=CURATED_CONFIDENCE,
-            search_terms=_search_aliases(
-                item.name,
-                [item.slug, *(item.search_terms or []), item.category],
-            ),
-            attributes={"canonical_item_id": str(item.id), "canonical_slug": item.slug},
-        )
-        group = builder.by_slug.get(item.slug)
-        if group is None:
-            group = ProductGroup(
-                id=new_uuid(),
-                slug=item.slug,
-                name=item.name,
-                category=item.category,
-                default_unit=item.default_unit,
-                search_terms=spec.search_terms,
-                attributes=spec.attributes,
-                source="curated",
-                active=True,
-            )
-            session.add(group)
-            builder.groups.append(group)
-            builder.by_slug[group.slug] = group
-            builder.by_id[group.id] = group
-            builder.summary.groups_created += 1
-        else:
-            changed = False
-            if group.source != "curated":
-                group.source = "curated"
-                changed = True
-            if group.name != item.name:
-                group.name = item.name
-                changed = True
-            if group.category != item.category:
-                group.category = item.category
-                changed = True
-            if group.default_unit != item.default_unit:
-                group.default_unit = item.default_unit
-                changed = True
-            merged = _merge_terms(group.search_terms, spec.search_terms)
-            if merged != (group.search_terms or []):
-                group.search_terms = merged
-                changed = True
-            attrs = dict(group.attributes or {})
-            if attrs.get("canonical_item_id") != str(item.id):
-                attrs["canonical_item_id"] = str(item.id)
-                attrs["canonical_slug"] = item.slug
-                group.attributes = attrs
-                changed = True
-            if not group.active:
-                group.active = True
-                changed = True
-            if changed:
-                builder.summary.groups_updated += 1
-        for match, sku in rows:
-            builder.upsert_membership(
-                group,
-                sku,
-                base_quantity=match.base_quantity,
-                base_unit=match.base_unit,
-                confidence=CURATED_CONFIDENCE,
-                source="canonical",
-                notes=match.notes,
-            )
-            active_canonical_pairs.add((group.id, sku.id))
-
-    # Deactivate canonical memberships that are no longer backed by active matches.
-    for membership in session.scalars(
-        select(ProductGroupMembership).where(ProductGroupMembership.source == "canonical")
-    ).all():
-        if (membership.group_id, membership.retailer_sku_id) not in active_canonical_pairs:
-            if membership.active:
-                membership.active = False
-                builder.summary.memberships_updated += 1
-
-    # 2) Automatic groups for active products not governed by a canonical mapping.
+    # 1) Curated groups and memberships are seeded state (`cheapchop seed load`);
+    # rebuilds preserve them unchanged and lock their SKUs out of auto groups.
     all_memberships = list(session.scalars(select(ProductGroupMembership)).all())
     memberships_by_sku: dict[Any, list[ProductGroupMembership]] = {}
     for membership in all_memberships:
@@ -5241,7 +5142,7 @@ def rebuild_groups(
     locked_skus = {
         membership.retailer_sku_id
         for membership in all_memberships
-        if membership.active and membership.source in ("canonical", "manual")
+        if membership.active and membership.source in ("curated", "manual")
     }
 
     active_skus = session.scalars(
@@ -5249,10 +5150,14 @@ def rebuild_groups(
         .where(RetailerSku.active.is_(True))
         .order_by(RetailerSku.retailer_id, RetailerSku.external_sku)
     ).all()
+    normalized_gtin_by_sku = {
+        sku.id: normalize_gtin(sku.gtin)
+        for sku in active_skus
+        if normalize_gtin(sku.gtin)
+    }
     gtin_counts: dict[str, int] = {}
-    for sku in active_skus:
-        if sku.gtin:
-            gtin_counts[sku.gtin] = gtin_counts.get(sku.gtin, 0) + 1
+    for gtin in normalized_gtin_by_sku.values():
+        gtin_counts[gtin] = gtin_counts.get(gtin, 0) + 1
     shared_gtins = {gtin for gtin, count in gtin_counts.items() if count >= 2}
     for sku in active_skus:
         existing_for_sku = memberships_by_sku.get(sku.id, [])
@@ -5278,8 +5183,9 @@ def rebuild_groups(
                     membership.active = False
                     builder.summary.memberships_updated += 1
             continue
-        if sku.gtin and sku.gtin in shared_gtins:
-            group = builder.resolve_gtin(sku, spec, sku.gtin)
+        normalized_gtin = normalized_gtin_by_sku.get(sku.id)
+        if normalized_gtin and normalized_gtin in shared_gtins:
+            group = builder.resolve_gtin(sku, spec, normalized_gtin)
             membership_source = "gtin"
             confidence = GTIN_CONFIDENCE
         else:
@@ -5352,7 +5258,7 @@ def prune_inactive_auto_groups(session: Session) -> dict[str, int]:
     Full rebuilds can turn thousands of one-off auto groups inactive. They are
     never listed or searchable, but keeping them (and their inactive
     memberships) bloats the group tables and slows every catalogue scan.
-    Curated groups, merged tombstones, and groups with active or manual/canonical
+    Curated groups, merged tombstones, and groups with active or manual/curated
     memberships are retained.
     """
     prune_condition = (
@@ -5364,7 +5270,7 @@ def prune_inactive_auto_groups(session: Session) -> dict[str, int]:
             ProductGroupMembership.group_id == ProductGroup.id,
             or_(
                 ProductGroupMembership.active.is_(True),
-                ProductGroupMembership.source.in_(("manual", "canonical")),
+                ProductGroupMembership.source.in_(("manual", "curated")),
             ),
         )
         .exists(),
@@ -5650,9 +5556,48 @@ def audit_groups(session: Session) -> dict[str, Any]:
     manual_memberships = sum(
         1 for m in active_memberships if m.source == "manual"
     )
+    curated_memberships = sum(
+        1 for m in active_memberships if m.source == "curated"
+    )
     low_confidence_memberships = sum(
         1 for m in active_memberships if m.confidence < COMPARABLE_CONFIDENCE
     )
+    comparable_memberships = sum(
+        1 for m in active_memberships if m.confidence >= COMPARABLE_CONFIDENCE
+    )
+    largest_groups = [
+        {
+            "slug": group.slug,
+            "name": group.name,
+            "category": group.category,
+            "members": len(members_by_group.get(group.id, [])),
+        }
+        for group in sorted(
+            groups,
+            key=lambda g: (-len(members_by_group.get(g.id, [])), g.slug),
+        )[:10]
+        if members_by_group.get(group.id)
+    ]
+    ungrouped_rows = session.execute(
+        select(RetailerSku.retailer_id, func.count())
+        .where(
+            RetailerSku.active.is_(True),
+            ~select(ProductGroupMembership.id)
+            .where(
+                ProductGroupMembership.retailer_sku_id == RetailerSku.id,
+                ProductGroupMembership.active.is_(True),
+            )
+            .exists(),
+        )
+        .group_by(RetailerSku.retailer_id)
+        .order_by(RetailerSku.retailer_id)
+    ).all()
+    ungrouped_by_retailer = {retailer_id: int(count) for retailer_id, count in ungrouped_rows}
+    merged_groups = session.scalar(
+        select(func.count())
+        .select_from(ProductGroup)
+        .where(ProductGroup.attributes["merged_into"].astext.is_not(None))
+    ) or 0
     return {
         "active_groups": len(groups),
         "listed_groups": listed,
@@ -5663,7 +5608,140 @@ def audit_groups(session: Session) -> dict[str, Any]:
         "active_products": int(active_products),
         "grouped_products": int(grouped_products),
         "ungrouped_products": int(active_products) - int(grouped_products),
+        "ungrouped_by_retailer": ungrouped_by_retailer,
         "excluded_products": int(excluded),
         "manual_memberships": manual_memberships,
+        "curated_groups": sum(1 for g in groups if g.source == "curated"),
+        "curated_memberships": curated_memberships,
+        "comparable_memberships": comparable_memberships,
         "low_confidence_memberships": low_confidence_memberships,
+        "merged_groups": int(merged_groups),
+        "largest_groups": largest_groups,
+    }
+
+
+def review_grouping(session: Session, *, limit: int = 50) -> dict[str, Any]:
+    """List correction candidates for the operator review loop."""
+    low_confidence_rows = session.execute(
+        select(
+            RetailerSku.retailer_id,
+            RetailerSku.external_sku,
+            RetailerSku.name,
+            ProductGroup.slug,
+            ProductGroup.name,
+            ProductGroupMembership.confidence,
+            ProductGroupMembership.source,
+        )
+        .join(ProductGroup, ProductGroup.id == ProductGroupMembership.group_id)
+        .join(RetailerSku, RetailerSku.id == ProductGroupMembership.retailer_sku_id)
+        .where(
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+            ProductGroupMembership.confidence < COMPARABLE_CONFIDENCE,
+            RetailerSku.active.is_(True),
+        )
+        .order_by(
+            ProductGroupMembership.confidence.asc(),
+            RetailerSku.retailer_id,
+            RetailerSku.external_sku,
+        )
+        .limit(limit)
+    ).all()
+    low_confidence = [
+        {
+            "public_id": f"{retailer_id}_{external_sku}",
+            "name": sku_name,
+            "group_slug": group_slug,
+            "group_name": group_name,
+            "confidence": float(confidence),
+            "source": source,
+        }
+        for (
+            retailer_id,
+            external_sku,
+            sku_name,
+            group_slug,
+            group_name,
+            confidence,
+            source,
+        ) in low_confidence_rows
+    ]
+
+    multi_rows = session.execute(
+        select(
+            RetailerSku.id,
+            RetailerSku.retailer_id,
+            RetailerSku.external_sku,
+            RetailerSku.name,
+            func.count(func.distinct(ProductGroupMembership.group_id)).label("group_count"),
+        )
+        .join(ProductGroupMembership, ProductGroupMembership.retailer_sku_id == RetailerSku.id)
+        .where(
+            RetailerSku.active.is_(True),
+            ProductGroupMembership.active.is_(True),
+            ProductGroupMembership.base_quantity.is_not(None),
+        )
+        .group_by(
+            RetailerSku.id,
+            RetailerSku.retailer_id,
+            RetailerSku.external_sku,
+            RetailerSku.name,
+        )
+        .having(func.count(func.distinct(ProductGroupMembership.group_id)) > 1)
+        .order_by(RetailerSku.retailer_id, RetailerSku.external_sku)
+        .limit(limit)
+    ).all()
+    multi_ids = [row[0] for row in multi_rows]
+    groups_by_sku: dict[Any, list[str]] = {}
+    if multi_ids:
+        for sku_id, slug in session.execute(
+            select(ProductGroupMembership.retailer_sku_id, ProductGroup.slug)
+            .join(ProductGroup, ProductGroup.id == ProductGroupMembership.group_id)
+            .where(
+                ProductGroupMembership.retailer_sku_id.in_(multi_ids),
+                ProductGroupMembership.active.is_(True),
+            )
+            .order_by(ProductGroup.slug)
+        ).all():
+            groups_by_sku.setdefault(sku_id, []).append(slug)
+    multiple_groups = [
+        {
+            "public_id": f"{retailer_id}_{external_sku}",
+            "name": name,
+            "groups": groups_by_sku.get(sku_id, []),
+            "group_count": int(group_count),
+        }
+        for sku_id, retailer_id, external_sku, name, group_count in multi_rows
+    ]
+
+    ungrouped_filter = (
+        RetailerSku.active.is_(True),
+        ~select(ProductGroupMembership.id)
+        .where(
+            ProductGroupMembership.retailer_sku_id == RetailerSku.id,
+            ProductGroupMembership.active.is_(True),
+        )
+        .exists(),
+    )
+    ungrouped_count = session.scalar(
+        select(func.count()).select_from(RetailerSku).where(*ungrouped_filter)
+    ) or 0
+    ungrouped_sample = [
+        {
+            "public_id": f"{sku.retailer_id}_{sku.external_sku}",
+            "name": sku.name,
+            "retailer_id": sku.retailer_id,
+        }
+        for sku in session.scalars(
+            select(RetailerSku)
+            .where(*ungrouped_filter)
+            .order_by(RetailerSku.retailer_id, RetailerSku.external_sku)
+            .limit(min(limit, 20))
+        ).all()
+    ]
+    return {
+        "low_confidence": low_confidence,
+        "multiple_groups": multiple_groups,
+        "ungrouped_count": int(ungrouped_count),
+        "ungrouped_sample": ungrouped_sample,
     }

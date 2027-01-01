@@ -7,7 +7,6 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from cheapchop.models import (
-    CanonicalItem,
     CurrentPrice,
     Location,
     PriceObservation,
@@ -15,7 +14,6 @@ from cheapchop.models import (
     ProductGroupMembership,
     Retailer,
     RetailerSku,
-    SkuMatch,
 )
 
 NOW = datetime(2026, 12, 26, 2, 0, tzinfo=timezone.utc)  # 13:00 Sydney
@@ -56,19 +54,20 @@ def ensure_item(
     default_unit: str = "each",
     category: str = "pantry",
     name: str | None = None,
-) -> CanonicalItem:
-    item = session.scalars(select(CanonicalItem).where(CanonicalItem.slug == slug)).first()
-    if item is None:
-        item = CanonicalItem(
+) -> ProductGroup:
+    group = session.scalars(select(ProductGroup).where(ProductGroup.slug == slug)).first()
+    if group is None:
+        group = ProductGroup(
             slug=slug,
             name=name or slug.replace("-", " ").title(),
             category=category,
             default_unit=default_unit,
             search_terms=[slug],
+            source="curated",
         )
-        session.add(item)
+        session.add(group)
         session.flush()
-    return item
+    return group
 
 
 def add_offer(
@@ -101,12 +100,12 @@ def add_offer(
     source_type: str = "retailer_page",
     availability: str = "in_stock",
     match_active: bool = True,
-    match_source: str = "manual",
+    match_source: str = "curated",
     multibuy_quantity: int | None = None,
     multibuy_total_cents: int | None = None,
     retailer_store_id: str | None = None,
     store_context: str = "catalogue",
-) -> tuple[RetailerSku, SkuMatch | None]:
+) -> tuple[RetailerSku, ProductGroupMembership | None]:
     ensure_retailer(session, retailer_id)
     loc = ensure_default_location(session, retailer_id)
     sku = RetailerSku(
@@ -133,17 +132,21 @@ def add_offer(
     if item_slug is not None:
         unit = base_unit or canonical_unit or "each"
         item = ensure_item(session, item_slug, default_unit=canonical_unit or unit)
-        match = SkuMatch(
-            canonical_item_id=item.id,
+        source = match_source if match_source in ("curated", "manual") else "curated"
+        match = ProductGroupMembership(
+            group_id=item.id,
             retailer_sku_id=sku.id,
             base_quantity=Decimal(str(base_quantity if base_quantity is not None else 1)),
             base_unit=unit,
-            match_source=match_source,
+            confidence=Decimal("1.0") if match_active else Decimal("0.5"),
+            source=source,
+            is_primary=True,
             active=match_active,
-            suspended_reason=None if match_active else "pack_size_changed",
-            suspended_at=None if match_active else observed_at,
+            attributes={},
         )
         session.add(match)
+        item.member_count = None
+        item.comparable_offer_count = None
         session.flush()
 
     obs = PriceObservation(
@@ -232,15 +235,27 @@ def link_group(
     base_unit: str | None = None,
     confidence: Decimal = Decimal("0.8000"),
 ) -> ProductGroupMembership:
-    membership = ProductGroupMembership(
-        group_id=group.id,
-        retailer_sku_id=sku.id,
-        base_quantity=Decimal(str(base_quantity)),
-        base_unit=base_unit or group.default_unit,
-        confidence=confidence,
-        active=True,
-    )
-    session.add(membership)
+    membership = session.scalars(
+        select(ProductGroupMembership).where(
+            ProductGroupMembership.group_id == group.id,
+            ProductGroupMembership.retailer_sku_id == sku.id,
+        )
+    ).first()
+    if membership is None:
+        membership = ProductGroupMembership(
+            group_id=group.id,
+            retailer_sku_id=sku.id,
+            base_quantity=Decimal(str(base_quantity)),
+            base_unit=base_unit or group.default_unit,
+            confidence=confidence,
+            active=True,
+        )
+        session.add(membership)
+    else:
+        membership.base_quantity = Decimal(str(base_quantity))
+        membership.base_unit = base_unit or group.default_unit
+        membership.confidence = confidence
+        membership.active = True
     # Direct fixture writes bypass grouping; clear any cached counts so the
     # catalogue scope uses its live fallback for the fixture.
     group.member_count = None

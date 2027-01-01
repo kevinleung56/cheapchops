@@ -20,7 +20,10 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from cheapchop.catalogue.serving import build_groups_from_snapshot
+from cheapchop.catalogue.serving import (
+    build_groups_from_snapshot,
+    build_hierarchy_from_snapshot,
+)
 from cheapchop.settings import Settings, get_settings
 
 logger = logging.getLogger("cheapchop.api")
@@ -31,8 +34,6 @@ if TYPE_CHECKING:
     from cheapchop.catalogue.queries import (
         GroupPrices,
         GroupView,
-        ItemComparison,
-        ItemView,
         OfferView,
         ProductDetail,
         ProductPriceView,
@@ -57,26 +58,39 @@ from cheapchop.api.serializers import (
     _dt,
     _float,
     _group_json,
-    _item_json,
     _offer_json,
     _thumbnail_image_url,
 )
 
 
-def _group_prices_json(result: GroupPrices) -> dict[str, Any]:
+def _example_response(value: dict[str, Any]) -> dict[int, dict[str, Any]]:
     return {
-        "group": _group_json(result.group),
-        "offers": [_offer_json(o) for o in result.offers],
-        "similar": [_offer_json(o) for o in result.similar],
-        "cheapest": _offer_json(result.cheapest) if result.cheapest else None,
+        200: {
+            "description": "OK",
+            "content": {"application/json": {"example": value}},
+        }
     }
 
 
-def _comparison_json(result: ItemComparison) -> dict[str, Any]:
+def _group_prices_json(
+    result: GroupPrices,
+    *,
+    offer_stats: dict[Any, dict[str, Any]] | None = None,
+    group_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    def offer_json(offer: Any) -> dict[str, Any]:
+        payload = _offer_json(offer)
+        stats = (offer_stats or {}).get(offer.sku_id)
+        if stats is not None and stats.get("sample_days", 0) > 0:
+            payload["stats_30d"] = stats
+        return payload
+
     return {
-        "item": _item_json(result.item),
-        "offers": [_offer_json(o) for o in result.offers],
+        "group": _group_json(result.group),
+        "offers": [offer_json(o) for o in result.offers],
+        "similar": [offer_json(o) for o in result.similar],
         "cheapest": _offer_json(result.cheapest) if result.cheapest else None,
+        "stats_30d": group_stats,
     }
 
 
@@ -825,59 +839,6 @@ def create_app(
             "inventory": inventory["overall"],
         }
 
-    def build_items(
-        session: Session,
-        *,
-        category: str | None,
-        q: str | None,
-        limit: int,
-        offset: int,
-    ) -> dict[str, Any]:
-        from cheapchop.catalogue.queries import list_items
-
-        all_items = list_items(session, category=category, q=q)
-        page = all_items[offset : offset + limit]
-        return {
-            "items": [_item_json(i) for i in page],
-            "count": len(page),
-            "total": len(all_items),
-        }
-
-    def build_item_prices(
-        session: Session, slug: str, location_id: UUID | None
-    ) -> dict[str, Any]:
-        from cheapchop.catalogue.queries import get_item_prices
-
-        result = get_item_prices(
-            session, slug, location_id=location_id, settings=settings
-        )
-        if result is None:
-            raise HTTPException(status_code=404, detail=f"item not found: {slug}")
-        return {
-            "item": _item_json(result.item),
-            "offers": [_offer_json(o) for o in result.offers],
-        }
-
-    def build_compare(
-        session: Session,
-        slugs: list[str],
-        include_stale: bool,
-        location_id: UUID | None,
-    ) -> dict[str, Any]:
-        from cheapchop.catalogue.queries import compare_items
-
-        results = compare_items(
-            session,
-            slugs,
-            include_stale=include_stale,
-            location_id=location_id,
-            settings=settings,
-        )
-        return {
-            "include_stale": include_stale,
-            "comparisons": [_comparison_json(r) for r in results],
-        }
-
     def build_recipes(session: Session, retailer: str | None) -> dict[str, Any]:
         from cheapchop.catalogue.recipes import list_recipes
 
@@ -960,7 +921,26 @@ def create_app(
         )
         if result is None:
             raise HTTPException(status_code=404, detail=f"group not found: {slug}")
-        return _group_prices_json(result)
+        from cheapchop.catalogue.queries import (
+            get_group_price_stats,
+            get_product_price_stats_map,
+        )
+
+        offer_stats = get_product_price_stats_map(
+            session,
+            [offer.sku_id for offer in [*result.offers, *result.similar]],
+            settings=settings,
+        )
+        group_stats = get_group_price_stats(
+            session,
+            group_id=result.group.id,
+            default_unit=result.group.default_unit,
+            settings=settings,
+            current_cheapest=result.cheapest,
+        )
+        return _group_prices_json(
+            result, offer_stats=offer_stats, group_stats=group_stats
+        )
 
     def build_products(
         session: Session,
@@ -989,7 +969,10 @@ def create_app(
     def build_product_history(
         session: Session, public_id: str, days: int
     ) -> dict[str, Any]:
+        from sqlalchemy import select
+
         from cheapchop.catalogue.queries import get_product, get_product_history
+        from cheapchop.models import RetailerSku
 
         detail = get_product(session, public_id, settings=settings)
         if detail is None:
@@ -997,9 +980,23 @@ def create_app(
         points = get_product_history(session, public_id, days=days)
         if points is None:
             raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
+        from cheapchop.catalogue.queries import get_product_price_stats
+
+        sku_id = session.scalar(
+            select(RetailerSku.id).where(
+                RetailerSku.retailer_id == detail.retailer_id,
+                RetailerSku.external_sku == detail.external_sku,
+            )
+        )
+        stats = (
+            get_product_price_stats(session, sku_id, settings=settings)
+            if sku_id is not None
+            else None
+        )
         return {
             "product": _product_json(detail),
             "days": days,
+            "stats_30d": stats,
             "points": [
                 {
                     "observed_at": _dt(point.observed_at),
@@ -1028,63 +1025,90 @@ def create_app(
         detail = get_product(session, public_id, settings=settings)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"product not found: {public_id}")
-        return _product_json(detail)
+        from sqlalchemy import select
+
+        from cheapchop.catalogue.queries import get_product_price_stats
+        from cheapchop.models import RetailerSku
+
+        sku_id = session.scalar(
+            select(RetailerSku.id).where(
+                RetailerSku.retailer_id == detail.retailer_id,
+                RetailerSku.external_sku == detail.external_sku,
+            )
+        )
+        payload = _product_json(detail)
+        payload["stats_30d"] = (
+            get_product_price_stats(session, sku_id, settings=settings)
+            if sku_id is not None
+            else None
+        )
+        return payload
+
+    def build_runs(session: Session, limit: int) -> dict[str, Any]:
+        from sqlalchemy import select
+
+        from cheapchop.models import IngestionRun
+
+        runs = session.scalars(
+            select(IngestionRun).order_by(IngestionRun.started_at.desc()).limit(limit)
+        ).all()
+        return {
+            "runs": [
+                {
+                    "id": str(run.id),
+                    "source_id": run.source_id,
+                    "status": run.status,
+                    "started_at": _dt(run.started_at),
+                    "finished_at": _dt(run.finished_at),
+                    "parser_version": run.parser_version,
+                    "replay_of_run_id": str(run.replay_of_run_id)
+                    if run.replay_of_run_id
+                    else None,
+                    "request_count": run.request_count,
+                    "raw_document_count": run.raw_document_count,
+                    "offer_count": run.offer_count,
+                    "tracked_offer_count": run.tracked_offer_count,
+                    "catalogue_offer_count": run.catalogue_offer_count,
+                    "manual_offer_count": run.manual_offer_count,
+                    "error_count": run.error_count,
+                }
+                for run in runs
+            ]
+        }
 
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/v1/sources")
+    @app.get(
+        "/v1/sources",
+        summary="Source health and inventory coverage",
+        responses=_example_response(
+            {
+                "sources": [
+                    {
+                        "source_id": "coles",
+                        "retailer_id": "coles",
+                        "status": "succeeded",
+                        "stale_after_minutes": 2160,
+                    }
+                ],
+                "inventory": {"total": 1, "fresh": 1},
+            }
+        ),
+    )
     def sources(
         request: Request
     ) -> Response:
         return cached_json("sources", build_sources)
 
-    @app.get("/v1/items")
-    def items(
-        request: Request,
-        category: str | None = None,
-        q: str | None = None,
-        limit: int = Query(default=100, ge=1, le=500),
-        offset: int = Query(default=0, ge=0),
-    ) -> Response:
-        cache_key = ("items", category, q, limit, offset)
-        return cached_json(
-            cache_key,
-            lambda s: build_items(
-                s, category=category, q=q, limit=limit, offset=offset
-            ),
-        )
-
-    @app.get("/v1/items/{slug}/prices")
-    def item_prices(
-        slug: str,
-        request: Request,
-        location_id: UUID | None = None,
-    ) -> Response:
-        cache_key = ("item_prices", slug, location_id)
-        return cached_json(
-            cache_key,
-            lambda s: build_item_prices(s, slug, location_id),
-        )
-
-    @app.get("/v1/compare")
-    def compare(
-        request: Request,
-        items: str = Query(..., description="Comma-separated canonical item slugs"),
-        include_stale: bool = False,
-        location_id: UUID | None = None,
-    ) -> Response:
-        slugs = [s.strip() for s in items.split(",") if s.strip()]
-        if not slugs:
-            raise HTTPException(status_code=400, detail="items must contain at least one slug")
-        cache_key = ("compare", tuple(slugs), include_stale, location_id)
-        return cached_json(
-            cache_key,
-            lambda s: build_compare(s, slugs, include_stale, location_id),
-        )
-
-    @app.get("/v1/recipes")
+    @app.get(
+        "/v1/recipes",
+        summary="Featured recipes with live ingredient offers",
+        responses=_example_response(
+            {"recipes": [{"slug": "coles-mango-salad", "title": "Mango salad"}], "count": 1}
+        ),
+    )
     def recipes(
         request: Request,
         retailer: str | None = None,
@@ -1094,7 +1118,13 @@ def create_app(
             lambda s: build_recipes(s, retailer),
         )
 
-    @app.get("/v1/recipes/{slug}")
+    @app.get(
+        "/v1/recipes/{slug}",
+        summary="One featured recipe with live ingredient prices",
+        responses=_example_response(
+            {"slug": "coles-mango-salad", "title": "Mango salad", "ingredients": []}
+        ),
+    )
     def recipe(
         slug: str,
         request: Request,
@@ -1104,7 +1134,23 @@ def create_app(
             lambda s: build_recipe(s, slug),
         )
 
-    @app.get("/v1/specials")
+    @app.get(
+        "/v1/specials",
+        summary="Fresh comparable weekly specials",
+        responses=_example_response(
+            {
+                "specials": [
+                    {
+                        "offer": {"public_id": "coles_409499", "price_cents": 250},
+                        "group_slug": "mangoes",
+                        "discount_percent": 20.0,
+                    }
+                ],
+                "count": 1,
+                "total": 1,
+            }
+        ),
+    )
     def specials(
         request: Request,
         retailer: str | None = None,
@@ -1138,7 +1184,50 @@ def create_app(
             ),
         )
 
-    @app.get("/v1/groups")
+    @app.get(
+        "/v1/groups/hierarchy",
+        summary="Derived category-to-family hierarchy from the group serving snapshot",
+        responses=_example_response(
+            {
+                "categories": [
+                    {
+                        "category": "produce",
+                        "label": "Produce",
+                        "group_count": 1,
+                        "groups": [{"slug": "mangoes", "name": "Mangoes", "default_unit": "each"}],
+                    }
+                ],
+                "total_groups": 1,
+            }
+        ),
+    )
+    def groups_hierarchy(request: Request) -> Response:
+        payload = build_hierarchy_from_snapshot(get_groups_snapshot())
+        return Response(content=_json_bytes(payload), media_type="application/json")
+
+    @app.get(
+        "/v1/groups",
+        summary="Browse derived product groups",
+        responses=_example_response(
+            {
+                "groups": [
+                    {
+                        "slug": "mangoes",
+                        "name": "Mangoes",
+                        "category": "produce",
+                        "offer_count": 4,
+                        "cheapest": {"retailer_id": "coles", "price_cents": 250},
+                    }
+                ],
+                "total": 1,
+                "summary": {
+                    "listed_groups": 1,
+                    "comparable_groups": 1,
+                    "comparable_offers": 4,
+                },
+            }
+        ),
+    )
     def groups(
         request: Request,
         category: str | None = None,
@@ -1175,7 +1264,44 @@ def create_app(
                 groups_response_cache[cache_key] = encoded
         return Response(content=encoded, media_type="application/json")
 
-    @app.get("/v1/groups/{slug}/prices")
+    @app.get(
+        "/v1/groups/{slug}/prices",
+        summary="Comparable offers, similar products and 30-day stats for a group",
+        responses=_example_response(
+            {
+                "group": {"slug": "mangoes", "name": "Mangoes", "default_unit": "each"},
+                "offers": [
+                    {
+                        "retailer_id": "coles",
+                        "price_cents": 250,
+                        "unit_price_cents": 250.0,
+                        "freshness": "fresh",
+                        "stats_30d": {
+                            "days": 30,
+                            "low_cents": 250,
+                            "high_cents": 350,
+                            "typical_cents": 300,
+                            "average_cents": 300.0,
+                            "sample_days": 5,
+                        },
+                    }
+                ],
+                "similar": [],
+                "cheapest": {"retailer_id": "coles", "price_cents": 250},
+                "stats_30d": {
+                    "days": 30,
+                    "basis": "unit_price",
+                    "base_unit": "each",
+                    "low_cents": 250,
+                    "high_cents": 350,
+                    "typical_cents": 300,
+                    "average_cents": 300.0,
+                    "sample_days": 5,
+                    "is_lowest_now": True,
+                },
+            }
+        ),
+    )
     def group_prices(
         slug: str,
         request: Request,
@@ -1187,7 +1313,23 @@ def create_app(
             lambda s: build_group_prices(s, slug, location_id),
         )
 
-    @app.get("/v1/products")
+    @app.get(
+        "/v1/products",
+        summary="Search retailer products (including exact GTIN/barcode lookup)",
+        responses=_example_response(
+            {
+                "products": [
+                    {
+                        "public_id": "coles_409499",
+                        "name": "Kensington Pride Mangoes Medium",
+                        "retailer_id": "coles",
+                    }
+                ],
+                "count": 1,
+                "total": 1,
+            }
+        ),
+    )
     def products(
         request: Request,
         q: str | None = None,
@@ -1203,7 +1345,26 @@ def create_app(
             ),
         )
 
-    @app.get("/v1/products/{public_id}/history")
+    @app.get(
+        "/v1/products/{public_id}/history",
+        summary="Price history and 30-day pack-price stats for one product",
+        responses=_example_response(
+            {
+                "product": {"public_id": "coles_409499", "name": "Mangoes"},
+                "days": 180,
+                "points": [],
+                "stats_30d": {
+                    "days": 30,
+                    "basis": "pack_price",
+                    "low_cents": 250,
+                    "high_cents": 350,
+                    "typical_cents": 300,
+                    "average_cents": 300.0,
+                    "sample_days": 5,
+                },
+            }
+        ),
+    )
     def product_history(
         public_id: str,
         request: Request,
@@ -1215,7 +1376,13 @@ def create_app(
             lambda s: build_product_history(s, public_id, days),
         )
 
-    @app.get("/v1/products/{public_id}")
+    @app.get(
+        "/v1/products/{public_id}",
+        summary="One retailer product with lifecycle, group and current price",
+        responses=_example_response(
+            {"public_id": "coles_409499", "name": "Mangoes", "lifecycle_status": "active"}
+        ),
+    )
     def product(
         public_id: str,
         request: Request,
@@ -1225,6 +1392,30 @@ def create_app(
             cache_key,
             lambda s: build_product(s, public_id),
         )
+
+    @app.get(
+        "/v1/runs",
+        summary="Recent ingestion runs",
+        responses=_example_response(
+            {
+                "runs": [
+                    {
+                        "id": "00000000-0000-0000-0000-000000000000",
+                        "source_id": "coles",
+                        "status": "succeeded",
+                        "offer_count": 350,
+                        "error_count": 0,
+                    }
+                ]
+            }
+        ),
+    )
+    def runs(
+        request: Request,
+        limit: int = Query(default=20, ge=1, le=200),
+    ) -> Response:
+        cache_key = ("runs", limit)
+        return cached_json(cache_key, lambda s: build_runs(s, limit))
 
     if settings.read_cache_warmer:
         warm_jobs = (
