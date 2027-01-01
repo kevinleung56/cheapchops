@@ -144,14 +144,16 @@ Reconnaissance on 2027-01-01 found:
     offer with `regular_price_cents=None`. `valid_until` left to
     `adapter.default_valid_until(fetched_at)` (Tuesday 23:59 Sydney, matching
     other retailers).
-  - **Pack size:** prefer explicit title pack via existing
-    `parse_pack_size(title)` when it yields a unit (g/kg/mL/L/each). Otherwise
-    use `unitPriceMeasurement` when `quantityValue` is positive: map
-    `G→g`, `KG→kg`, `ML→mL`, `L→L`, `ITEM→each`; normalise g ≥1000→kg and
-    mL ≥1000→L; fallback to title trailing `each` → 1 each only if no other
-    measurement. `size_text` is a display form of the chosen size or the title
-    size text. (Cases with neither size are left unmeasured; existing
-    comparable logic handles them like other retailers.)
+  - **Pack size:** prefer `unitPriceMeasurement` when `quantityValue` is
+    positive: map `G→g`, `KG→kg`, `ML→mL`, `L→L`, `ITEM→each`; normalise g
+    ≥1000→kg and mL ≥1000→L. This gives total pack size for multipacks (e.g.
+    `250mL x 3 pack` → 750 mL; `36 pack` → 36 each) where the title parser
+    would pick the first size or a weight range (e.g. nappy size `6-12kg`).
+    Fall back to `parse_pack_size(title)` when the measurement is missing
+    (zero/unknown unit), then trailing `each` → 1 each only if no other size.
+    `size_text` is a display form of the chosen size (e.g. `300 g`, `1.25 L`,
+    `Each`, `36 pack`). Cases with neither size are left unmeasured; existing
+    comparable logic handles them like other retailers.
   - `unit_price_cents` from `variant.unitPrice.amount`; `unit_price_measure`
     formatted from `referenceValue`+`referenceUnit` (e.g. `100g`, `1kg`,
     `100ml`, `1each`).
