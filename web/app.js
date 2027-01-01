@@ -4,7 +4,8 @@
   // ── Configuration and constants ─────────────────────────────────────────
   const CONFIG = Object.assign({ apiBase: "" }, window.CHEAPCHOP_CONFIG || {});
   const API_BASE = String(CONFIG.apiBase || "").replace(/\/+$/, "");
-  const LIST_KEY = "cheapchop.list.v1";
+  const LIST_KEY = "cheapchop.list.v2";
+  const LEGACY_LIST_KEY = "cheapchop.list.v1";
   const WATCH_KEY = "cheapchop.watch.v1";
 
   const CATEGORY_LABELS = {
@@ -129,6 +130,67 @@
   function specialVariantCount(item) {
     const raw = Number(item?.variant_count);
     return Number.isFinite(raw) && raw > 1 ? Math.floor(raw) : 1;
+  }
+
+  // ── 30-day price intelligence helpers ───────────────────────────────────
+  function normalizePriceStats(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const low = nullableCents(raw.low_cents);
+    const high = nullableCents(raw.high_cents);
+    const typical = nullableCents(raw.typical_cents);
+    const average = nullableCents(raw.average_cents);
+    const days = Number(raw.days);
+    const sampleDays = raw.sample_days == null ? null : Number(raw.sample_days);
+    if (low == null && typical == null) return null;
+    if (sampleDays != null && Number.isFinite(sampleDays) && sampleDays <= 0) return null;
+    return {
+      days: Number.isFinite(days) && days > 0 ? Math.round(days) : 30,
+      basis: raw.basis || "",
+      base_unit: raw.base_unit || "",
+      low_cents: low,
+      high_cents: high,
+      average_cents: average,
+      typical_cents: typical,
+      sample_days: sampleDays != null && Number.isFinite(sampleDays) ? sampleDays : null,
+      is_lowest_now: Boolean(raw.is_lowest_now)
+    };
+  }
+
+  function stats30dSummaryText(stats, suffix = "") {
+    if (!stats) return "";
+    const parts = [];
+    if (stats.low_cents != null) parts.push(`${stats.days}-day low ${money(stats.low_cents)}${suffix}`);
+    if (stats.typical_cents != null) parts.push(`typical ${money(stats.typical_cents)}${suffix}`);
+    return parts.join(" · ");
+  }
+
+  function offerStats30dBadge(offer) {
+    const stats = normalizePriceStats(offer?.stats_30d);
+    if (!stats) return "";
+    const price = Number(offer?.price_cents);
+    if (!Number.isFinite(price)) return "";
+    if (stats.low_cents != null && price <= stats.low_cents) {
+      return '<span class="badge badge--stat-low">30-day low</span>';
+    }
+    if (stats.typical_cents != null && price <= stats.typical_cents) {
+      return '<span class="badge badge--stat-typical">30-day typical</span>';
+    }
+    return "";
+  }
+
+  function stats30dRowMarkup(stats, { basis = "pack_price", currentCents = null, unit = "" } = {}) {
+    const normalized = normalizePriceStats(stats);
+    if (!normalized) return "";
+    const suffix = basis === "unit_price" ? `/${normalized.base_unit || unit || "unit"}` : "";
+    const summary = stats30dSummaryText(normalized, suffix);
+    if (!summary) return "";
+    const lowest =
+      normalized.is_lowest_now ||
+      (currentCents != null && normalized.low_cents != null && Number(currentCents) <= normalized.low_cents);
+    return `<div class="stats-30d" role="note" aria-label="${esc(String(normalized.days))}-day price summary">
+      <span class="stats-30d__text">${esc(summary)}</span>
+      ${lowest ? `<span class="badge badge--stat-low">Lowest in ${esc(String(normalized.days))} days</span>` : ""}
+    </div>`;
   }
 
   function safeExternalUrl(value) {
@@ -625,8 +687,130 @@
   }
 
   function missingRecipeSlugs(recipe, list) {
-    const saved = new Set(Array.isArray(list) ? list : []);
+    const saved = listSlugSet(list);
     return recipeIngredientSlugs(recipe).filter((slug) => !saved.has(slug));
+  }
+
+  // ── List quantities and multibuy helpers ───────────────────────────────
+  const LIST_QUANTITY_MAX = 99;
+
+  function clampListQuantity(value) {
+    const number = Math.floor(Number(value));
+    if (!Number.isFinite(number)) return 1;
+    return Math.min(LIST_QUANTITY_MAX, Math.max(1, number));
+  }
+
+  function normalizeListEntries(raw) {
+    if (!Array.isArray(raw)) return [];
+    const bySlug = new Map();
+    for (const entry of raw) {
+      let slug = "";
+      let quantity = 1;
+      if (typeof entry === "string") {
+        slug = entry;
+      } else if (entry && typeof entry === "object" && typeof entry.slug === "string") {
+        slug = entry.slug;
+        quantity = clampListQuantity(entry.quantity);
+      }
+      slug = slug.trim();
+      if (!slug || bySlug.has(slug)) continue;
+      bySlug.set(slug, { slug, quantity });
+    }
+    return [...bySlug.values()];
+  }
+
+  function listSlugSet(list) {
+    const saved = new Set();
+    for (const entry of Array.isArray(list) ? list : []) {
+      if (typeof entry === "string" && entry) saved.add(entry);
+      else if (entry && typeof entry.slug === "string" && entry.slug) saved.add(entry.slug);
+    }
+    return saved;
+  }
+
+  function listEntry(slug) {
+    if (!slug || !Array.isArray(state?.list)) return null;
+    return state.list.find((entry) => entry.slug === slug) || null;
+  }
+
+  function listQuantity(slug) {
+    const entry = listEntry(slug);
+    return entry ? clampListQuantity(entry.quantity) : 1;
+  }
+
+  function isInList(slug) {
+    return Boolean(listEntry(slug));
+  }
+
+  function totalListQuantity(list = state.list) {
+    return (Array.isArray(list) ? list : []).reduce(
+      (sum, entry) => sum + clampListQuantity(entry?.quantity),
+      0
+    );
+  }
+
+  function multibuyLabel(offer) {
+    const quantity = Number(offer?.multibuy_quantity);
+    const total = Number(offer?.multibuy_total_cents);
+    if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(total) || total <= 0) return "";
+    return `${quantity} for ${money(total)}`;
+  }
+
+  function offerCostForQuantity(offer, quantity) {
+    const qty = clampListQuantity(quantity);
+    const price = Number(offer?.price_cents);
+    const unitPrice = Number.isFinite(price) && price >= 0 ? Math.round(price) : 0;
+    const singleTotal = unitPrice * qty;
+    const bundleQuantity = Number(offer?.multibuy_quantity);
+    const bundleTotal = Number(offer?.multibuy_total_cents);
+    let total = singleTotal;
+    let bundles = 0;
+    let multibuyApplied = false;
+    if (
+      Number.isFinite(bundleQuantity) &&
+      bundleQuantity > 0 &&
+      Number.isFinite(bundleTotal) &&
+      bundleTotal > 0 &&
+      qty >= bundleQuantity
+    ) {
+      bundles = Math.floor(qty / bundleQuantity);
+      const remainder = qty % bundleQuantity;
+      const candidate = bundles * Math.round(bundleTotal) + remainder * unitPrice;
+      if (candidate < singleTotal) {
+        total = candidate;
+        multibuyApplied = true;
+      }
+    }
+    return {
+      quantity: qty,
+      priceCents: unitPrice,
+      singleTotalCents: singleTotal,
+      totalCents: total,
+      multibuyApplied,
+      bundles,
+      bundleQuantity: Number.isFinite(bundleQuantity) && bundleQuantity > 0 ? bundleQuantity : 0,
+      bundleTotalCents: Number.isFinite(bundleTotal) && bundleTotal > 0 ? Math.round(bundleTotal) : 0,
+      savingsCents: singleTotal - total
+    };
+  }
+
+  function multibuyPlanNote(offer, cost) {
+    const label = multibuyLabel(offer);
+    if (!label) return "";
+    if (cost?.multibuyApplied) {
+      const prefix = cost.bundles > 1 ? `${cost.bundles} × ` : "";
+      return `${prefix}${label} applied`;
+    }
+    const bundleQuantity = cost?.bundleQuantity || Number(offer?.multibuy_quantity) || 0;
+    if (cost && cost.quantity >= bundleQuantity) {
+      return `${label} · not cheaper than singles`;
+    }
+    return `${label} · needs ${bundleQuantity}`;
+  }
+
+  function compareOffersForQuantity(a, b, quantity = 1) {
+    const diff = offerCostForQuantity(a, quantity).totalCents - offerCostForQuantity(b, quantity).totalCents;
+    return diff || comparePackOffers(a, b);
   }
 
   // ── Storage and state ───────────────────────────────────────────────────
@@ -655,12 +839,28 @@
   };
 
   function loadSavedList() {
-    try {
-      const raw = JSON.parse(storage.get(LIST_KEY) || "[]");
-      return Array.isArray(raw) ? [...new Set(raw.filter((item) => typeof item === "string" && item))] : [];
-    } catch {
-      return [];
+    const saved = storage.get(LIST_KEY);
+    if (saved != null) {
+      storage.remove(LEGACY_LIST_KEY);
+      try {
+        const raw = JSON.parse(saved);
+        return Array.isArray(raw) ? normalizeListEntries(raw) : [];
+      } catch {
+        return [];
+      }
     }
+    const legacyRaw = storage.get(LEGACY_LIST_KEY);
+    if (legacyRaw == null) return [];
+    let legacy = [];
+    try {
+      legacy = JSON.parse(legacyRaw);
+    } catch {
+      legacy = [];
+    }
+    const migrated = normalizeListEntries(Array.isArray(legacy) ? legacy : []);
+    storage.set(LIST_KEY, JSON.stringify(migrated));
+    storage.remove(LEGACY_LIST_KEY);
+    return migrated;
   }
 
   function loadSavedWatch() {
@@ -885,7 +1085,11 @@
 
   function parseRoute() {
     const raw = String(location.hash || "").replace(/^#\/?/, "");
-    const parts = raw.split("/").filter(Boolean);
+    const queryIndex = raw.indexOf("?");
+    const pathPart = queryIndex === -1 ? raw : raw.slice(0, queryIndex);
+    const queryPart = queryIndex === -1 ? "" : raw.slice(queryIndex + 1);
+    const parts = pathPart.split("/").filter(Boolean);
+    const params = new URLSearchParams(queryPart);
     if (parts[0] === "item" && parts[1]) {
       let slug = parts[1];
       try {
@@ -906,19 +1110,107 @@
     }
     if (parts[0] === "list") return { name: "list" };
     if (parts[0] === "data") return { name: "data" };
-    if (parts[0] === "specials") return { name: "specials" };
+    if (parts[0] === "specials") {
+      const route = { name: "specials" };
+      const q = params.get("q");
+      if (q) route.q = q;
+      const sort = params.get("sort");
+      if (sort && SPECIALS_SORT_LABELS[sort]) route.sort = sort;
+      const retailer = params.get("retailer");
+      if (retailer && retailer !== "all") route.retailer = retailer;
+      const category = params.get("category");
+      if (category && category !== "all") route.category = category;
+      return route;
+    }
     if (parts[0] === "recipes") return { name: "recipes" };
-    return { name: "catalogue" };
+    const route = { name: "catalogue" };
+    const q = params.get("q");
+    if (q) route.q = q;
+    const category = params.get("category");
+    if (category && category !== "all") route.category = category;
+    return route;
   }
 
   function hashForRoute(route) {
+    if (!route) return "#/";
     if (route.name === "item") return `#/item/${encodeURIComponent(route.slug)}`;
     if (route.name === "product") return `#/product/${encodeURIComponent(route.publicId)}`;
     if (route.name === "list") return "#/list";
     if (route.name === "data") return "#/data";
-    if (route.name === "specials") return "#/specials";
+    if (route.name === "specials") {
+      const params = new URLSearchParams();
+      const q = String(route.q || "").trim();
+      if (q) params.set("q", q);
+      if (route.sort && route.sort !== "discount" && SPECIALS_SORT_LABELS[route.sort]) params.set("sort", route.sort);
+      if (route.retailer && route.retailer !== "all") params.set("retailer", route.retailer);
+      if (route.category && route.category !== "all") params.set("category", route.category);
+      const query = params.toString();
+      return query ? `#/specials?${query}` : "#/specials";
+    }
     if (route.name === "recipes") return "#/recipes";
-    return "#/";
+    const params = new URLSearchParams();
+    const q = String(route.q || "").trim();
+    if (q) params.set("q", q);
+    if (route.category && route.category !== "all") params.set("category", route.category);
+    const query = params.toString();
+    return query ? `#/?${query}` : "#/";
+  }
+
+  function routesEqual(a, b) {
+    if (!a || !b) return false;
+    const normalize = (route) => ({
+      name: route.name || "",
+      slug: route.slug || "",
+      publicId: route.publicId || "",
+      q: String(route.q || "").trim(),
+      sort: route.sort && route.sort !== "discount" ? route.sort : "",
+      retailer: route.retailer && route.retailer !== "all" ? route.retailer : "",
+      category: route.category && route.category !== "all" ? route.category : ""
+    });
+    const left = normalize(a);
+    const right = normalize(b);
+    return Object.keys(left).every((key) => left[key] === right[key]);
+  }
+
+  function applyRouteFilters(route) {
+    if (!route) return;
+    if (route.name === "catalogue") {
+      state.query = route.q || "";
+      state.category = route.category || "all";
+      return;
+    }
+    if (route.name === "specials") {
+      state.specialsQuery = route.q || "";
+      state.specialsSort = route.sort && SPECIALS_SORT_LABELS[route.sort] ? route.sort : "discount";
+      state.specialsRetailer = route.retailer || "all";
+      state.specialsCategory = route.category || "all";
+    }
+  }
+
+  function syncRouteHash(route) {
+    if (!route) return;
+    const hash = hashForRoute(route);
+    state.route = route;
+    if (location.hash === hash) return;
+    try {
+      history.replaceState(history.state, "", hash);
+    } catch {
+      // Ignore history failures; state still carries the current filters.
+    }
+  }
+
+  function syncCatalogueHash() {
+    syncRouteHash({ name: "catalogue", q: state.query.trim(), category: state.category });
+  }
+
+  function syncSpecialsHash() {
+    syncRouteHash({
+      name: "specials",
+      q: state.specialsQuery.trim(),
+      sort: state.specialsSort,
+      retailer: state.specialsRetailer,
+      category: state.specialsCategory
+    });
   }
 
   class ApiError extends Error {
@@ -952,6 +1244,10 @@
     inventory: null,
     itemsError: null,
     sourcesError: null,
+    runs: null,
+    runsLoading: false,
+    runsError: null,
+    runsSeq: 0,
     specials: null,
     specialsTotal: 0,
     specialsRetailers: [],
@@ -1095,12 +1391,15 @@
 
   // ── List persistence and badges ─────────────────────────────────────────
   function saveList() {
-    storage.set(LIST_KEY, JSON.stringify(state.list));
+    storage.set(
+      LIST_KEY,
+      JSON.stringify(state.list.map((entry) => ({ slug: entry.slug, quantity: clampListQuantity(entry.quantity) })))
+    );
     updateListBadges();
   }
 
   function updateListBadges() {
-    const count = state.list.length;
+    const count = totalListQuantity();
     $$(".js-list-count").forEach((node) => {
       node.textContent = String(count);
       node.hidden = count === 0;
@@ -1684,6 +1983,7 @@
 
     input.addEventListener("input", () => {
       state.query = input.value;
+      syncCatalogueHash();
       const clear = $(".search-clear");
       if (clear) clear.hidden = !state.query;
       updateCatalogueResults();
@@ -1695,6 +1995,7 @@
       if (event.key === "Escape" && state.query) {
         event.stopPropagation();
         state.query = "";
+        syncCatalogueHash();
         input.value = "";
         const clear = $(".search-clear");
         if (clear) clear.hidden = true;
@@ -1707,12 +2008,12 @@
 
   // ── Item detail dialog ──────────────────────────────────────────────────
   function listToggleLabel(slug) {
-    const inList = state.list.includes(slug);
+    const inList = isInList(slug);
     return inList ? `${icon("check")} In my list` : `${icon("plus")} Add to my list`;
   }
 
   function updateListToggleButtons(slug) {
-    const inList = state.list.includes(slug);
+    const inList = isInList(slug);
     $$("[data-action='toggle-list']").forEach((button) => {
       if (button.getAttribute("data-slug") !== slug) return;
       button.classList.toggle("btn-ink", inList);
@@ -1762,6 +2063,8 @@
     if (offer.multibuy_quantity && offer.multibuy_total_cents) {
       chips.push(`<span class="badge badge--multibuy">${esc(offer.multibuy_quantity)} for ${money(offer.multibuy_total_cents)}</span>`);
     }
+    const statsBadge = offerStats30dBadge(offer);
+    if (statsBadge) chips.push(statsBadge);
     if (offer.availability && offer.availability !== "in_stock" && offer.availability !== "unavailable") {
       chips.push(`<span class="badge badge--unavailable">${esc(titleCase(offer.availability))}</span>`);
     }
@@ -1903,6 +2206,10 @@
         </div>`;
     }
 
+    const statsRow = stats30dRowMarkup(data?.stats_30d, {
+      basis: "unit_price",
+      unit: offers[0]?.base_unit || similar[0]?.base_unit || ""
+    });
     const picks = sheetTopPicks(offers, filters, sortMode);
     const topPicksMarkup = picks.visible && picks.best
       ? (() => {
@@ -1993,8 +2300,8 @@
           }
         </div>`
       : "";
-    return `${toolbar}${topPicksMarkup}${comparableMarkup}${similarMarkup}
-      <p class="sheet-footnote">${icon("info")} Comparable offers are ranked by unit price, then pack price (or the sort you choose). Lower-confidence products are shown as similar only and never used for the cheapest price. Catalogue observations are not guaranteed shelf prices or stock; stale and expired offers are excluded from estimates.</p>`;
+    return `${toolbar}${statsRow}${topPicksMarkup}${comparableMarkup}${similarMarkup}
+      <p class="sheet-footnote">${icon("info")} Comparable offers are ranked by unit price, then pack price (or the sort you choose). 30-day stats come from recorded price observations only. Lower-confidence products are shown as similar only and never used for the cheapest price. Catalogue observations are not guaranteed shelf prices or stock; stale and expired offers are excluded from estimates.</p>`;
   }
 
   function resetOfferSheetState() {
@@ -2059,7 +2366,7 @@
     const comparable = Number(item.offer_count ?? item.mapped_offer_count) || 0;
     const similar = Number(item.similar_count) || 0;
     const mapped = comparable + similar;
-    const inList = state.list.includes(slug);
+    const inList = isInList(slug);
     const emoji = EMOJI[item.slug] || "🛒";
     const cached = state.priceCache.get(slug);
 
@@ -2111,6 +2418,7 @@
           <div class="item-sheet-actions">
             <button type="button" class="btn ${inList ? "btn-ink" : "btn-outline"}" data-action="toggle-list" data-slug="${esc(slug)}" aria-pressed="${inList}">${listToggleLabel(slug)}</button>
             ${watchButton}
+            <button type="button" class="btn btn-outline" data-action="share-link" data-share-title="${esc(item.name)}">Share</button>
           </div>
         </div>
       </div>
@@ -2279,6 +2587,10 @@
       : "";
     const packSize = formatPackSize(detail, detail.name);
     const detailMeta = [detail.brand, packSize].filter(Boolean).join(" · ");
+    const productStats = stats30dRowMarkup(history?.stats_30d, {
+      basis: "pack_price",
+      currentCents: current?.price_cents
+    });
     els.itemDialogContent.innerHTML = `<div class="item-sheet-head">
         ${detailArt}
         <div class="item-sheet-intro">
@@ -2288,11 +2600,13 @@
           <div class="item-sheet-actions">
             ${external ? `<a class="btn btn-ink" href="${esc(external)}" target="_blank" rel="noopener noreferrer">View at ${esc(store)} ${icon("external")}</a>` : ""}
             ${groupActions}
+            <button type="button" class="btn btn-outline" data-action="share-link" data-share-title="${esc(detail.name)}">Share</button>
           </div>
         </div>
       </div>
       <div class="product-detail">
         ${priceMarkup}
+        ${productStats}
         <h3>Price history</h3>
         ${historySparklineMarkup(history.points || [], history.points?.[0]?.base_unit)}
         <p class="sheet-footnote">${icon("info")} Unit prices are normalised from recorded pack sizes. Lifecycle: ${esc(lifecycle)}${detail.missing_since ? ` since ${esc(absoluteTime(detail.missing_since))}` : ""}. Catalogue observations are not guaranteed shelf prices or stock.</p>
@@ -2316,7 +2630,10 @@
 
   // ── List / comparison view ──────────────────────────────────────────────
   function currentListKey() {
-    return state.list.slice().sort().join(",");
+    return state.list
+      .map((entry) => entry.slug)
+      .sort()
+      .join(",");
   }
 
   function bestOfferForRetailer(record, retailerId) {
@@ -2327,9 +2644,11 @@
     const groupsByStore = new Map();
     let total = 0;
     for (const { record, offer } of picks) {
-      total += Number(offer.price_cents) || 0;
+      const quantity = clampListQuantity(record.quantity);
+      const cost = offerCostForQuantity(offer, quantity);
+      total += cost.totalCents;
       if (!groupsByStore.has(offer.retailer_id)) groupsByStore.set(offer.retailer_id, []);
-      groupsByStore.get(offer.retailer_id).push({ item: record.item, offer });
+      groupsByStore.get(offer.retailer_id).push({ item: record.item, offer, quantity, cost });
     }
     const storeIds = [...groupsByStore.keys()].sort(
       (a, b) => retailerRank(a) - retailerRank(b) || a.localeCompare(b)
@@ -2341,7 +2660,7 @@
         name: retailerName(retailerId, items[0]?.offer?.retailer_name),
         color: retailerColor(retailerId),
         items,
-        subtotal: items.reduce((sum, entry) => sum + (Number(entry.offer.price_cents) || 0), 0)
+        subtotal: items.reduce((sum, entry) => sum + entry.cost.totalCents, 0)
       };
     });
     return { kind, label, total, groups, storeIds };
@@ -2354,27 +2673,45 @@
     const seen = new Set();
 
     for (const result of comparisons) {
+      const item = result.item || { slug: "", name: "Unknown item", category: "other" };
+      const slug = item.slug;
+      const quantity = listQuantity(slug);
       const offersByRetailer = new Map();
       for (const offer of result.offers || []) {
         if (!isComparableOffer(offer)) continue;
         const existing = offersByRetailer.get(offer.retailer_id);
-        if (!existing || comparePackOffers(offer, existing) < 0) {
+        if (!existing || compareOffersForQuantity(offer, existing, quantity) < 0) {
           offersByRetailer.set(offer.retailer_id, offer);
         }
       }
-      // List estimates buy one pack of each item, so pick the lowest pack spend.
+      // List estimates buy the requested quantity of each item, so pick the lowest
+      // total pack spend at that quantity (bundle prices included when cheaper).
       // Item detail still ranks by unit price to show best value per kg/L/each.
-      const cheapest = [...offersByRetailer.values()].sort(comparePackOffers)[0] || null;
-      const record = { item: result.item, cheapest, offersByRetailer };
+      const cheapest =
+        [...offersByRetailer.values()].sort((a, b) => compareOffersForQuantity(a, b, quantity))[0] || null;
+      const record = {
+        item,
+        quantity,
+        cheapest,
+        offersByRetailer,
+        loadError: result.load_error || null
+      };
       records.push(record);
-      seen.add(result.item.slug);
+      seen.add(slug);
       if (!cheapest) missing.push(record);
     }
 
-    for (const slug of state.list) {
-      if (seen.has(slug)) continue;
+    for (const entry of state.list) {
+      const slug = entry?.slug;
+      if (!slug || seen.has(slug)) continue;
       const item = getItem(slug) || { slug, name: titleCase(slug), category: "other" };
-      missing.push({ item, cheapest: null, offersByRetailer: new Map() });
+      missing.push({
+        item,
+        quantity: clampListQuantity(entry.quantity),
+        cheapest: null,
+        offersByRetailer: new Map(),
+        loadError: null
+      });
     }
 
     const priced = records.filter((record) => Boolean(record.cheapest));
@@ -2404,7 +2741,14 @@
           offer: bestOfferForRetailer(record, storeId)
         }));
         if (picks.every((pick) => Boolean(pick.offer))) {
-          oneCandidates.push({ storeId, picks, total: picks.reduce((sum, p) => sum + Number(p.offer.price_cents), 0) });
+          oneCandidates.push({
+            storeId,
+            picks,
+            total: picks.reduce(
+              (sum, p) => sum + offerCostForQuantity(p.offer, p.record.quantity).totalCents,
+              0
+            )
+          });
         }
       }
       oneCandidates.sort(
@@ -2425,8 +2769,11 @@
             const offerA = bestOfferForRetailer(record, a);
             const offerB = bestOfferForRetailer(record, b);
             let chosen = null;
-            if (offerA && offerB) chosen = comparePackOffers(offerA, offerB) <= 0 ? offerA : offerB;
-            else chosen = offerA || offerB;
+            if (offerA && offerB) {
+              chosen = compareOffersForQuantity(offerA, offerB, record.quantity) <= 0 ? offerA : offerB;
+            } else {
+              chosen = offerA || offerB;
+            }
             if (!chosen) {
               valid = false;
               break;
@@ -2434,7 +2781,10 @@
             picks.push({ record, offer: chosen });
           }
           if (!valid) continue;
-          const total = picks.reduce((sum, p) => sum + Number(p.offer.price_cents), 0);
+          const total = picks.reduce(
+            (sum, p) => sum + offerCostForQuantity(p.offer, p.record.quantity).totalCents,
+            0
+          );
           const used = new Set(picks.map((pick) => pick.offer.retailer_id));
           pairCandidates.push({ picks, total, stops: used.size, a, b });
         }
@@ -2477,12 +2827,43 @@
   }
 
   function fetchCompare(key) {
-    const requestedSlugs = state.list.slice();
+    const requestedEntries = state.list.map((entry) => ({
+      slug: entry.slug,
+      quantity: clampListQuantity(entry.quantity)
+    }));
     state.compare = { key, status: "loading", data: null, error: null };
-    api(`/v1/compare?items=${encodeURIComponent(requestedSlugs.join(","))}`)
-      .then((data) => {
+    Promise.allSettled(
+      requestedEntries.map((entry) => api(`/v1/groups/${encodeURIComponent(entry.slug)}/prices`))
+    )
+      .then((results) => {
         if (state.compare.key !== key) return;
-        state.compare = { key, status: "ready", data, error: null };
+        const comparisons = requestedEntries.map((entry, index) => {
+          const fallbackItem = getItem(entry.slug) || {
+            slug: entry.slug,
+            name: titleCase(entry.slug),
+            category: "other",
+            default_unit: "each"
+          };
+          const result = results[index];
+          if (!result || result.status !== "fulfilled") {
+            return {
+              item: fallbackItem,
+              offers: [],
+              cheapest: null,
+              load_error: result ? errorMessage(result.reason) : "No price data"
+            };
+          }
+          const data = result.value || {};
+          const group = data.group && typeof data.group === "object" ? data.group : null;
+          if (group) mergeUnitVariantsFromPriceData(entry.slug, data);
+          return {
+            item: group ? { ...fallbackItem, ...group } : fallbackItem,
+            offers: Array.isArray(data.offers) ? data.offers : [],
+            cheapest: data.cheapest || null,
+            load_error: null
+          };
+        });
+        state.compare = { key, status: "ready", data: { comparisons }, error: null };
         if (state.currentView === "list" && state.route.name !== "item") {
           renderMain("list", { preserveScroll: true });
         }
@@ -2512,16 +2893,27 @@
     return '<span class="save-pill save-pill--neutral">No single store covers every item</span>';
   }
 
+  function quantityStepperMarkup(item, quantity) {
+    const qty = clampListQuantity(quantity);
+    const name = item?.name || item?.slug || "item";
+    const slug = item?.slug || "";
+    return `<div class="qty-stepper" role="group" aria-label="Quantity for ${esc(name)}">
+      <button type="button" class="qty-step" data-action="decrement-list-quantity" data-slug="${esc(slug)}" aria-label="Decrease ${esc(name)} quantity" ${qty <= 1 ? "disabled" : ""}>−</button>
+      <span class="qty-value" aria-label="Quantity ${qty}">${qty}</span>
+      <button type="button" class="qty-step" data-action="increment-list-quantity" data-slug="${esc(slug)}" aria-label="Increase ${esc(name)} quantity" ${qty >= LIST_QUANTITY_MAX ? "disabled" : ""}>+</button>
+    </div>`;
+  }
+
   function planMarkup(plan, plans) {
     return `<div class="plan-summary">
         <div>
           <p class="eyebrow">${esc(plan.label)}</p>
-          <div class="plan-total">${money(plan.total)}</div>
+          <div class="plan-total" aria-live="polite">${money(plan.total)}</div>
           <p class="plan-stops">${icon("basket")} ${plural(plan.groups.length, "stop")} · ${esc(plan.groups.map((group) => group.name).join(" + "))}</p>
         </div>
         <div class="plan-compare">
           ${planSavingsMarkup(plan, plans)}
-          <span class="micro">One pack of each priced item · lowest pack price at each eligible stop</span>
+          <span class="micro">Requested quantities · bundle prices applied where eligible · lowest pack price at each eligible stop</span>
         </div>
       </div>
       <div class="store-groups">
@@ -2531,15 +2923,25 @@
             <span class="store-group__sum">${plural(group.items.length, "item")} · <strong>${money(group.subtotal)}</strong></span>
           </header>
           <ul class="store-items">
-            ${group.items.map(({ item, offer }) => {
+            ${group.items.map(({ item, offer, quantity, cost: entryCost }) => {
               const packSize = formatPackSize(offer, offer.name);
+              const qty = clampListQuantity(quantity);
+              const cost = entryCost || offerCostForQuantity(offer, qty);
+              const bundleNote = offer.multibuy_quantity && offer.multibuy_total_cents
+                ? ` · <span class="mini-tag mini-tag--bundle${cost.multibuyApplied ? " is-applied" : ""}">${esc(multibuyPlanNote(offer, cost))}</span>`
+                : "";
+              const unitLine = qty > 1 ? `${qty} × ${money(offer.price_cents)}` : money(offer.price_cents);
               return `<li class="store-item">
               <div class="store-item__main">
                 <button type="button" class="store-item__name" data-action="open-item" data-slug="${esc(item.slug)}" data-store="${esc(group.retailerId)}" data-offer-id="${esc(offer.public_id)}">${esc(item.name)}</button>
-                <span class="store-item__meta">${esc(offer.name)}${packSize ? ` · ${esc(packSize)}` : ""} · ${money(offer.unit_price_cents)}/${esc(offer.base_unit)}${offer.offer_kind === "promotion" ? ' · <span class="mini-tag">Special</span>' : ""}</span>
+                <span class="store-item__meta">${esc(offer.name)}${packSize ? ` · ${esc(packSize)}` : ""} · ${money(offer.unit_price_cents)}/${esc(offer.base_unit)} · qty ${qty}${offer.offer_kind === "promotion" ? ' · <span class="mini-tag">Special</span>' : ""}${bundleNote}</span>
               </div>
               <div class="store-item__side">
-                <span class="store-item__price">${money(offer.price_cents)}</span>
+                <div class="store-item__pricing">
+                  <span class="store-item__price">${money(cost.totalCents)}</span>
+                  <span class="store-item__calc">${esc(unitLine)}${cost.multibuyApplied ? ` · ${money(cost.savingsCents)} saved` : ""}</span>
+                </div>
+                ${quantityStepperMarkup(item, qty)}
                 <button type="button" class="icon-button icon-button--small" data-action="remove-from-list" data-slug="${esc(item.slug)}" aria-label="Remove ${esc(item.name)} from my list">${icon("close")}</button>
               </div>
             </li>`;
@@ -2560,11 +2962,16 @@
         <p class="micro">These stay on your list, but are left out of the estimates until an offer is fresh.</p>
       </div>
       <ul class="unpriced-list">
-        ${missing.map((record) => `<li>
+        ${missing.map((record) => {
+          const qty = clampListQuantity(record.quantity);
+          const reason = record.loadError ? `Couldn’t load prices: ${record.loadError}` : "No fresh in-stock offer";
+          return `<li>
           <button type="button" class="store-item__name" data-action="open-item" data-slug="${esc(record.item.slug)}">${esc(record.item.name)}</button>
-          <span class="micro">No fresh in-stock offer</span>
+          <span class="micro" title="${esc(reason)}">${esc(record.loadError ? "Couldn’t load prices" : "No fresh in-stock offer")}</span>
+          ${quantityStepperMarkup(record.item, qty)}
           <button type="button" class="icon-button icon-button--small" data-action="remove-from-list" data-slug="${esc(record.item.slug)}" aria-label="Remove ${esc(record.item.name)} from my list">${icon("close")}</button>
-        </li>`).join("")}
+        </li>`;
+        }).join("")}
       </ul>
     </section>`;
   }
@@ -2617,17 +3024,18 @@
       </div>
       ${planMarkup(plan, model.plans)}
       ${missingMarkup(model.missing)}
-      <p class="list-footnote">${icon("info")} Estimate buys one pack of each priced item and picks the lowest pack price at each eligible store; unit prices show pack value. Prices are not guaranteed shelf prices or stock.</p>`;
+      <p class="list-footnote">${icon("info")} Estimate reflects requested quantities and applies bundle prices where eligible, picking the lowest pack price at each eligible store; unit prices show pack value. Prices are not guaranteed shelf prices or stock.</p>`;
   }
 
   function listViewMarkup() {
-    const count = state.list.length;
+    const count = totalListQuantity();
+    const itemCount = state.list.length;
     return `<section class="page-view list-view" aria-labelledby="list-heading">
       <div class="page-heading">
         <div>
           <p class="eyebrow">Your weekly shortlist</p>
           <h1 id="list-heading">My list ${count ? `<span class="heading-count">${count}</span>` : ""}</h1>
-          <p class="page-dek">Pick a plan that matches how many shops you’ll actually do. Every estimate uses fresh offers only.</p>
+          <p class="page-dek">Pick a plan that matches how many shops you’ll actually do. Every estimate uses fresh offers only${itemCount ? ` · ${plural(itemCount, "item")}` : ""}.</p>
         </div>
         <div class="page-actions">
           <button type="button" class="btn btn-outline" data-action="copy-list" ${count ? "" : "disabled"}>${icon("basket")} Copy list</button>
@@ -2648,14 +3056,54 @@
     </section>`;
   }
 
+  function syncCompareAfterListRemoval(slug) {
+    if (!state.list.length) {
+      state.compare = { key: null, status: "idle", data: null, error: null };
+      state.lastListModel = null;
+      return;
+    }
+    if (!state.compare || state.compare.status !== "ready" || !state.compare.data) return;
+    const comparisons = (state.compare.data.comparisons || []).filter(
+      (result) => result.item?.slug !== slug
+    );
+    state.compare = {
+      ...state.compare,
+      key: currentListKey(),
+      data: { ...state.compare.data, comparisons }
+    };
+  }
+
   function removeListItem(slug) {
-    if (!state.list.includes(slug)) return;
-    state.list = state.list.filter((item) => item !== slug);
+    if (!isInList(slug)) return;
+    state.list = state.list.filter((entry) => entry.slug !== slug);
+    syncCompareAfterListRemoval(slug);
     saveList();
     const item = getItem(slug);
     toast(`${item?.name || "Item"} removed from your list`);
     if (state.currentView === "list") {
       renderMain("list", { preserveScroll: true });
+    }
+  }
+
+  function adjustListItemQuantity(slug, delta) {
+    const entry = listEntry(slug);
+    if (!entry) return;
+    const current = clampListQuantity(entry.quantity);
+    const nextQuantity = clampListQuantity(current + Number(delta || 0));
+    if (nextQuantity === current) return;
+    const item = getItem(slug);
+    state.list = state.list.map((candidate) =>
+      candidate.slug === slug ? { ...candidate, quantity: nextQuantity } : candidate
+    );
+    saveList();
+    toast(`${item?.name || titleCase(slug)} quantity ${nextQuantity}`);
+    if (state.currentView === "list") {
+      renderMain("list", { preserveScroll: true });
+      const action = Number(delta) > 0 ? "increment-list-quantity" : "decrement-list-quantity";
+      const button = $$(`[data-action="${action}"]`).find(
+        (node) => node.getAttribute("data-slug") === slug
+      );
+      if (button && !button.disabled) button.focus();
     }
   }
 
@@ -2673,11 +3121,12 @@
   function toggleListItem(slug) {
     if (!slug) return;
     const item = getItem(slug);
-    if (state.list.includes(slug)) {
-      state.list = state.list.filter((entry) => entry !== slug);
+    if (isInList(slug)) {
+      state.list = state.list.filter((entry) => entry.slug !== slug);
+      syncCompareAfterListRemoval(slug);
       toast(`${item?.name || "Item"} removed from your list`);
     } else {
-      state.list = [...state.list, slug];
+      state.list = [...state.list, { slug, quantity: 1 }];
       toast(`${item?.name || "Item"} added to your list`);
     }
     saveList();
@@ -2696,22 +3145,30 @@
       lines.push(`${plan.label}: ${money(plan.total)} · ${plan.groups.map((group) => group.name).join(" + ")}`);
       for (const group of plan.groups) {
         lines.push("", `${group.name} — ${money(group.subtotal)}`);
-        for (const { item, offer } of group.items) {
+        for (const { item, offer, quantity, cost: entryCost } of group.items) {
           const packSize = formatPackSize(offer, offer.name);
-          lines.push(`- ${item.name}: ${offer.name}${packSize ? ` (${packSize})` : ""} — ${money(offer.price_cents)} (${money(offer.unit_price_cents)}/${offer.base_unit})`);
+          const qty = clampListQuantity(quantity);
+          const cost = entryCost || offerCostForQuantity(offer, qty);
+          const bundleNote = cost.multibuyApplied && offer.multibuy_quantity && offer.multibuy_total_cents
+            ? ` · ${multibuyLabel(offer)} applied`
+            : "";
+          lines.push(`- ${item.name} × ${qty}: ${offer.name}${packSize ? ` (${packSize})` : ""} — ${money(cost.totalCents)} (${money(offer.unit_price_cents)}/${offer.base_unit})${bundleNote}`);
         }
       }
       if (model.missing.length) {
         lines.push("", "No fresh price yet:");
-        for (const record of model.missing) lines.push(`- ${record.item.name}`);
+        for (const record of model.missing) {
+          lines.push(`- ${record.item.name} × ${clampListQuantity(record.quantity)}`);
+        }
       }
     } else {
-      for (const slug of state.list) {
+      for (const entry of state.list) {
+        const slug = entry.slug;
         const item = getItem(slug);
-        lines.push(`- ${item ? item.name : titleCase(slug)}`);
+        lines.push(`- ${item ? item.name : titleCase(slug)} × ${clampListQuantity(entry.quantity)}`);
       }
     }
-    lines.push("", "One pack of each priced item at the lowest pack price; catalogue prices are not guaranteed shelf prices or stock.");
+    lines.push("", "Estimate reflects requested quantities and applies bundle prices where eligible at the lowest pack price; catalogue prices are not guaranteed shelf prices or stock.");
     return lines.join("\n");
   }
 
@@ -2735,9 +3192,7 @@
     return ok;
   }
 
-  async function copyList() {
-    if (!state.list.length) return;
-    const text = buildCopyText();
+  async function copyTextToClipboard(text) {
     let copied = false;
     if (navigator.clipboard && window.isSecureContext) {
       try {
@@ -2748,10 +3203,35 @@
       }
     }
     if (!copied) copied = fallbackCopy(text);
+    return copied;
+  }
+
+  async function copyList() {
+    if (!state.list.length) return;
+    const text = buildCopyText();
+    const copied = await copyTextToClipboard(text);
     if (copied) {
       toast("Shopping list copied to clipboard");
     } else {
       window.prompt("Copy your shopping list", text);
+    }
+  }
+
+  async function shareCurrentUrl({ title = "cheapchop", text = "" } = {}) {
+    const url = location.href;
+    if (typeof navigator.share === "function") {
+      try {
+        await navigator.share({ title, text: text || title, url });
+        return;
+      } catch (error) {
+        if (error && error.name === "AbortError") return;
+      }
+    }
+    const copied = await copyTextToClipboard(url);
+    if (copied) {
+      toast("Link copied to clipboard");
+    } else {
+      window.prompt("Copy this link", url);
     }
   }
 
@@ -2887,6 +3367,110 @@
     ${state.sourcesError ? `<p class="source-warning">${icon("alert")} ${esc(state.sourcesError)}</p>` : ""}`;
   }
 
+  function runSourceLabel(run) {
+    const id = String(run?.source_id || "");
+    if (!id) return "Unknown source";
+    if (id === "manual") return "Manual entries";
+    return titleCase(id);
+  }
+
+  function runOfferDetail(run) {
+    const catalogue = Number(run?.catalogue_offer_count) || 0;
+    const tracked = Number(run?.tracked_offer_count) || 0;
+    const manual = Number(run?.manual_offer_count) || 0;
+    const total = Number(run?.offer_count) || catalogue + tracked + manual;
+    const bits = [];
+    if (catalogue + tracked + manual > 0) {
+      if (catalogue) bits.push(`${catalogue} catalogue`);
+      if (tracked) bits.push(`${tracked} tracked`);
+      if (manual) bits.push(`${manual} manual`);
+    }
+    return { total, detail: bits.join(" · ") };
+  }
+
+  function runRowMarkup(run) {
+    const status = sourceStatusClass(run?.status);
+    const offers = runOfferDetail(run);
+    const errors = Number(run?.error_count) || 0;
+    const runId = String(run?.id || "").slice(0, 8);
+    return `<tr>
+      <td>
+        <span class="run-source">${esc(runSourceLabel(run))}</span>
+        <span class="micro run-meta"><code>${esc(runId)}</code>${run?.replay_of_run_id ? " · replay" : ""} · parser v${esc(run?.parser_version ?? "?")}</span>
+      </td>
+      <td><span class="status-pill status-pill--${status}">${esc(sourceStatusLabel(run?.status))}</span></td>
+      <td>
+        <span class="run-time">${timeAgoEl(run?.started_at)}</span>
+        ${run?.finished_at ? `<span class="micro run-meta">finished ${timeAgoEl(run.finished_at)}</span>` : `<span class="micro run-meta">in progress</span>`}
+      </td>
+      <td>
+        <strong>${esc(String(offers.total))}</strong>
+        ${offers.detail ? `<span class="micro run-meta">${esc(offers.detail)}</span>` : ""}
+      </td>
+      <td>${errors ? `<span class="run-errors">${esc(String(errors))}</span>` : "0"}</td>
+    </tr>`;
+  }
+
+  function runsMarkup() {
+    if (state.runsError && !Array.isArray(state.runs)) {
+      return `<div class="inline-empty inline-empty--compact">
+        <span class="inline-empty__art" aria-hidden="true">📜</span>
+        <h3>Couldn’t load recent runs.</h3>
+        <p>${esc(state.runsError)}</p>
+        <button type="button" class="btn btn-outline" data-action="retry-runs">${icon("refresh")} Try again</button>
+      </div>`;
+    }
+    if (state.runs === null) {
+      return `<div class="loading-card loading-card--inline"><span class="spinner" aria-hidden="true"></span><p>Loading recent ingestion runs…</p></div>`;
+    }
+    const runs = Array.isArray(state.runs) ? state.runs : [];
+    if (!runs.length) {
+      return `<div class="inline-empty inline-empty--compact">
+        <span class="inline-empty__art" aria-hidden="true">📜</span>
+        <h3>No ingestion runs recorded yet.</h3>
+        <p>Recent runs will appear here after the next scheduled or manual ingestion.</p>
+      </div>${state.runsError ? `<p class="source-warning">${icon("alert")} ${esc(state.runsError)}</p>` : ""}`;
+    }
+    return `<div class="runs-table-wrap" role="region" aria-label="Recent ingestion runs" tabindex="0">
+      <table class="runs-table">
+        <thead>
+          <tr><th scope="col">Source</th><th scope="col">Status</th><th scope="col">Started</th><th scope="col">Offers</th><th scope="col">Errors</th></tr>
+        </thead>
+        <tbody>
+          ${runs.map(runRowMarkup).join("")}
+        </tbody>
+      </table>
+    </div>
+    ${state.runsError ? `<p class="source-warning">${icon("alert")} ${esc(state.runsError)}</p>` : ""}`;
+  }
+
+  async function fetchRuns() {
+    const seq = ++state.runsSeq;
+    state.runsLoading = true;
+    state.runsError = null;
+    const panel = $("#runs-panel");
+    if (panel) panel.innerHTML = runsMarkup();
+    try {
+      const data = await api("/v1/runs?limit=20");
+      if (seq !== state.runsSeq) return;
+      state.runs = Array.isArray(data?.runs) ? data.runs : [];
+      state.runsError = null;
+    } catch (error) {
+      if (seq !== state.runsSeq) return;
+      state.runsError = errorMessage(error);
+    } finally {
+      if (seq === state.runsSeq) {
+        state.runsLoading = false;
+        const target = $("#runs-panel");
+        if (target) target.innerHTML = runsMarkup();
+      }
+    }
+  }
+
+  function ensureRunsLoaded() {
+    if (state.runs === null && !state.runsLoading && !state.runsError) fetchRuns();
+  }
+
   function dataViewMarkup() {
     return `<section class="page-view data-view" aria-labelledby="data-heading">
       <div class="page-heading">
@@ -2900,16 +3484,28 @@
         </div>
       </div>
       <div class="data-layout">
-        <section class="data-panel" aria-labelledby="sources-title">
-          <div class="panel-heading">
-            <div>
-              <p class="eyebrow">Source health</p>
-              <h2 id="sources-title">Source status</h2>
+        <div class="data-main">
+          <section class="data-panel" aria-labelledby="sources-title">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">Source health</p>
+                <h2 id="sources-title">Source status</h2>
+              </div>
+              <span class="micro">One row per source and retailer; manual entries never overwrite automated health.</span>
             </div>
-            <span class="micro">One row per source and retailer; manual entries never overwrite automated health.</span>
-          </div>
-          ${sourcesMarkup()}
-        </section>
+            ${sourcesMarkup()}
+          </section>
+          <section class="data-panel data-panel--runs" aria-labelledby="runs-title">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">Ingestion history</p>
+                <h2 id="runs-title">Recent ingestion runs</h2>
+              </div>
+              <span class="micro">Newest first · offers and errors per run.</span>
+            </div>
+            <div id="runs-panel" aria-live="polite">${runsMarkup()}</div>
+          </section>
+        </div>
         <aside class="data-side">
           <section class="info-card" aria-labelledby="watches-title">
             <p class="eyebrow">Price watches</p>
@@ -2923,7 +3519,7 @@
             <ul class="rule-list">
               <li><strong>Automated offers</strong> stay fresh for the source window after a successful check — 30 hours for tracked/mapped items, while bulk catalogue offers use their source window (ALDI 8 hours, IGA 18 hours, Coles 7 days). A failed run lets them age out.</li>
               <li><strong>Manual entries</strong> stay fresh through <code>valid_until</code> when set, otherwise for 14 days from <code>observed_at</code>. Re-importing unchanged YAML doesn’t reset the clock.</li>
-              <li><strong>Promotions without an end date</strong> expire at the next Tuesday 23:59 Australia/Sydney. Multibuy offers are shown, but ranking uses the single-pack unit price.</li>
+              <li><strong>Promotions without an end date</strong> expire at the next Tuesday 23:59 Australia/Sydney. Multibuy offers are shown and list estimates apply bundle prices where eligible; offer ranking uses the single-pack unit price.</li>
             </ul>
           </section>
           <section class="info-card">
@@ -2991,6 +3587,7 @@
     }
     state.specialsSearchSeq += 1;
     state.specialsQuery = "";
+    syncSpecialsHash();
     const input = $("#specials-search");
     if (input) {
       input.value = "";
@@ -3044,6 +3641,7 @@
     if (input) {
       input.addEventListener("input", () => {
         state.specialsQuery = input.value;
+        syncSpecialsHash();
         state.specialsSeq += 1;
         const clear = $("#specials-search-clear");
         if (clear) clear.hidden = !state.specialsQuery;
@@ -3066,6 +3664,7 @@
     if (select) {
       select.addEventListener("change", () => {
         state.specialsSort = SPECIALS_SORT_LABELS[select.value] ? select.value : "discount";
+        syncSpecialsHash();
         fetchSpecials({ append: false });
       });
     }
@@ -3490,6 +4089,9 @@
       updateRecipesView();
       ensureRecipesLoaded();
     }
+    if (name === "data") {
+      ensureRunsLoaded();
+    }
     if (name === "catalogue" && !(state.loading && !state.items) && Array.isArray(state.items) && state.items.length) {
       bindCatalogueControls();
       updateCatalogueResults();
@@ -3512,6 +4114,7 @@
 
   function handleInitialRoute() {
     state.route = parseRoute();
+    applyRouteFilters(state.route);
     if (state.route.name === "item") {
       renderMain("catalogue");
       openItemDialog(state.route.slug);
@@ -3528,11 +4131,7 @@
   function handleHashChange() {
     const previous = state.route;
     const next = parseRoute();
-    if (
-      previous.name === next.name &&
-      previous.slug === next.slug &&
-      previous.publicId === next.publicId
-    ) {
+    if (routesEqual(previous, next)) {
       return;
     }
     state.route = next;
@@ -3553,10 +4152,31 @@
       return;
     }
 
+    const wasCatalogue = previous.name === "catalogue";
+    const wasSpecials = previous.name === "specials";
+    const catalogueFiltersChanged =
+      (previous.q || "") !== (next.q || "") ||
+      (previous.category || "all") !== (next.category || "all");
+    const specialsFiltersChanged =
+      (previous.q || "") !== (next.q || "") ||
+      (previous.sort || "discount") !== (next.sort || "discount") ||
+      (previous.retailer || "all") !== (next.retailer || "all") ||
+      (previous.category || "all") !== (next.category || "all");
+    if (next.name === "catalogue" || next.name === "specials") {
+      applyRouteFilters(next);
+    }
+    if (next.name === "specials" && (!wasSpecials || specialsFiltersChanged)) {
+      fetchSpecials({ append: false });
+    }
+
     const previousWasOverlay = isOverlayRoute(previous);
     closeItemDialogSilently();
     const sameView = state.currentView === next.name;
     renderMain(next.name, { preserveScroll: previousWasOverlay && sameView });
+    if (next.name === "catalogue" && (!wasCatalogue || catalogueFiltersChanged)) {
+      fetchGroupsPage({ append: false });
+      scheduleProductSearch(state.query);
+    }
     if (!previousWasOverlay || !sameView) window.scrollTo({ top: 0, behavior: "auto" });
   }
 
@@ -3583,10 +4203,16 @@
       state.refreshQueued = true;
       return;
     }
+    if (initial) {
+      state.route = parseRoute();
+      applyRouteFilters(state.route);
+    }
     state.refreshing = true;
     state.loading = true;
     state.itemsError = null;
     state.sourcesError = null;
+    state.runsError = null;
+    state.runsLoading = false;
     state.cacheEpoch += 1;
     state.priceCache.clear();
     state.pricePromises.clear();
@@ -3622,9 +4248,10 @@
     }
 
     try {
-      const [itemsResult, sourcesResult] = await Promise.allSettled([
+      const [itemsResult, sourcesResult, runsResult] = await Promise.allSettled([
         api(`/v1/groups?${groupQueryString(0)}`),
-        api("/v1/sources")
+        api("/v1/sources"),
+        api("/v1/runs?limit=20")
       ]);
 
       if (itemsResult.status === "fulfilled") {
@@ -3650,6 +4277,13 @@
         state.sourcesError = null;
       } else {
         state.sourcesError = errorMessage(sourcesResult.reason);
+      }
+
+      if (runsResult.status === "fulfilled") {
+        state.runs = Array.isArray(runsResult.value?.runs) ? runsResult.value.runs : [];
+        state.runsError = null;
+      } else {
+        state.runsError = errorMessage(runsResult.reason);
       }
     } finally {
       state.loading = false;
@@ -3724,6 +4358,7 @@
       case "clear-search": {
         event.preventDefault();
         state.query = "";
+        syncCatalogueHash();
         const input = $("#catalogue-search");
         if (input) {
           input.value = "";
@@ -3740,6 +4375,7 @@
         event.preventDefault();
         state.query = "";
         state.category = "all";
+        syncCatalogueHash();
         const input = $("#catalogue-search");
         if (input) input.value = "";
         const clear = $(".search-clear");
@@ -3781,12 +4417,14 @@
       case "filter-specials-retailer": {
         event.preventDefault();
         state.specialsRetailer = actionEl.getAttribute("data-value") || "all";
+        syncSpecialsHash();
         fetchSpecials({ append: false });
         break;
       }
       case "filter-specials-category": {
         event.preventDefault();
         state.specialsCategory = actionEl.getAttribute("data-value") || "all";
+        syncSpecialsHash();
         fetchSpecials({ append: false });
         break;
       }
@@ -3806,6 +4444,7 @@
         state.specialsRetailer = "all";
         state.specialsCategory = "all";
         state.specialsSort = "discount";
+        syncSpecialsHash();
         const input = $("#specials-search");
         if (input) input.value = "";
         const clear = $("#specials-search-clear");
@@ -3989,6 +4628,29 @@
         removeListItem(actionEl.getAttribute("data-slug"));
         break;
       }
+      case "increment-list-quantity": {
+        event.preventDefault();
+        adjustListItemQuantity(actionEl.getAttribute("data-slug"), 1);
+        break;
+      }
+      case "decrement-list-quantity": {
+        event.preventDefault();
+        adjustListItemQuantity(actionEl.getAttribute("data-slug"), -1);
+        break;
+      }
+      case "share-link": {
+        event.preventDefault();
+        shareCurrentUrl({
+          title: actionEl.getAttribute("data-share-title") || document.title,
+          text: "cheapchop price details"
+        });
+        break;
+      }
+      case "retry-runs": {
+        event.preventDefault();
+        fetchRuns();
+        break;
+      }
       case "retry-compare": {
         event.preventDefault();
         const key = currentListKey();
@@ -4001,12 +4663,13 @@
           .split(",")
           .map((slug) => slug.trim())
           .filter(Boolean);
-        const missing = [...new Set(slugs)].filter((slug) => !state.list.includes(slug));
+        const savedSlugs = listSlugSet(state.list);
+        const missing = [...new Set(slugs)].filter((slug) => !savedSlugs.has(slug));
         if (!missing.length) {
           toast("All ingredients are already in your list");
           break;
         }
-        state.list = [...state.list, ...missing];
+        state.list = [...state.list, ...missing.map((slug) => ({ slug, quantity: 1 }))];
         saveList();
         updateListBadges();
         toast(`${missing.length} ingredient${missing.length === 1 ? "" : "s"} added to your list`);
@@ -4049,6 +4712,7 @@
       if (categoryEl) {
         event.preventDefault();
         state.category = categoryEl.getAttribute("data-filter-category") || "all";
+        syncCatalogueHash();
         updateCatalogueResults();
         queueGroupReload(0);
         return;
