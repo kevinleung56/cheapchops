@@ -21,6 +21,7 @@ Retailer products are stored and searchable directly, with deterministic semanti
 - `docs/specs/2026-12-28-coles-anti-bot-session-design.md` — Coles browser-minted session (`curl_cffi` + one-shot SeleniumBase bootstrap) design.
 - `docs/plans/2026-12-26-cheapchop-catalogue-v1.md` — implementation plan.
 - `docs/plans/2026-12-26-adaptive-ingestion-scheduler.md` — adaptive scheduler implementation plan.
+- `docs/roadmap.md` — prioritised roadmap: stabilise operations, then catalogue trust and coverage, then shopper value.
 - `docs/hosting-options.md` — 2026 desk research on free/low-cost hosting for API, Postgres, scheduler and PWA.
 - `docs/phase0-report.md` — live access probes (including time-separated pass 2) and coverage notes.
 

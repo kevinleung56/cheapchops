@@ -1,0 +1,169 @@
+# cheapchop roadmap
+
+- **Status:** Proposed — 2027-01-01.
+- **Baseline:** deployed state recorded in `AGENTS.md` on 2026-12-29 (verify live numbers before relying on them).
+- **Scope:** the personal, non-commercial Australian grocery price catalogue and PWA in this repository.
+
+Horizons are sequence, not dates: finish a horizon (or the items that unblock the next one) before pulling work forward. Anything that touches production or spends money needs the user's approval first. Each item states why it matters, the scope, and what "done" looks like.
+
+## Where cheapchop is today
+
+- **Catalogue core is live and product-first.** About 36,400 current retailer SKUs (36,373 fresh at last built snapshot; Coles 24,686/24,686 fresh) across ALDI, Coles and IGA Shop Online, plus manual YAML entries.
+- **Grouping works deterministically.** 1,296 active groups (12 curated, 1,284 auto), 764 listed groups / 587 family cards, 23,393 comparable memberships, and 0 pet/non-food contaminated comparable memberships after the 2026-12-29 guardrail pass. Unknown products stay searchable but ungrouped; low-confidence members are `similar` only.
+- **Serving is fast and precomputed.** `/v1/groups` is served from a worker-built snapshot rebuilt every 10 minutes and hot-swapped into the API; warm internal group queries are 2–3 ms and public group TTFB is about 0.12–0.39 s. Other reads use SWR pre-serialized caches.
+- **Ingestion is scheduled in a forked worker.** Tick every 5 minutes; Coles GraphQL catalogue daily (15:13 UTC) and price batches of 350 IDs every 15 minutes (minutes 7/22/37/52, about 18 h full cycle against a 48 h freshness window); ALDI every 4 h; IGA sweep up to 5 pages per tick (about 1.7 h for 100 pages); group snapshot every 10 minutes. `main` is 88 commits ahead of `origin/main`; recent Coles `blocked_hint` fix is not pushed.
+- **PWA covers catalogue, specials, recipes, list/plan, local watches, product history and data/source health.** Lists and watches live only in browser `localStorage`. Server-side price-target delivery, favourites, `/v1/runs`, 30-day stats and equivalents history are deferred (see `README.md`).
+- **Operations are single-VM.** Oracle Cloud Always Free AMD micro (`cheapchop-amd`; A1 2 OCPU/12 GB is out of capacity), Cloudflare Tunnel to `shop.kevinleung.me`, local Postgres dumps with an unconfigured optional rsync target, no off-host backup, no alert channel.
+- **Test baseline has known noise.** 373 collected offline tests, with 11 pre-existing date-sensitive failures caused by fixtures hard-coding a December 2026 "now".
+
+## Guardrails (apply to every item)
+
+- Personal, non-commercial posture: no public redistribution, paid API plans, credits or billing unless the user deliberately changes posture and gets licensed/official data.
+- Access boundaries stay: robots-allowed/public paths only, no login or paywall bypass, no CAPTCHA/human-verification solving or solver services, no proxies or managed unblockers, no Coles `/search/` or ALDI `/results`, polite volume. A blocked run fails safe and cools down.
+- Trust over coverage: mis-grouped offers must never appear as comparable "cheapest equivalents". Confidence (`>= 0.75`), provenance, freshness and `is_comparable` rules stay explicit.
+- Keep the stack lean: Python 3.12, FastAPI, PostgreSQL 16, plain no-build PWA. No queues, search clusters, microservices or extra stateful services without a measured need.
+- Do not deploy or change production without user approval; never commit secrets, raw snapshots, cookies or personal paths.
+
+## Roadmap at a glance
+
+| Horizon | Theme | Outcome | Items |
+| --- | --- | --- | --- |
+| **Now** | Make the live system dependable | Green builds, recoverable data, failures that announce themselves | 1–5 |
+| **Next** | Catalogue trust and coverage | Fewer grouping errors and blind spots, clear data lifecycle | 6–10 |
+| **Later** | Shopper value and reach | Answers "is this a good price?", works across devices, handles real shopping trips | 11–15 |
+
+## Now — make the live system dependable
+
+### 1. Restore a green, deterministic test baseline
+
+- **Why:** 11 date-sensitive failures predate every change. They hide regressions and will multiply as wall-clock time moves further from the fixtures' December 2026 dates.
+- **Scope:** introduce one injectable/frozen clock for fixtures and freshness-sensitive services; fix affected tests; confirm the full suite against PostgreSQL 16 locally and in CI.
+- **Done when:** `.venv/bin/pytest -q` passes completely on a clean database and in CI, with no test depending on the real current date.
+
+### 2. Push, record and verify what is live
+
+- **Why:** `main` is 88 commits ahead of `origin/main`; recent Coles blocked-hint handling (`b1c07f2`) and docs are local only. The public repo is also the off-site copy of the code and CI history.
+- **Scope:** push reviewed commits; get CI green; record the running commit and image digest in `AGENTS.md`; verify whether the blocked-hint precedence fix is deployed and deploy it with user approval if not.
+- **Done when:** `origin/main` matches local, CI is green, `AGENTS.md` names the live commit/image, and a post-deploy smoke check covers `/health`, `/v1/groups` and `/v1/sources`.
+
+### 3. Off-host backup and a restore drill
+
+- **Why:** Postgres dumps and raw snapshots exist only on the same VM. `scripts/backup.sh` has an optional `CHEAPCHOP_BACKUP_RSYNC` target that is not configured, and a dump has never been restore-tested.
+- **Scope:** pick an off-host destination (object storage or rsync host); back up the Postgres dump, `/data/raw` and `/data/state` (cookie jar + GraphQL runtime config; `/data/cache` is regenerable); define retention; restore into a fresh Postgres and data volume and boot API/worker from it; add a stale-backup check.
+- **Done when:** the restore drill is documented and verified end-to-end, backups land off-host, and an alert fires when the newest dump is older than the agreed threshold.
+
+### 4. Alerting for silent failure
+
+- **Why:** source blocks/cooldowns, stale freshness windows, failed worker children, missed snapshot rebuilds and missed backups are only visible if someone opens the Data view. A silent Coles block would quietly age out most of the catalogue.
+- **Scope:** one minimal, env-configured alert transport (webhook, Telegram or email; off by default in tests); trigger on source `blocked`/`failed`, no successful run inside a source's freshness window, worker or snapshot staleness, backup staleness and worker child crashes; include current freshness summary and next retry time.
+- **Done when:** a test alert and one live event are delivered, and the failure modes above are covered by tests.
+
+### 5. Source resilience runbook and fallback verification
+
+- **Why:** Coles' GraphQL gateway is undocumented and was challenged on 2026-12-29 (533 s bootstrap run, cooldown until 19:46 AEDT). Runtime key rotation needs a fresh page snapshot, and retailer pages change. Recovery knowledge currently lives in `AGENTS.md` prose.
+- **Scope:** write per-source recovery steps (challenge, blocked cooldown, runtime-config loss, schema change, freshness breach); test the cookie-bootstrap path; confirm cooldown skip prevents repeated requests; confirm stale offers age out and manual entries remain the fallback; set freshness SLOs per source (Coles 48 h, ALDI 8 h, IGA 18 h).
+- **Done when:** the runbook is in `docs/` and a recovery drill (or tabletop check against live health) is recorded; blocked outcomes are classified correctly and covered by tests.
+
+## Next — catalogue trust and coverage
+
+### 6. Grouping quality programme: measure, clean up, optional semantic assist
+
+- **Why:** the deterministic classifier is clean on pet/non-food contamination, but large families remain fragmented (Rice 213, Pasta 314, Soft Drink 356, Chicken 194) and unknown products stay ungrouped. Semantic/LLM assistance from the 2026-12-26 direction is still unbuilt, and GTIN cross-retailer coverage is partial.
+- **Scope:** track `groups audit` metrics as a dashboard/dated baseline; add an offline regression corpus of product titles to expected family/confidence; clean up the largest residual families; optionally add a suggestions-only semantic/LLM layer with provenance and a cost cap — suggestions stay `similar`/review and never auto-become comparable memberships; extract barcodes wherever retailers expose them and grow `gtin-*` exact groups.
+- **Done when:** before/after metrics are recorded, the regression corpus passes, pet/non-food comparable contamination stays 0, and any semantic layer ships as review-only with tests.
+
+### 7. Group correction workflow and hierarchy
+
+- **Why:** corrections exist only through `groups assign`, `groups unassign` and `groups merge`; audit findings have no review loop, and the direction's group hierarchy (`Dairy → Yoghurt → Greek yoghurt`) is unrealised.
+- **Scope:** make misgroupings discoverable from audit and reviewable in a repeatable flow (CLI-first is fine; add a PWA correction action only if the CLI flow proves insufficient); expose correction provenance; add derived category hierarchy/facets to the snapshot and API; keep manual/exclusion overrides surviving rebuilds.
+- **Done when:** an operator can find, review and resolve a misgrouping end-to-end, hierarchy appears in API/snapshot, and override durability has tests.
+
+### 8. Retire or explicitly freeze the legacy canonical layer
+
+- **Why:** `/v1/items`, `/v1/items/{slug}/prices`, `/v1/compare`, `canonical_items`, `sku_matches`, `config/seed/canonical_items.yml`, `mappings.yml` and the mapping CLI remain from the v1 canonical model. Curated groups and the product-first model cover the same ground, leaving two parallel concepts to maintain and document.
+- **Scope:** make an explicit call — migrate remaining canonical items and mappings to curated groups/recipes and deprecate the legacy endpoints/tables with a transition period, or freeze them and label them legacy-only. Update seeds, CLI, README, API table and tests either way.
+- **Done when:** the decision is recorded in a spec, and the code, docs and API agree with no ambiguous half-supported path left.
+
+### 9. Broader store and retailer coverage, within access rules
+
+- **Why:** IGA is pinned to Locali by Romeo's IGA (store 82212), Woolworths is not implemented, ALDI lacks scope-based removal/reconciliation, and approximate-weight mappings still need review.
+- **Scope:** a Woolworths discovery spike only if reachable under the same boundaries (site was disrupted in December 2026; no anti-bot bypass); evaluate one or two additional IGA stores/locations or clearly document the single-store limitation; add scope-limited ALDI removal so absent products can leave comparable inventory; review approximate-weight mappings (e.g. Kent pumpkin, yellow nectarines).
+- **Done when:** each source added has adapter tests, lifecycle/sweep handling, freshness config and documented posture; anything unreachable under the posture is recorded as explicitly out of scope.
+
+### 10. Freshness and history policy review
+
+- **Why:** freshness tiers, the 7-day catalogue comparison cap and 6-month/30-day retention are implemented, but the long-tail history policy (full history vs latest/change-only for non-watched catalogue offers) is still open and the database will keep growing.
+- **Scope:** measure growth and query cost with live numbers; decide per-tier history retention/rollups (watched and curated keep full history; long-tail catalogue may keep latest/change-only or shorter retention); align `maintenance prune` and health windows with the decision; note how this feeds price intelligence.
+- **Done when:** policy is documented and enforced in config/prune, with tests and a sizing review.
+
+## Later — shopper value and reach
+
+### 11. Price intelligence ("is this a good price?")
+
+- **Why:** six months of observations are retained but only exposed as a per-product sparkline. Shoppers need 30-day low/high/average, typical price and honest discount signals; deferred 30-day stats and equivalents history are the natural next API additions.
+- **Scope:** aggregate stats from observations for groups/products (and equivalents history); surface "lowest in 30 days", "typical price" and verified discount badges in the PWA; add a biggest-real-savings report; no price forecasting in this horizon.
+- **Done when:** stats endpoints are tested against fixtures, PWA badges use clear thresholds, and reads stay within the cached materialized path without hurting latency budgets.
+
+### 12. Server-side lists, watches and alert delivery
+
+- **Why:** lists and watches are per-browser `localStorage`; server-side price-target delivery and favourites are deferred. Switching devices loses them, and alerts only appear while the app is open.
+- **Scope:** choose the smallest identity model that fits the personal app (device pairing or magic link rather than full accounts, unless sharing expands); store lists/watches server-side; have the worker evaluate fresh offers after price refreshes/snapshots and send an email, Telegram or web-push digest; support sync and unsubscribe/manage; keep writes authenticated.
+- **Done when:** a watch created in the PWA survives a device change and fires once against a test price match, management/unsubscribe works, and no public write path exists without auth.
+
+### 13. Meal planning and basket optimisation
+
+- **Why:** recipes (one per shop, seeded) and the list planner exist, but `compare` ignores multibuy savings, recipes are static, and "what can I cook from what's on special" is not answered.
+- **Scope:** multibuy-aware plan/comparison where a promotion genuinely lowers cost; regenerate recipes from live specials with dietary/seasonal tags; ingredient swaps when an ingredient is missing or stale; a "use what's on special" view; preserve pack-total vs portion-cost honesty.
+- **Done when:** at least one plan path accounts for multibuy savings with tests, regenerated recipes are grounded in live grouped offers, and portion vs pack totals remain correct.
+
+### 14. PWA and API polish
+
+- **Why:** the PWA is solid but some useful paths are missing or deferred: `/v1/runs`, GTIN/barcode lookup, shareable links, offline writes, accessibility polish.
+- **Scope:** barcode lookup from `/v1/products` search; shareable group/special/product deep links; offline-resilient list edits; accessibility and mobile pass; `/v1/runs` and OpenAPI examples; keep the no-build, cached-asset shell constraint.
+- **Done when:** each small item ships with its offline asset/JS check and an accessibility check.
+
+### 15. Hosting resilience and portability
+
+- **Why:** production is one Oracle Always Free AMD micro; OCI A1 capacity has been unavailable; all state is on one VM; fallback hosts were researched in `docs/hosting-options.md`.
+- **Scope:** periodically check OCI A1 capacity and migrate if available; keep the Compose stack portable; verify a rebuild-from-backup on an alternate host using the item 3 drill; log the decision if staying on the micro.
+- **Done when:** A1 migration is done or the decision is recorded, and an alternate-host restore is documented and tested.
+
+## Non-goals and anti-goals (unless the posture changes)
+
+- Public/commercial redistribution, paid API plans/credits/billing, or multi-tenant SaaS.
+- Any access work that bypasses logins/paywalls, solves CAPTCHAs or human verification, uses proxies/managed unblockers, or exceeds personal-use polite volume.
+- Real-time stock or checkout integration; price forecasting (history and stats come first).
+- Replacing PostgreSQL or the single codebase with queues, search clusters or microservices without a measured need.
+- Accounts or notifications as a prerequisite for core catalogue trust.
+- Letting low-confidence or unreviewed matches count as comparable products.
+
+## Decision backlog (needs user input before starting)
+
+| Decision | Affects | Suggested default |
+| --- | --- | --- |
+| Stay strictly personal or share with a wider private group? | 12, 8, legal/licensing posture | Strictly personal until asked otherwise |
+| Off-host backup destination | 3 | Any configured rsync target or object storage; verify with restore drill |
+| Alert channel | 4 | Env-configured webhook/Telegram; disabled by default |
+| History tiering for long-tail catalogue offers | 10, 11 | Full history for watched/curated; lighter retention for rest |
+| Legacy canonical layer: retire or freeze? | 8 | Retire after migrating the 15 mappings to curated groups |
+| Next retailer/store priority | 9 | Woolworths spike only if reachable; IGA location coverage next |
+| Identity model for server-side lists/watches | 12 | Device pairing code before full accounts |
+| Adopt semantic/LLM grouping suggestions? | 6 | Suggestions only, capped cost, never auto-comparable |
+
+## Metrics to watch
+
+- Freshness coverage per source (`/v1/sources` inventory: fresh/current by tier) and time since last successful run.
+- Grouping quality: active/listed groups, family cards, ungrouped products, comparable vs similar memberships, contaminated comparable memberships (target 0).
+- Serving health: snapshot build time, snapshot age, warm/cold `/v1/groups` latency, public TTFB.
+- Worker health: parent RSS, child failures, request/error counts per run, cooldown incidents.
+- Resilience: newest off-host backup age, restore-drill date, test suite pass rate and runtime.
+
+## Related documents
+
+- `AGENTS.md` — live state, invariants, deploy commands.
+- `docs/specs/2026-12-25-cheapchop-catalogue-design.md` — v1 design and original deferred list.
+- `docs/specs/2026-12-26-product-first-semantic-catalogue-design.md` — product-first direction and open questions.
+- `docs/specs/2026-12-29-group-quality-and-serving.md` — grouping guardrails and materialized serving.
+- `docs/specs/2026-12-29-backend-performance.md` — worker isolation and read-path performance.
+- `docs/specs/2026-12-29-coles-graphql-catalogue-design.md` — Coles GraphQL discovery/refresh and known boundaries.
+- `docs/hosting-options.md` — hosting research and fallbacks.
