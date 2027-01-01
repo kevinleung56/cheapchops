@@ -1248,6 +1248,7 @@
     runsLoading: false,
     runsError: null,
     runsSeq: 0,
+    runsExpanded: false,
     specials: null,
     specialsTotal: 0,
     specialsRetailers: [],
@@ -3288,15 +3289,29 @@
     return `${(value / 60).toFixed(1)} h`;
   }
 
-  function inventorySummary(inventory) {
-    if (!inventory || !Number(inventory.total)) return "No current prices";
-    const total = Number(inventory.total) || 0;
-    const fresh = Number(inventory.fresh) || 0;
-    const byTier = inventory.by_tier || {};
+  function inventoryParts(inventory) {
+    const total = Number(inventory?.total) || 0;
+    const fresh = Number(inventory?.fresh) || 0;
+    const byTier = inventory?.by_tier || {};
     const tierParts = ["tracked", "catalogue", "manual"]
       .filter((key) => Number(byTier[key]?.total) > 0)
       .map((key) => `${Number(byTier[key]?.fresh) || 0}/${Number(byTier[key]?.total) || 0} ${key}`);
-    return `${fresh} fresh / ${total} current${tierParts.length ? ` · ${tierParts.join(" · ")}` : ""}`;
+    return { total, fresh, tierText: tierParts.join(" · ") };
+  }
+
+  function inventorySummary(inventory) {
+    const parts = inventoryParts(inventory);
+    if (!parts.total) return "No current prices";
+    return `${parts.fresh} fresh / ${parts.total} current${parts.tierText ? ` · ${parts.tierText}` : ""}`;
+  }
+
+  function sourceNeedsAttention(source) {
+    if (!source) return false;
+    if (["failed", "blocked", "partial"].includes(source.last_status)) return true;
+    const schedule = source.schedule;
+    return Boolean(
+      schedule && schedule.cooldown_until && Date.parse(schedule.cooldown_until) > Date.now()
+    );
   }
 
   function sweepProgressText(sweep) {
@@ -3340,7 +3355,14 @@
       schedule && schedule.cooldown_until && Date.parse(schedule.cooldown_until) > Date.now()
     );
     const sweepText = sweepProgressText(source.latest_sweep);
-    const inventoryText = inventorySummary(source.inventory);
+    const inventory = inventoryParts(source.inventory);
+    const attention = sourceNeedsAttention(source);
+    const inventoryValue = inventory.total
+      ? `${inventory.fresh.toLocaleString()} fresh`
+      : "No prices";
+    const inventoryMicro = inventory.total
+      ? `${inventory.total.toLocaleString()} current${inventory.tierText ? ` · ${inventory.tierText}` : ""}`
+      : "Waiting for the first price run";
     const scheduleMarkup = schedule
       ? `<div class="source-schedule">
           <p class="schedule-line"><span>Next scheduled check</span><strong>${schedule.next_attempt_at ? timeAgoEl(schedule.next_attempt_at) : "not scheduled"}</strong></p>
@@ -3348,7 +3370,7 @@
           <p class="micro">Last scheduler outcome: ${esc(schedule.last_outcome || "none")}${schedule.last_request_key ? ` · ${esc(schedule.last_request_key)}` : ""} · ${esc(schedule.runs_succeeded)}/${esc(schedule.runs_attempted)} runs succeeded${schedule.runs_blocked ? ` · ${esc(schedule.runs_blocked)} blocked` : ""}</p>
         </div>`
       : "";
-    return `<article class="source-card">
+    return `<article class="source-card${attention ? " source-card--attention" : ""}">
       <header class="source-card__head">
         <div>
           <p class="eyebrow">Source · ${esc(source.source_id)}</p>
@@ -3356,17 +3378,38 @@
         </div>
         <span class="status-pill status-pill--${status}">${esc(sourceStatusLabel(source.last_status))}</span>
       </header>
-      <dl class="source-stats">
-        <div><dt>Last attempt</dt><dd>${timeAgoEl(source.last_attempt_at)}</dd></div>
-        <div><dt>Last success</dt><dd>${timeAgoEl(source.last_success_at)}</dd></div>
-        <div><dt>Freshness window</dt><dd>${esc(windowText)}</dd></div>
-        <div><dt>Inventory</dt><dd>${esc(inventoryText)}</dd></div>
-        <div><dt>Latest run</dt><dd>${esc(runSummary)}</dd></div>
-      </dl>
-      ${sweepText ? `<p class="source-sweep">${esc(sweepText)}</p>` : ""}
-      ${run ? `<p class="source-run">${run.replay_of_run_id ? "Replay" : "Run"} <code>${esc(String(run.id).slice(0, 8))}</code>${run.finished_at ? ` finished ${timeAgoEl(run.finished_at)}` : ""} · parser v${esc(run.parser_version)}</p>` : ""}
-      ${scheduleMarkup}
+      <div class="source-primary">
+        <div class="source-primary__metric source-primary__metric--inventory">
+          <span class="source-metric-label">Inventory</span>
+          <strong>${esc(inventoryValue)}</strong>
+          <span class="micro">${esc(inventoryMicro)}</span>
+        </div>
+        <div class="source-primary__metric">
+          <span class="source-metric-label">Freshness window</span>
+          <strong>${esc(windowText)}</strong>
+          <span class="micro">last success ${timeAgoEl(source.last_success_at)}</span>
+        </div>
+        <div class="source-primary__metric">
+          <span class="source-metric-label">Latest run</span>
+          <strong>${run ? esc(plural(Number(run.offer_count) || 0, "offer")) : "No run yet"}</strong>
+          <span class="micro">${run ? `${esc(plural(Number(run.request_count) || 0, "request"))} · ${esc(plural(Number(run.error_count) || 0, "error"))}` : "Waiting for first ingestion"}</span>
+        </div>
+      </div>
       ${source.message ? `<p class="source-message">${esc(source.message)}</p>` : ""}
+      ${cooling && schedule ? `<p class="schedule-hold">${icon("alert")} Backing off until ${timeAgoEl(schedule.cooldown_until)} · tier ${esc(schedule.cooldown_level)}</p>` : ""}
+      ${sweepText ? `<p class="source-sweep">${esc(sweepText)}</p>` : ""}
+      <details class="source-details">
+        <summary>Schedule &amp; run details</summary>
+        <dl class="source-stats">
+          <div><dt>Last attempt</dt><dd>${timeAgoEl(source.last_attempt_at)}</dd></div>
+          <div><dt>Last success</dt><dd>${timeAgoEl(source.last_success_at)}</dd></div>
+          <div><dt>Freshness window</dt><dd>${esc(windowText)}</dd></div>
+          <div><dt>Inventory</dt><dd>${esc(inventorySummary(source.inventory))}</dd></div>
+          <div><dt>Latest run</dt><dd>${esc(runSummary)}</dd></div>
+        </dl>
+        ${run ? `<p class="source-run">${run.replay_of_run_id ? "Replay" : "Run"} <code>${esc(String(run.id).slice(0, 8))}</code>${run.finished_at ? ` finished ${timeAgoEl(run.finished_at)}` : ""} · parser v${esc(run.parser_version)}</p>` : ""}
+        ${scheduleMarkup}
+      </details>
     </article>`;
   }
 
@@ -3387,16 +3430,54 @@
         <p>Run an ingestion with <code>cheapchop ingest run</code> to populate per-source health and latest run stats.</p>
       </div>`;
     }
-    const headline = state.inventory
-      ? `<div class="source-inventory-summary">
-          <div><p class="eyebrow">Catalogue coverage</p><p class="inventory-headline">${esc(inventorySummary(state.inventory))}</p></div>
-        </div>`
-      : "";
-    return `${headline}<div class="source-grid">
+    return `<div class="source-grid">
       ${sources.map(sourceCardMarkup).join("")}
     </div>
-    <p class="micro source-legend"><strong>Catalogue</strong> = bulk browse products; <strong>tracked</strong> = mapped items refreshed for comparisons; <strong>manual</strong> = hand-entered prices.</p>
+    <p class="micro source-legend"><strong>Catalogue</strong> = bulk browse products; <strong>tracked</strong> = curated/mapped items refreshed for comparisons; <strong>manual</strong> = hand-entered prices.</p>
     ${state.sourcesError ? `<p class="source-warning">${icon("alert")} ${esc(state.sourcesError)}</p>` : ""}`;
+  }
+
+  function dataHealthMarkup() {
+    const inventory = inventoryParts(state.inventory);
+    const sources = Array.isArray(state.sources) ? state.sources : [];
+    const healthy = sources.filter((source) => sourceStatusClass(source.last_status) === "succeeded").length;
+    const attention = sources.filter(sourceNeedsAttention).length;
+    const latestRun =
+      (Array.isArray(state.runs) && state.runs[0]) ||
+      sources
+        .map((source) => source.latest_run)
+        .filter(Boolean)
+        .sort((a, b) => String(b.started_at || "").localeCompare(String(a.started_at || "")))[0] ||
+      null;
+    const latestTitle = latestRun
+      ? `${runSourceLabel(latestRun)} · ${sourceStatusLabel(latestRun.status)}`
+      : "No runs yet";
+    const latestMeta = latestRun
+      ? [
+          latestRun.started_at ? timeAgoEl(latestRun.started_at) : "",
+          plural(Number(latestRun.offer_count) || 0, "offer"),
+          plural(Number(latestRun.error_count) || 0, "error")
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "Waiting for the first ingestion";
+    return `<section class="data-health" aria-label="System health summary">
+      <div class="data-health__item data-health__item--coverage">
+        <p class="data-kicker">Catalogue coverage</p>
+        <p class="data-health__value">${inventory.total ? `${inventory.fresh.toLocaleString()} <span>fresh / ${inventory.total.toLocaleString()} current</span>` : "No current prices"}</p>
+        <p class="micro">${esc(inventory.tierText || "Prices will appear after the first successful ingestion.")}</p>
+      </div>
+      <div class="data-health__item">
+        <p class="data-kicker">Sources</p>
+        <p class="data-health__value">${sources.length ? `${healthy}/${sources.length} <span>healthy</span>` : "—"}</p>
+        <p class="micro">${sources.length ? (attention ? `${attention} need${attention === 1 ? "s" : ""} attention` : "Every source is healthy") : "No source rows yet"}</p>
+      </div>
+      <div class="data-health__item">
+        <p class="data-kicker">Latest run</p>
+        <p class="data-health__value">${esc(latestTitle)}</p>
+        <p class="micro">${esc(latestMeta)}</p>
+      </div>
+    </section>`;
   }
 
   function runSourceLabel(run) {
@@ -3426,20 +3507,20 @@
     const errors = Number(run?.error_count) || 0;
     const runId = String(run?.id || "").slice(0, 8);
     return `<tr>
-      <td>
+      <td class="run-cell run-cell--source" data-label="Source">
         <span class="run-source">${esc(runSourceLabel(run))}</span>
         <span class="micro run-meta"><code>${esc(runId)}</code>${run?.replay_of_run_id ? " · replay" : ""} · parser v${esc(run?.parser_version ?? "?")}</span>
       </td>
-      <td><span class="status-pill status-pill--${status}">${esc(sourceStatusLabel(run?.status))}</span></td>
-      <td>
+      <td class="run-cell" data-label="Status"><span class="status-pill status-pill--${status}">${esc(sourceStatusLabel(run?.status))}</span></td>
+      <td class="run-cell" data-label="Started">
         <span class="run-time">${timeAgoEl(run?.started_at)}</span>
         ${run?.finished_at ? `<span class="micro run-meta">finished ${timeAgoEl(run.finished_at)}</span>` : `<span class="micro run-meta">in progress</span>`}
       </td>
-      <td>
+      <td class="run-cell" data-label="Offers">
         <strong>${esc(String(offers.total))}</strong>
         ${offers.detail ? `<span class="micro run-meta">${esc(offers.detail)}</span>` : ""}
       </td>
-      <td>${errors ? `<span class="run-errors">${esc(String(errors))}</span>` : "0"}</td>
+      <td class="run-cell" data-label="Errors">${errors ? `<span class="run-errors">${esc(String(errors))}</span>` : "0"}</td>
     </tr>`;
   }
 
@@ -3463,16 +3544,24 @@
         <p>Recent runs will appear here after the next scheduled or manual ingestion.</p>
       </div>${state.runsError ? `<p class="source-warning">${icon("alert")} ${esc(state.runsError)}</p>` : ""}`;
     }
+    const visible = state.runsExpanded ? runs : runs.slice(0, 8);
+    const hiddenCount = runs.length - visible.length;
+    const toggle =
+      runs.length > 8
+        ? `<div class="runs-actions">
+            <button type="button" class="btn btn-outline btn-compact" data-action="toggle-runs" aria-expanded="${state.runsExpanded ? "true" : "false"}">${state.runsExpanded ? `Show fewer runs` : `Show all ${runs.length} runs${hiddenCount ? "" : ""}`}</button>
+          </div>`
+        : "";
     return `<div class="runs-table-wrap" role="region" aria-label="Recent ingestion runs" tabindex="0">
       <table class="runs-table">
         <thead>
           <tr><th scope="col">Source</th><th scope="col">Status</th><th scope="col">Started</th><th scope="col">Offers</th><th scope="col">Errors</th></tr>
         </thead>
         <tbody>
-          ${runs.map(runRowMarkup).join("")}
+          ${visible.map(runRowMarkup).join("")}
         </tbody>
       </table>
-    </div>
+    </div>${toggle}
     ${state.runsError ? `<p class="source-warning">${icon("alert")} ${esc(state.runsError)}</p>` : ""}`;
   }
 
@@ -3505,7 +3594,7 @@
 
   function dataViewMarkup() {
     return `<section class="page-view data-view" aria-labelledby="data-heading">
-      <div class="page-heading">
+      <div class="page-heading data-heading">
         <div>
           <p class="eyebrow">Data &amp; operations</p>
           <h1 id="data-heading">Where the prices come from.</h1>
@@ -3515,30 +3604,29 @@
           <button type="button" class="btn btn-outline" data-action="refresh-data">${icon("refresh")} Refresh data</button>
         </div>
       </div>
-      <div class="data-layout">
-        <div class="data-main">
-          <section class="data-panel" aria-labelledby="sources-title">
-            <div class="panel-heading">
-              <div>
-                <p class="eyebrow">Source health</p>
-                <h2 id="sources-title">Source status</h2>
-              </div>
-              <span class="micro">One row per source and retailer; manual entries never overwrite automated health.</span>
+      <div class="data-main">
+        ${dataHealthMarkup()}
+        <section class="data-panel" aria-labelledby="sources-title">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Source health</p>
+              <h2 id="sources-title">Source status</h2>
             </div>
-            ${sourcesMarkup()}
-          </section>
-          <section class="data-panel data-panel--runs" aria-labelledby="runs-title">
-            <div class="panel-heading">
-              <div>
-                <p class="eyebrow">Ingestion history</p>
-                <h2 id="runs-title">Recent ingestion runs</h2>
-              </div>
-              <span class="micro">Newest first · offers and errors per run.</span>
+            <span class="micro">One row per source and retailer; expand for run and schedule detail. Manual entries never overwrite automated health.</span>
+          </div>
+          ${sourcesMarkup()}
+        </section>
+        <section class="data-panel data-panel--runs" aria-labelledby="runs-title">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Ingestion history</p>
+              <h2 id="runs-title">Recent ingestion runs</h2>
             </div>
-            <div id="runs-panel" aria-live="polite">${runsMarkup()}</div>
-          </section>
-        </div>
-        <aside class="data-side">
+            <span class="micro">Newest first · offers and errors per run.</span>
+          </div>
+          <div id="runs-panel" aria-live="polite">${runsMarkup()}</div>
+        </section>
+        <div class="data-reference-grid">
           <section class="info-card" aria-labelledby="watches-title">
             <p class="eyebrow">Price watches</p>
             <h2 id="watches-title">Watches in this browser</h2>
@@ -3549,7 +3637,7 @@
             <p class="eyebrow">Freshness rules</p>
             <h2>When a price is fresh</h2>
             <ul class="rule-list">
-              <li><strong>Automated offers</strong> stay fresh for the source window after a successful check — 30 hours for tracked/mapped items, while bulk catalogue offers use their source window (ALDI 8 hours, IGA 18 hours, Coles 7 days). A failed run lets them age out.</li>
+              <li><strong>Automated offers</strong> stay fresh for the source window after a successful check — 30 hours for tracked items, while bulk catalogue offers use their source window (ALDI 6 hours, IGA Shop 15 hours, Woolworths 14 hours, Coles 36 hours). A failed run lets them age out.</li>
               <li><strong>Manual entries</strong> stay fresh through <code>valid_until</code> when set, otherwise for 14 days from <code>observed_at</code>. Re-importing unchanged YAML doesn’t reset the clock.</li>
               <li><strong>Promotions without an end date</strong> expire at the next Tuesday 23:59 Australia/Sydney. Multibuy offers are shown and list estimates apply bundle prices where eligible; offer ranking uses the single-pack unit price.</li>
             </ul>
@@ -3563,7 +3651,7 @@
             <p class="micro">On iPhone or iPad use <strong>Share → Add to Home Screen</strong>. On desktop use the install control in the address bar if your browser offers it. Offline reads show the last data this device fetched and are clearly marked as saved data.</p>
             <p class="micro">Catalogue observations, not binding offers or stock guarantees. Not affiliated with any retailer.</p>
           </section>
-        </aside>
+        </div>
       </div>
     </section>`;
   }
@@ -4683,6 +4771,15 @@
       case "retry-runs": {
         event.preventDefault();
         fetchRuns();
+        break;
+      }
+      case "toggle-runs": {
+        event.preventDefault();
+        state.runsExpanded = !state.runsExpanded;
+        const panel = $("#runs-panel");
+        if (panel) panel.innerHTML = runsMarkup();
+        const toggleButton = $$('[data-action="toggle-runs"]')[0];
+        if (toggleButton) toggleButton.focus();
         break;
       }
       case "retry-compare": {

@@ -28,7 +28,7 @@
   exact normalised-GTIN search in `/v1/products?q=` (digits-only 8–14 chars; GTINs normalised on
   ingest), OpenAPI response examples for main endpoints, group/product share buttons and URL-encoded
   catalogue/specials filter state, offline-safe local list edits and accessibility labels, PWA
-  `cheapchop-shell-v11`.
+  `cheapchop-shell-v12`.
 - **Item 13 stage 1:** PWA list storage `cheapchop.list.v2` `{slug, quantity}` (migrates v1),
   per-item quantity controls, quantity-aware pack/price offers and multibuy bundle pricing only when
   requested quantity reaches `multibuy_quantity` and the bundle is cheaper; condition shown

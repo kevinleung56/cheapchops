@@ -127,7 +127,7 @@ Horizons are sequence, not dates: finish a horizon (or the items that unblock th
 - **Why:** the PWA is solid but some useful paths are missing or deferred: `/v1/runs`, GTIN/barcode lookup, shareable links, offline writes, accessibility polish.
 - **Scope:** barcode lookup from `/v1/products` search; shareable group/special/product deep links; offline-resilient list edits; accessibility and mobile pass; `/v1/runs` and OpenAPI examples; keep the no-build, cached-asset shell constraint.
 - **Done when:** each small item ships with its offline asset/JS check and an accessibility check.
-- **Done locally 2027-01-01:** `/v1/runs` + PWA Data recent-runs table; exact normalised-GTIN product search; share buttons + URL-encoded catalogue/specials filter state; offline-safe list quantity edits and accessibility labels; OpenAPI response examples for main endpoints. Shell cache bumped to `cheapchop-shell-v11`.
+- **Done locally 2027-01-01:** `/v1/runs` + PWA Data recent-runs table; exact normalised-GTIN product search; share buttons + URL-encoded catalogue/specials filter state; offline-safe list quantity edits and accessibility labels; OpenAPI response examples for main endpoints. Shell cache bumped to `cheapchop-shell-v12`.
 
 ### 15. Hosting resilience and portability
 

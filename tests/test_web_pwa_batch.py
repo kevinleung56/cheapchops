@@ -504,6 +504,43 @@ def test_pwa_data_view_recent_runs_contract():
         assert selector in styles, selector
 
 
+def test_pwa_data_dashboard_layout_contract():
+    app_js = _web("app.js")
+    styles = _web("styles.css")
+
+    assert "function dataHealthMarkup" in app_js
+    assert "data-health" in app_js
+    assert "data-reference-grid" in app_js
+    assert "data-layout" not in app_js
+    assert "data-side" not in app_js
+    assert "source-primary__metric" in app_js
+    assert "<details class=\"source-details\">" in app_js
+    assert "Schedule &amp; run details" in app_js
+    assert "runsExpanded: false" in app_js
+    assert "case \"toggle-runs\":" in app_js
+    assert "runs.slice(0, 8)" in app_js
+    assert "Show all ${runs.length} runs" in app_js
+    assert "data-label=\"Source\"" in app_js
+    assert "data-label=\"Offers\"" in app_js
+    assert "state.runsExpanded = !state.runsExpanded" in app_js
+
+    # Freshness copy reflects the current config windows.
+    for phrase in ["ALDI 6 hours", "IGA Shop 15 hours", "Woolworths 14 hours", "Coles 36 hours"]:
+        assert phrase in app_js, phrase
+    for stale in ["ALDI 8 hours", "IGA 18 hours", "Coles 7 days"]:
+        assert stale not in app_js, stale
+
+    assert ".data-health" in styles
+    assert ".data-reference-grid" in styles
+    assert ".source-primary" in styles
+    assert ".source-details" in styles
+    assert ".runs-actions" in styles
+    assert ".runs-table {" in styles
+    assert "min-width: 600px" not in styles
+    assert "content: attr(data-label)" in styles
+    assert "@media (max-width: 760px)" in styles
+
+
 def test_pwa_share_and_hash_query_state_contract():
     app_js = _web("app.js")
     styles = _web("styles.css")
@@ -649,7 +686,8 @@ process.stdout.write(JSON.stringify(out));
 
 def test_pwa_shell_version_bumped_for_batch():
     sw = _web("sw.js")
-    assert "cheapchop-shell-v11" in sw
+    assert "cheapchop-shell-v12" in sw
+    assert "cheapchop-shell-v11" not in sw
     assert "cheapchop-shell-v10" not in sw
     assert "cheapchop-shell-v9" not in sw
     assert "cheapchop-shell-v8" not in sw

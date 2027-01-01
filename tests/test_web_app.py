@@ -82,7 +82,8 @@ def test_pwa_assets_manifest_icons_and_service_worker(session_factory, tmp_path)
             assert icon_response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         sw = test_client.get("/sw.js").text
-        assert "cheapchop-shell-v11" in sw
+        assert "cheapchop-shell-v12" in sw
+        assert "cheapchop-shell-v11" not in sw
         assert "cheapchop-shell-v10" not in sw
         assert "cheapchop-shell-v9" not in sw
         assert "cheapchop-shell-v8" not in sw
@@ -470,7 +471,8 @@ def test_pwa_group_sheet_ux_contract():
     styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
     sw = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
 
-    assert "cheapchop-shell-v11" in sw
+    assert "cheapchop-shell-v12" in sw
+    assert "cheapchop-shell-v11" not in sw
     assert "cheapchop-shell-v10" not in sw
     assert "cheapchop-shell-v9" not in sw
     assert "cheapchop-shell-v8" not in sw
@@ -1154,6 +1156,9 @@ process.stdout.write(JSON.stringify(out));
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is needed to run the inventory helpers")
 def test_pwa_inventory_and_sweep_progress_helpers():
     app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    parts_start = app_js.index("function inventoryParts(")
+    parts_end = app_js.index("\n  function ", parts_start + 1)
+    parts_source = app_js[parts_start:parts_end]
     start = app_js.index("function inventorySummary(")
     end = app_js.index("\n  function ", start + 1)
     source = app_js[start:end]
@@ -1161,7 +1166,7 @@ def test_pwa_inventory_and_sweep_progress_helpers():
     sweep_end = app_js.index("\n  function ", sweep_start + 1)
     sweep_source = app_js[sweep_start:sweep_end]
     script = f"""
-const helpers = {json.dumps(source + ";" + sweep_source)};
+const helpers = {json.dumps(parts_source + ";" + source + ";" + sweep_source)};
 const api = new Function(helpers + ";return {{ inventorySummary, sweepProgressText }};")();
 const out = {{
   coles: api.inventorySummary({{total: 2, fresh: 2, by_tier: {{tracked: {{total: 1, fresh: 1}}, catalogue: {{total: 1, fresh: 1}}, manual: {{total: 0, fresh: 0}}}}}}),
