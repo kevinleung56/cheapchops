@@ -195,8 +195,8 @@ woolworths:
   adapter: woolworths
   enabled: true
   # Full NSW-range catalogue refresh is ~55 GraphQL GET pages (~90s at 1.5s
-  # spacing), run by the worker every 6h. 18h tolerates missed/retried cycles.
-  stale_after_minutes: 1080
+  # spacing), run by the worker every 6h. 14h covers one missed slot/retry.
+  stale_after_minutes: 840
   config:
     base_url: https://browse.woolworths.com.au
     api_version: "2026-01"
@@ -304,7 +304,7 @@ Manual schedule means `ingest tick --source all` skips it (the worker owns the
     failure; schedule recorded.
   - `tests/test_scheduler.py`: `should_run_woolworths` slots and `tick_once`
     runs job only at 00:41/06:41/12:41/18:41; no run when callback omitted.
-  - checked-in sources.yml config test (enabled, NSW, page_size 250, stale 1080,
+  - checked-in sources.yml config test (enabled, NSW, page_size 250, stale 840,
     schedule manual).
 - Run focused tests, then full `.venv/bin/python -m pytest -q` (baseline has 11
   pre-existing date-sensitive failures noted in AGENTS.md; compare before/after)

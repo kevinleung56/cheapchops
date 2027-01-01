@@ -115,7 +115,7 @@ def _expected_config_dir(tmp_path):
                     "woolworths": {
                         "adapter": "woolworths",
                         "enabled": True,
-                        "stale_after_minutes": 1080,
+                        "stale_after_minutes": 840,
                         "config": {
                             "base_url": "https://browse.woolworths.com.au",
                             "api_version": "2026-01",
@@ -138,7 +138,7 @@ def test_checked_in_woolworths_config():
 
     assert entry["enabled"] is True
     assert entry["adapter"] == "woolworths"
-    assert entry["stale_after_minutes"] == 1080
+    assert entry["stale_after_minutes"] == 840
     assert entry["schedule"] == {"mode": "manual"}
     config = entry["config"]
     assert config["base_url"] == "https://browse.woolworths.com.au"
@@ -165,7 +165,7 @@ def test_build_service_registers_woolworths_adapter(tmp_path):
     assert isinstance(adapter, WoolworthsAdapter)
     assert adapter.storefront_access_token == "cfg-token"
     assert adapter.state == "NSW"
-    assert adapter.stale_after_minutes == 1080
+    assert adapter.stale_after_minutes == 840
     assert "woolworths" not in service.session_clients
 
     save_woolworths_runtime(

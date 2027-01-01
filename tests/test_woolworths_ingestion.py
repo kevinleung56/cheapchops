@@ -68,7 +68,7 @@ def _service(session_factory, tmp_path, handler) -> IngestionService:
     client = httpx.Client(transport=httpx.MockTransport(transport))
     service = IngestionService(session_factory, settings=settings, http_client=client)
     adapter = WoolworthsAdapter(config=ADAPTER_CONFIG)
-    adapter.stale_after_minutes = 1080
+    adapter.stale_after_minutes = 840
     service.register(adapter, config=dict(ADAPTER_CONFIG))
     return service
 
@@ -144,7 +144,7 @@ def test_woolworths_catalogue_run_persists_pages_and_pages_by_cursor(
         health = session.get(SourceHealth, ("woolworths", "woolworths"))
         assert health is not None
         assert health.last_status == "succeeded"
-        assert health.stale_after_minutes == 1080
+        assert health.stale_after_minutes == 840
 
 
 def test_reconcile_marks_missing_then_withdrawn_on_clean_absent_runs(
