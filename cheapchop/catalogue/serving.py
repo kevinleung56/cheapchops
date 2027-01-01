@@ -124,6 +124,23 @@ def _collapse_unit_families(rows: list[_ScopeRow]) -> list[_ScopeRow]:
     return collapsed
 
 
+def _is_barcode_query(value: str) -> bool:
+    cleaned = re.sub(r"[\s-]", "", value or "")
+    return bool(cleaned) and cleaned.isdigit() and 8 <= len(cleaned) <= 14
+
+
+def _gtin_group_in_scope(group: _GroupRow, needle: str) -> bool:
+    is_gtin = (group.source != "curated") and (
+        (group.slug or "").startswith("gtin-")
+        or bool((group.attributes or {}).get("gtin"))
+    )
+    return (
+        not is_gtin
+        or _is_barcode_query(needle)
+        or (needle or "").strip().lower().startswith("gtin")
+    )
+
+
 def _member_match_is_meaningful(match_count: int, member_count: int) -> bool:
     if match_count <= 0:
         return False
@@ -247,6 +264,8 @@ def _snapshot_scope(
 
     scope_rows: list[_ScopeRow] = []
     for group, member_count, comparable_count, texts in parsed:
+        if not _gtin_group_in_scope(group, needle):
+            continue
         member_match_count = (
             sum(1 for text in texts if needle_lower in text) if needle else 0
         )

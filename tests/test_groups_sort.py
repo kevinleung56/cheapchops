@@ -81,3 +81,62 @@ def test_groups_api_accepts_sort_parameter(session_factory, tmp_path):
             if param["name"] == "sort"
         )
         assert "sort" in spec["paths"]["/v1/groups"]["get"]["summary"].lower() or sort_param["name"] == "sort"
+
+
+def test_gtin_groups_hidden_from_default_browse_but_reachable_by_barcode(session):
+    from decimal import Decimal as _Decimal
+    from cheapchop.catalogue.serving import build_groups_snapshot, build_groups_from_snapshot
+
+    now = datetime.now(timezone.utc)
+    group = ensure_group(
+        session,
+        "gtin-9300675012345",
+        name="Exact cola",
+        category="pantry",
+        default_unit="each",
+    )
+    group.attributes = {"gtin": "9300675012345"}
+    for index, retailer_id in enumerate(["coles", "woolworths"]):
+        sku, _ = add_offer(
+            session,
+            retailer_id=retailer_id,
+            external_sku=f"gtin-cola-{index}",
+            name=f"Exact Cola Can {index}",
+            price_cents=250 + index,
+            pack_quantity=375,
+            pack_unit="mL",
+            observed_at=now,
+            last_checked_at=now,
+            gtin="9300675012345",
+        )
+        link_group(session, group, sku, confidence=_Decimal("0.99"))
+    family = ensure_group(session, "milk", name="Milk", category="dairy", default_unit="L")
+    for index, retailer_id in enumerate(["coles", "woolworths"]):
+        sku, _ = add_offer(
+            session,
+            retailer_id=retailer_id,
+            external_sku=f"milk-{index}",
+            name=f"Milk {index}",
+            price_cents=200,
+            pack_quantity=1,
+            pack_unit="L",
+            observed_at=now,
+            last_checked_at=now,
+        )
+        link_group(session, family, sku, confidence=_Decimal("1.0"))
+    session.commit()
+    snapshot = build_groups_snapshot(session, settings=Settings(), now=now)
+
+    browse = build_groups_from_snapshot(snapshot, limit=50, collapse_units=True)
+    assert [g["slug"] for g in browse["groups"]] == ["milk"]
+    assert browse["total"] == 1
+    assert browse["summary"]["listed_groups"] == 1
+
+    by_barcode = build_groups_from_snapshot(
+        snapshot, q="9300675012345", limit=50, collapse_units=True
+    )
+    assert [g["slug"] for g in by_barcode["groups"]] == ["gtin-9300675012345"]
+    by_kgtin = build_groups_from_snapshot(snapshot, q="gtin", limit=50, collapse_units=True)
+    assert [g["slug"] for g in by_kgtin["groups"]] == ["gtin-9300675012345"]
+    text_search = build_groups_from_snapshot(snapshot, q="cola", limit=50, collapse_units=True)
+    assert "gtin-9300675012345" not in [g["slug"] for g in text_search["groups"]]

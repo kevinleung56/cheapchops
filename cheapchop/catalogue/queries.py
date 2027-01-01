@@ -1785,6 +1785,29 @@ def build_group_scope_base(session: Session) -> GroupBaseScope:
     )
 
 
+def _is_barcode_query(value: str) -> bool:
+    cleaned = re.sub(r"[\s-]", "", value or "")
+    return bool(cleaned) and cleaned.isdigit() and 8 <= len(cleaned) <= 14
+
+
+def _gtin_group_in_scope(group: _GroupRow, needle: str) -> bool:
+    """Exact shared-GTIN groups stay reachable by barcode, not default browse.
+
+    They are single-product cross-retailer comparisons; listing thousands of
+    them alongside family groups swamps the catalogue. A barcode lookup in
+    ``/v1/products`` or a digits-only ``/v1/groups?q=`` query still finds them.
+    """
+    is_gtin = (group.source != "curated") and (
+        (group.slug or "").startswith("gtin-")
+        or bool((group.attributes or {}).get("gtin"))
+    )
+    return (
+        not is_gtin
+        or _is_barcode_query(needle)
+        or (needle or "").strip().lower().startswith("gtin")
+    )
+
+
 def build_group_scope_from_base(
     session: Session,
     base: GroupBaseScope,
@@ -1813,6 +1836,8 @@ def build_group_scope_from_base(
     )
     scope_rows: list[GroupScopeRow] = []
     for group, member_count, comparable_count in base.rows:
+        if not _gtin_group_in_scope(group, needle):
+            continue
         member_match_count = member_match_counts.get(group.id, 0)
         if group.source != "curated" and member_count < 1:
             continue
