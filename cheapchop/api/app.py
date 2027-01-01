@@ -1216,7 +1216,7 @@ def create_app(
 
     @app.get(
         "/v1/groups",
-        summary="Browse derived product groups",
+        summary="Browse derived product groups (search, category, sort and pagination)",
         responses=_example_response(
             {
                 "groups": [
@@ -1241,16 +1241,24 @@ def create_app(
         request: Request,
         category: str | None = None,
         q: str | None = None,
+        sort: str = Query(
+            default="browse",
+            description="browse, name, unit, offers or recent",
+        ),
         collapse_units: bool = False,
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> Response:
+        from cheapchop.catalogue.serving import GROUP_SORTS
+
         needle = q.strip() if q else ""
+        sort_name = sort if sort in GROUP_SORTS else "browse"
         snapshot = get_groups_snapshot()
         cache_key = (
             snapshot.get("version"),
             needle,
             category,
+            sort_name,
             collapse_units,
             limit,
             offset,
@@ -1265,6 +1273,7 @@ def create_app(
                 limit=limit,
                 offset=offset,
                 collapse_units=collapse_units,
+                sort=sort_name,
             )
             encoded = _json_bytes(payload)
             with groups_response_cache_lock:

@@ -655,6 +655,14 @@
     ending: "Ending soon"
   };
 
+  const GROUP_SORT_LABELS = {
+    browse: "Browse order",
+    name: "Name A–Z",
+    unit: "Cheapest unit price",
+    offers: "Most offers",
+    recent: "Recently checked"
+  };
+
   function buildSpecialsParams({
     q = "",
     sort = "discount",
@@ -689,6 +697,37 @@
   function missingRecipeSlugs(recipe, list) {
     const saved = listSlugSet(list);
     return recipeIngredientSlugs(recipe).filter((slug) => !saved.has(slug));
+  }
+
+  function encodeSharedList(list) {
+    return normalizeListEntries(list)
+      .slice()
+      .sort((a, b) => a.slug.localeCompare(b.slug))
+      .map((entry) => `${entry.slug}:${clampListQuantity(entry.quantity)}`)
+      .join(",");
+  }
+
+  function parseSharedList(raw) {
+    const entries = [];
+    const seen = new Set();
+    for (const part of String(raw || "").split(",")) {
+      const pieces = part.trim().split(":");
+      if (!pieces.length) continue;
+      const slug = String(pieces[0] || "").trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9-]{0,159}$/.test(slug) || seen.has(slug)) continue;
+      const quantity = clampListQuantity(Number(pieces[1] || 1));
+      seen.add(slug);
+      entries.push({ slug, quantity });
+      if (entries.length >= 100) break;
+    }
+    return entries;
+  }
+
+  function buildListShareUrl() {
+    const value = encodeSharedList(state.list);
+    if (!value) return `${location.origin}${location.pathname}${location.search}#/list`;
+    const query = new URLSearchParams({ items: value }).toString();
+    return `${location.origin}${location.pathname}${location.search}#/list?${query}`;
   }
 
   // ── List quantities and multibuy helpers ───────────────────────────────
@@ -1108,7 +1147,12 @@
       }
       return { name: "product", publicId };
     }
-    if (parts[0] === "list") return { name: "list" };
+    if (parts[0] === "list") {
+      const route = { name: "list" };
+      const items = params.get("items");
+      if (items) route.items = items;
+      return route;
+    }
     if (parts[0] === "data") return { name: "data" };
     if (parts[0] === "specials") {
       const route = { name: "specials" };
@@ -1128,6 +1172,8 @@
     if (q) route.q = q;
     const category = params.get("category");
     if (category && category !== "all") route.category = category;
+    const sort = params.get("sort");
+    if (sort && sort !== "browse" && GROUP_SORT_LABELS[sort]) route.sort = sort;
     return route;
   }
 
@@ -1135,7 +1181,12 @@
     if (!route) return "#/";
     if (route.name === "item") return `#/item/${encodeURIComponent(route.slug)}`;
     if (route.name === "product") return `#/product/${encodeURIComponent(route.publicId)}`;
-    if (route.name === "list") return "#/list";
+    if (route.name === "list") {
+      if (route.items) {
+        return `#/list?${new URLSearchParams({ items: String(route.items) }).toString()}`;
+      }
+      return "#/list";
+    }
     if (route.name === "data") return "#/data";
     if (route.name === "specials") {
       const params = new URLSearchParams();
@@ -1152,6 +1203,7 @@
     const q = String(route.q || "").trim();
     if (q) params.set("q", q);
     if (route.category && route.category !== "all") params.set("category", route.category);
+    if (route.sort && route.sort !== "browse" && GROUP_SORT_LABELS[route.sort]) params.set("sort", route.sort);
     const query = params.toString();
     return query ? `#/?${query}` : "#/";
   }
@@ -1163,7 +1215,11 @@
       slug: route.slug || "",
       publicId: route.publicId || "",
       q: String(route.q || "").trim(),
-      sort: route.sort && route.sort !== "discount" ? route.sort : "",
+      items: route.name === "list" ? String(route.items || "") : "",
+      sort:
+        route.name === "catalogue"
+          ? route.sort && route.sort !== "browse" ? route.sort : ""
+          : route.sort && route.sort !== "discount" ? route.sort : "",
       retailer: route.retailer && route.retailer !== "all" ? route.retailer : "",
       category: route.category && route.category !== "all" ? route.category : ""
     });
@@ -1177,7 +1233,24 @@
     if (route.name === "catalogue") {
       state.query = route.q || "";
       state.category = route.category || "all";
+      state.groupSort = GROUP_SORT_LABELS[route.sort] ? route.sort : "browse";
       return;
+    }
+    if (route.name === "list" && route.items) {
+      const entries = parseSharedList(route.items);
+      if (entries.length) {
+        state.list = entries;
+        state.compare = { key: null, status: "idle", data: null, error: null };
+        state.lastListModel = null;
+        saveList();
+        updateListBadges();
+        try {
+          history.replaceState(history.state, "", "#/list");
+        } catch {
+          // Ignore URL cleanup failures.
+        }
+        state.route = { name: "list" };
+      }
     }
     if (route.name === "specials") {
       state.specialsQuery = route.q || "";
@@ -1200,7 +1273,12 @@
   }
 
   function syncCatalogueHash() {
-    syncRouteHash({ name: "catalogue", q: state.query.trim(), category: state.category });
+    syncRouteHash({
+      name: "catalogue",
+      q: state.query.trim(),
+      category: state.category,
+      sort: state.groupSort
+    });
   }
 
   function syncSpecialsHash() {
@@ -1266,12 +1344,15 @@
     recipesLoading: false,
     recipesError: null,
     recipesSeq: 0,
+    openRecipeSlugs: new Set(),
+    focusSearchAfterRender: false,
     catalogueSummary: null,
     dialogItems: new Map(),
     offlineCopy: false,
     online: typeof navigator.onLine === "boolean" ? navigator.onLine : true,
     query: "",
     category: "all",
+    groupSort: "browse",
     productResults: [],
     productResultsExpanded: false,
     productSearchStatus: "idle",
@@ -1481,6 +1562,9 @@
     });
     if (state.query.trim()) params.set("q", state.query.trim());
     if (state.category && state.category !== "all") params.set("category", state.category);
+    if (state.groupSort && state.groupSort !== "browse" && GROUP_SORT_LABELS[state.groupSort]) {
+      params.set("sort", state.groupSort);
+    }
     return params.toString();
   }
 
@@ -1797,12 +1881,25 @@
             <p class="eyebrow">Catalogue</p>
             <h2 id="catalogue-heading">What do you need this week?</h2>
           </div>
-          <label class="search-field" for="catalogue-search">
-            ${icon("search")}
-            <span class="sr-only">Search ingredients</span>
-            <input id="catalogue-search" type="search" placeholder="Search ingredients, e.g. mangoes or pasta…" value="${esc(state.query)}" autocomplete="off" enterkeyhint="search">
-            <button type="button" class="search-clear" data-action="clear-search" aria-label="Clear search" ${state.query ? "" : "hidden"}>${icon("close")}</button>
-          </label>
+          <div class="catalogue-tools">
+            <label class="search-field" for="catalogue-search">
+              ${icon("search")}
+              <span class="sr-only">Search groceries</span>
+              <input id="catalogue-search" type="search" placeholder="Search groceries, brands or a barcode…" value="${esc(state.query)}" autocomplete="off" enterkeyhint="search" aria-keyshortcuts="/">
+              <button type="button" class="search-clear" data-action="clear-search" aria-label="Clear search" ${state.query ? "" : "hidden"}>${icon("close")}</button>
+            </label>
+            <label class="offer-sort catalogue-sort">
+              <span class="sr-only">Sort product groups</span>
+              <select id="catalogue-sort" aria-label="Sort product groups">
+                ${Object.entries(GROUP_SORT_LABELS)
+                  .map(
+                    ([value, label]) =>
+                      `<option value="${value}" ${state.groupSort === value ? "selected" : ""}>${esc(label)}</option>`
+                  )
+                  .join("")}
+              </select>
+            </label>
+          </div>
         </div>
         <div class="catalogue-layout">
           <aside class="filter-rail" aria-label="Catalogue filters">
@@ -1846,8 +1943,12 @@
     const loadMore = (state.items || []).length < total
       ? `<button type="button" class="btn btn-outline" data-action="load-more-groups" ${state.groupsLoading ? "disabled" : ""}>${state.groupsLoading ? "Loading…" : `Load more groups (${(state.items || []).length} of ${total})`}</button>`
       : "";
+    const sortText =
+      state.groupSort && state.groupSort !== "browse"
+        ? `Sorted: ${GROUP_SORT_LABELS[state.groupSort] || "Browse order"}`
+        : "Sorted for browsing";
     meta.innerHTML = `<span><strong>${(state.items || []).length}</strong> of ${total} groups${filtersActive ? ` · ${esc(categoryText)}` : ""}</span>
-      <span class="meta-sort">${loadMore || "Sorted for browsing"}</span>`;
+      <span class="meta-sort">${loadMore || esc(sortText)}</span>`;
 
     const categoryButtons = $$("[data-filter-category]");
     categoryButtons.forEach((button) => {
@@ -1983,6 +2084,15 @@
     if (state.currentView !== "catalogue") return;
     const input = $("#catalogue-search");
     if (!input) return;
+
+    const sortSelect = $("#catalogue-sort");
+    if (sortSelect) {
+      sortSelect.addEventListener("change", () => {
+        state.groupSort = GROUP_SORT_LABELS[sortSelect.value] ? sortSelect.value : "browse";
+        syncCatalogueHash();
+        fetchGroupsPage({ append: false });
+      });
+    }
 
     input.addEventListener("input", () => {
       state.query = input.value;
@@ -2304,7 +2414,7 @@
         </div>`
       : "";
     return `${toolbar}${statsRow}${topPicksMarkup}${comparableMarkup}${similarMarkup}
-      <p class="sheet-footnote">${icon("info")} Comparable offers are ranked by unit price, then pack price (or the sort you choose). 30-day stats come from recorded price observations only. Lower-confidence products are shown as similar only and never used for the cheapest price. Catalogue observations are not guaranteed shelf prices or stock; stale and expired offers are excluded from estimates.</p>`;
+      <p class="sheet-footnote">${icon("info")} Comparable offers are ranked by unit price, then pack price (or the sort you choose). Lower-confidence products are shown as similar only and never used for the cheapest price. Catalogue observations are not guaranteed shelf prices or stock. <button type="button" class="text-link price-help-trigger" data-action="open-price-help">How to read a price</button></p>`;
   }
 
   function resetOfferSheetState() {
@@ -2358,7 +2468,7 @@
       els.itemDialogContent.innerHTML = `<div class="inline-empty">
         <span class="inline-empty__art" aria-hidden="true">🧭</span>
         <h2 id="item-dialog-title">Item not found</h2>
-        <p>There is no canonical item with the slug <code>${esc(slug)}</code> in this catalogue.</p>
+        <p>There is no product group with the slug <code>${esc(slug)}</code> in this catalogue.</p>
         <button type="button" class="btn btn-ink" data-action="close-item-dialog">Back to the catalogue</button>
       </div>`;
       els.itemDialogContent.dataset.renderedSlug = "";
@@ -2577,7 +2687,7 @@
       ? (current.is_comparable === false
           ? "Catalogue snapshot older than 7 days · shown for reference, excluded from cheapest comparisons"
           : "Catalogue snapshot (bulk browse) · within 7-day comparison window")
-      : "Tracked offer · refreshed on the short mapped-item cadence";
+      : "Tracked offer · refreshed on the short tracked-item cadence";
     const priceMarkup = current
       ? `<div class="product-detail__price">
           <strong>${money(current.price_cents)}</strong>
@@ -2612,7 +2722,7 @@
         ${productStats}
         <h3>Price history</h3>
         ${historySparklineMarkup(history.points || [], history.points?.[0]?.base_unit)}
-        <p class="sheet-footnote">${icon("info")} Unit prices are normalised from recorded pack sizes. Lifecycle: ${esc(lifecycle)}${detail.missing_since ? ` since ${esc(absoluteTime(detail.missing_since))}` : ""}. Catalogue observations are not guaranteed shelf prices or stock.</p>
+        <p class="sheet-footnote">${icon("info")} Unit prices are normalised from recorded pack sizes. Lifecycle: ${esc(lifecycle)}${detail.missing_since ? ` since ${esc(absoluteTime(detail.missing_since))}` : ""}. Catalogue observations are not guaranteed shelf prices or stock. <button type="button" class="text-link price-help-trigger" data-action="open-price-help">How to read a price</button></p>
       </div>`;
   }
 
@@ -3015,7 +3125,7 @@
         <span class="empty-state__art" aria-hidden="true">🧺</span>
         <p class="eyebrow">Nothing in the basket yet</p>
         <h2>Build a shortlist from the catalogue.</h2>
-        <p>Add ingredients you actually need. We’ll compare fresh mapped offers and show the cheapest split, best one-stop and best two-stop shop.</p>
+        <p>Add ingredients you actually need. We’ll compare fresh comparable offers and show the cheapest split, best one-stop and best two-stop shop.</p>
         <a class="btn btn-ink" href="#/">${icon("arrow")} Browse the catalogue</a>
       </div>`;
     }
@@ -3039,7 +3149,7 @@
     if (!model) return "";
 
     const modeDefs = [
-      { id: "smart", label: "Two stops", plan: model.plans.smart },
+      { id: "smart", label: "Best mix", plan: model.plans.smart },
       { id: "split", label: "Cheapest split", plan: model.plans.split },
       { id: "one", label: "One stop", plan: model.plans.one }
     ];
@@ -3049,15 +3159,16 @@
     const plan = model.plans[mode] || null;
 
     if (!plan) {
-      return `${missingMarkup(model.missing) || `<div class="inline-empty"><span class="inline-empty__art" aria-hidden="true">🧾</span><h3>No fresh prices yet.</h3><p>Every item on your list is missing a fresh mapped offer. Check back after the next ingestion.</p></div>`}`;
+      return `${missingMarkup(model.missing) || `<div class="inline-empty"><span class="inline-empty__art" aria-hidden="true">🧾</span><h3>No fresh prices yet.</h3><p>Every item on your list is missing a fresh comparable offer. Check back after the next ingestion.</p></div>`}`;
     }
 
     return `<div class="plan-tabs" role="group" aria-label="Shopping plan style">
         ${modeDefs.map((def) => `<button type="button" class="plan-tab ${def.id === mode ? "is-active" : ""}" data-plan-mode="${def.id}" aria-pressed="${def.id === mode}" ${def.plan ? "" : "disabled"} title="${def.plan ? "" : "Not available with the current fresh prices"}">${def.label}</button>`).join("")}
       </div>
+      <p class="plan-help micro">Best mix uses up to two stores. Cheapest split picks the lowest pack cost per item. One stop keeps everything at a single store.</p>
       ${planMarkup(plan, model.plans)}
       ${missingMarkup(model.missing)}
-      <p class="list-footnote">${icon("info")} Estimate reflects requested quantities and applies bundle prices where eligible, picking the lowest pack price at each eligible store; unit prices show pack value. Prices are not guaranteed shelf prices or stock.</p>`;
+      <p class="list-footnote">${icon("info")} Estimate reflects requested quantities and applies bundle prices where eligible, picking the lowest pack price at each eligible store; unit prices show pack value. Prices are not guaranteed shelf prices or stock. <button type="button" class="text-link price-help-trigger" data-action="open-price-help">How to read a price</button></p>`;
   }
 
   function listViewMarkup() {
@@ -3072,6 +3183,8 @@
         </div>
         <div class="page-actions">
           <button type="button" class="btn btn-outline" data-action="copy-list" ${count ? "" : "disabled"}>${icon("basket")} Copy list</button>
+          <button type="button" class="btn btn-outline" data-action="share-list" ${count ? "" : "disabled"}>Share list</button>
+          <button type="button" class="btn btn-outline" data-action="print-list" ${count ? "" : "disabled"}>Print</button>
           <button type="button" class="btn btn-ghost" data-action="clear-list" ${count ? "" : "disabled"}>Clear</button>
         </div>
       </div>
@@ -3250,8 +3363,7 @@
     }
   }
 
-  async function shareCurrentUrl({ title = "cheapchop", text = "" } = {}) {
-    const url = location.href;
+  async function shareUrl(url, { title = "cheapchop", text = "" } = {}) {
     if (typeof navigator.share === "function") {
       try {
         await navigator.share({ title, text: text || title, url });
@@ -3266,6 +3378,10 @@
     } else {
       window.prompt("Copy this link", url);
     }
+  }
+
+  async function shareCurrentUrl(options = {}) {
+    return shareUrl(location.href, options);
   }
 
   // ── Data / status view ──────────────────────────────────────────────────
@@ -3433,7 +3549,7 @@
     return `<div class="source-grid">
       ${sources.map(sourceCardMarkup).join("")}
     </div>
-    <p class="micro source-legend"><strong>Catalogue</strong> = bulk browse products; <strong>tracked</strong> = curated/mapped items refreshed for comparisons; <strong>manual</strong> = hand-entered prices.</p>
+    <p class="micro source-legend"><strong>Catalogue</strong> = bulk browse products; <strong>tracked</strong> = curated or manually tracked items refreshed for comparisons; <strong>manual</strong> = hand-entered prices.</p>
     ${state.sourcesError ? `<p class="source-warning">${icon("alert")} ${esc(state.sourcesError)}</p>` : ""}`;
   }
 
@@ -3641,6 +3757,7 @@
               <li><strong>Manual entries</strong> stay fresh through <code>valid_until</code> when set, otherwise for 14 days from <code>observed_at</code>. Re-importing unchanged YAML doesn’t reset the clock.</li>
               <li><strong>Promotions without an end date</strong> expire at the next Tuesday 23:59 Australia/Sydney. Multibuy offers are shown and list estimates apply bundle prices where eligible; offer ranking uses the single-pack unit price.</li>
             </ul>
+            <p class="micro"><button type="button" class="text-link price-help-trigger" data-action="open-price-help">How to read a price</button></p>
           </section>
           <section class="info-card">
             <p class="eyebrow">This app</p>
@@ -3682,7 +3799,7 @@
         <div class="empty-state">
           <span class="empty-state__art" aria-hidden="true">🌱</span>
           <p class="eyebrow">Catalogue is empty</p>
-          <h2>No canonical items yet.</h2>
+          <h2>No product groups yet.</h2>
           <p>Load the seed catalogue on the server with <code>cheapchop db upgrade</code> and <code>cheapchop seed load</code>, then refresh.</p>
           <button type="button" class="btn btn-ink" data-action="refresh-data">${icon("refresh")} Refresh data</button>
         </div>
@@ -3802,29 +3919,58 @@
           <button type="button" class="btn btn-outline" data-action="refresh-specials">${icon("refresh")} Refresh specials</button>
         </div>
       </div>
-      <div class="specials-controls">
-        <label class="search-field specials-search" for="specials-search">
-          ${icon("search")}
-          <span class="sr-only">Search specials</span>
-          <input id="specials-search" type="search" placeholder="Search specials, e.g. mango or pasta…" value="${esc(state.specialsQuery)}" autocomplete="off" enterkeyhint="search">
-          <button type="button" class="search-clear" id="specials-search-clear" data-action="clear-specials-search" aria-label="Clear specials search" ${state.specialsQuery ? "" : "hidden"}>${icon("close")}</button>
-        </label>
-        <label class="offer-sort specials-sort">
-          <span class="sr-only">Sort specials</span>
-          <select id="specials-sort" aria-label="Sort specials">
-            ${Object.entries(SPECIALS_SORT_LABELS)
-              .map(
-                ([value, label]) =>
-                  `<option value="${value}" ${state.specialsSort === value ? "selected" : ""}>${esc(label)}</option>`
-              )
-              .join("")}
-          </select>
-        </label>
+      <div class="specials-sticky">
+        <div class="specials-controls">
+          <label class="search-field specials-search" for="specials-search">
+            ${icon("search")}
+            <span class="sr-only">Search specials</span>
+            <input id="specials-search" type="search" placeholder="Search specials, e.g. mango or pasta…" value="${esc(state.specialsQuery)}" autocomplete="off" enterkeyhint="search" aria-keyshortcuts="/">
+            <button type="button" class="search-clear" id="specials-search-clear" data-action="clear-specials-search" aria-label="Clear specials search" ${state.specialsQuery ? "" : "hidden"}>${icon("close")}</button>
+          </label>
+          <label class="offer-sort specials-sort">
+            <span class="sr-only">Sort specials</span>
+            <select id="specials-sort" aria-label="Sort specials">
+              ${Object.entries(SPECIALS_SORT_LABELS)
+                .map(
+                  ([value, label]) =>
+                    `<option value="${value}" ${state.specialsSort === value ? "selected" : ""}>${esc(label)}</option>`
+                )
+                .join("")}
+            </select>
+          </label>
+        </div>
+        <div id="specials-filters" class="specials-filters"></div>
       </div>
-      <div id="specials-filters" class="specials-filters"></div>
       <div id="specials-meta" class="catalogue-meta" aria-live="polite"></div>
       <div id="specials-grid" class="specials-grid"></div>
     </section>`;
+  }
+
+  function specialExpiryMarkup(item) {
+    if (!item.valid_until) {
+      return '<span class="badge badge--similar">No end date in source</span>';
+    }
+    const full = `Ends ${dateLabel(item.valid_until)}`;
+    const today = new Date();
+    const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    const endDate = new Date(`${item.valid_until}T00:00:00`);
+    const days = Math.round((endDate.getTime() - startOfToday.getTime()) / 86400000);
+    if (!Number.isFinite(days)) {
+      return `<span class="badge badge--similar">${esc(full)}</span>`;
+    }
+    if (days < 0) {
+      return `<span class="badge badge--ending" title="${esc(full)}">Ended</span>`;
+    }
+    if (days === 0) {
+      return `<span class="badge badge--ending" title="${esc(full)}">Ends today</span>`;
+    }
+    if (days === 1) {
+      return `<span class="badge badge--ending" title="${esc(full)}">Ends tomorrow</span>`;
+    }
+    if (days <= 3) {
+      return `<span class="badge badge--ending-soft" title="${esc(full)}">Ends in ${days} days</span>`;
+    }
+    return `<span class="badge badge--similar" title="${esc(full)}">${esc(full)}</span>`;
   }
 
   function specialCardMarkup(item) {
@@ -3836,7 +3982,6 @@
     const was = item.regular_price_cents && Number(item.regular_price_cents) > Number(item.price_cents)
       ? `<span class="special-card__was">was ${money(item.regular_price_cents)}</span>`
       : "";
-    const expiry = item.valid_until ? `Ends ${esc(dateLabel(item.valid_until))}` : "No end date in source";
     const checked = item.last_checked_at || item.observed_at;
     const variantCount = specialVariantCount(item);
     const variantBadge = variantCount > 1
@@ -3874,7 +4019,7 @@
       <div class="special-card__chips">
         <span class="badge badge--promo">${esc(item.promotion_label || item.promotion_type || "Special")}</span>
         ${variantBadge}
-        <span class="badge badge--similar">${expiry}</span>
+        ${specialExpiryMarkup(item)}
       </div>
       <div class="special-card__foot">
         <span class="micro">Checked ${timeAgoEl(checked)} · ${esc(item.location_name || "Catalogue")}</span>
@@ -4097,11 +4242,19 @@
     const footnoteLead = hasPortionEstimate
       ? "The recipe portion estimate reflects the share of each pack used; the pack cost buys one full pack of each ingredient and is what you pay in store."
       : "The pack cost buys one full pack of each ingredient and is not the cost of the recipe portion.";
+    const open = state.openRecipeSlugs?.has(recipe.slug);
+    const disclosureSummary = [
+      "Ingredients & method",
+      plural(ingredientList.length, "ingredient"),
+      portionCents != null ? `Portion ≈ ${money(portionCents)}` : ""
+    ]
+      .filter(Boolean)
+      .join(" · ");
     return `<article class="recipe-card" style="--store-color:${color}">
       <header class="recipe-card__head">
         <div class="recipe-card__store">
           <span class="store-name"><i class="store-dot" aria-hidden="true"></i>${esc(store)}</span>
-          <span class="badge badge--similar">${esc(recipe.source === "agent-seed" ? "AI-assisted seed" : recipe.source || "Recipe")}</span>
+          <span class="badge badge--similar">${esc(recipe.source === "agent-seed" ? "Seeded recipe idea" : recipe.source || "Recipe")}</span>
         </div>
         <h2>${esc(recipe.title)}</h2>
         <p class="recipe-card__description">${esc(recipe.description)}</p>
@@ -4109,18 +4262,24 @@
       </header>
       ${addToListButton}
       ${featured ? `<div class="recipe-featured" aria-label="Featured ingredients">${featured}</div>` : ""}
-      <div class="recipe-card__body">
-        <section class="recipe-panel" aria-label="Ingredients">
-          <h3>Ingredients <span class="micro">live at ${esc(store)}</span></h3>
-          <ul class="recipe-ingredients">${ingredients}</ul>
-          <p class="recipe-pack-note micro">${packNote}</p>
-        </section>
-        <section class="recipe-panel" aria-label="Method">
-          <h3>Method</h3>
-          <ol class="recipe-steps">${steps}</ol>
-        </section>
-      </div>
-      <p class="sheet-footnote">${icon("info")} AI-assisted recipe seeded from real catalogue groups. Prices are fresh comparable catalogue estimates at ${esc(store)}, not guaranteed shelf prices or stock. ${footnoteLead} ${recipe.generated_at ? `Generated ${esc(absoluteTime(recipe.generated_at))}.` : ""}</p>
+      <details class="recipe-disclosure" data-recipe-slug="${esc(recipe.slug)}" ${open ? "open" : ""}>
+        <summary>
+          <span>Ingredients &amp; method</span>
+          <span class="micro">${esc(disclosureSummary)}</span>
+        </summary>
+        <div class="recipe-card__body">
+          <section class="recipe-panel" aria-label="Ingredients">
+            <h3>Ingredients <span class="micro">live at ${esc(store)}</span></h3>
+            <ul class="recipe-ingredients">${ingredients}</ul>
+            <p class="recipe-pack-note micro">${packNote}</p>
+          </section>
+          <section class="recipe-panel" aria-label="Method">
+            <h3>Method</h3>
+            <ol class="recipe-steps">${steps}</ol>
+          </section>
+        </div>
+        <p class="sheet-footnote">${icon("info")} Seeded recipe idea grounded in real catalogue groups. Prices are fresh comparable catalogue estimates at ${esc(store)}, not guaranteed shelf prices or stock. ${footnoteLead} ${recipe.generated_at ? `Generated ${esc(absoluteTime(recipe.generated_at))}.` : ""} <button type="button" class="text-link price-help-trigger" data-action="open-price-help">How to read a price</button></p>
+      </details>
     </article>`;
   }
 
@@ -4199,6 +4358,13 @@
 
     els.app.innerHTML = html;
     updateInstallButtons();
+    if (name === "catalogue" && state.focusSearchAfterRender) {
+      state.focusSearchAfterRender = false;
+      requestAnimationFrame(() => {
+        const searchInput = $("#catalogue-search");
+        if (searchInput) searchInput.focus();
+      });
+    }
 
     if (name === "specials") {
       bindSpecialsControls();
@@ -4276,13 +4442,14 @@
     const wasSpecials = previous.name === "specials";
     const catalogueFiltersChanged =
       (previous.q || "") !== (next.q || "") ||
-      (previous.category || "all") !== (next.category || "all");
+      (previous.category || "all") !== (next.category || "all") ||
+      (previous.sort || "browse") !== (next.sort || "browse");
     const specialsFiltersChanged =
       (previous.q || "") !== (next.q || "") ||
       (previous.sort || "discount") !== (next.sort || "discount") ||
       (previous.retailer || "all") !== (next.retailer || "all") ||
       (previous.category || "all") !== (next.category || "all");
-    if (next.name === "catalogue" || next.name === "specials") {
+    if (next.name === "catalogue" || next.name === "specials" || next.name === "list") {
       applyRouteFilters(next);
     }
     if (next.name === "specials" && (!wasSpecials || specialsFiltersChanged)) {
@@ -4740,6 +4907,24 @@
         copyList();
         break;
       }
+      case "share-list": {
+        event.preventDefault();
+        shareUrl(buildListShareUrl(), {
+          title: "My cheapchop list",
+          text: "cheapchop shopping list"
+        });
+        break;
+      }
+      case "print-list": {
+        event.preventDefault();
+        window.print();
+        break;
+      }
+      case "open-price-help": {
+        event.preventDefault();
+        openPriceHelpDialog();
+        break;
+      }
       case "clear-list": {
         event.preventDefault();
         clearList();
@@ -4974,7 +5159,143 @@
       els.watchInput.addEventListener("input", () => showWatchError(""));
     }
 
+    const priceHelpDialog = $("#price-help-dialog");
+    if (priceHelpDialog) {
+      priceHelpDialog.addEventListener("click", (event) => {
+        if (event.target === priceHelpDialog) closePriceHelpDialog();
+      });
+      priceHelpDialog.addEventListener("close", () => {
+        document.documentElement.classList.remove("modal-open");
+      });
+      const helpClose = $("#price-help-close");
+      if (helpClose) helpClose.addEventListener("click", closePriceHelpDialog);
+    }
+    const updateReload = $("#update-reload");
+    if (updateReload) updateReload.addEventListener("click", () => location.reload());
+    const updateDismiss = $("#update-dismiss");
+    if (updateDismiss) {
+      updateDismiss.addEventListener("click", () => {
+        const banner = $("#update-banner");
+        if (banner) banner.hidden = true;
+      });
+    }
+    document.addEventListener(
+      "toggle",
+      (event) => {
+        const details = event.target;
+        if (!(details instanceof HTMLDetailsElement)) return;
+        if (!details.classList.contains("recipe-disclosure")) return;
+        const slug = details.getAttribute("data-recipe-slug");
+        if (!slug) return;
+        if (details.open) state.openRecipeSlugs.add(slug);
+        else state.openRecipeSlugs.delete(slug);
+      },
+      true
+    );
+    registerSearchShortcut();
+    initThemeToggle();
+
     setInterval(refreshTimeLabels, 60000);
+  }
+
+  const THEME_STORAGE_KEY = "cheapchop.theme.v1";
+
+  function currentTheme() {
+    return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  }
+
+  function applyTheme(theme, persist = false) {
+    const resolved = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = resolved;
+    const button = $("#theme-toggle");
+    if (button) {
+      const next = resolved === "dark" ? "light" : "dark";
+      button.setAttribute("aria-pressed", String(resolved === "dark"));
+      button.setAttribute("aria-label", `Switch to ${next} theme`);
+      button.setAttribute("title", `Switch to ${next} theme`);
+    }
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", resolved === "dark" ? "#161411" : "#f3eddf");
+    if (persist) {
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, resolved);
+      } catch {
+        // Storage may be unavailable in private mode.
+      }
+    }
+  }
+
+  function initThemeToggle() {
+    applyTheme(currentTheme(), false);
+    const button = $("#theme-toggle");
+    if (button) {
+      button.addEventListener("click", () => {
+        applyTheme(currentTheme() === "dark" ? "light" : "dark", true);
+      });
+    }
+    if (typeof window.matchMedia === "function") {
+      const media = window.matchMedia("(prefers-color-scheme: dark)");
+      const onChange = (event) => {
+        try {
+          if (localStorage.getItem(THEME_STORAGE_KEY)) return;
+        } catch {
+          // Ignore storage failures and follow the system theme.
+        }
+        applyTheme(event.matches ? "dark" : "light", false);
+      };
+      if (typeof media.addEventListener === "function") {
+        media.addEventListener("change", onChange);
+      }
+    }
+  }
+
+  function showUpdateBanner() {
+    const banner = $("#update-banner");
+    if (banner) banner.hidden = false;
+  }
+
+  function openPriceHelpDialog() {
+    const dialog = $("#price-help-dialog");
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
+    document.documentElement.classList.add("modal-open");
+  }
+
+  function closePriceHelpDialog() {
+    const dialog = $("#price-help-dialog");
+    if (!dialog) return;
+    if (dialog.open) dialog.close();
+    document.documentElement.classList.remove("modal-open");
+  }
+
+  function registerSearchShortcut() {
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.defaultPrevented) return;
+      if (els.itemDialog?.open || els.watchDialog?.open || $("#price-help-dialog")?.open) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) {
+        return;
+      }
+      event.preventDefault();
+      const currentInput =
+        state.currentView === "specials" ? $("#specials-search") : $("#catalogue-search");
+      if (currentInput) {
+        currentInput.focus();
+        if (typeof currentInput.select === "function") currentInput.select();
+        return;
+      }
+      state.focusSearchAfterRender = true;
+      if (state.currentView === "catalogue") {
+        renderMain("catalogue");
+      } else {
+        location.hash = "#/";
+      }
+    });
   }
 
   function registerServiceWorker() {
@@ -4984,6 +5305,18 @@
     window.addEventListener("load", () => {
       navigator.serviceWorker
         .register(new URL("./sw.js", document.baseURI).href)
+        .then((registration) => {
+          if (registration.waiting && navigator.serviceWorker.controller) showUpdateBanner();
+          registration.addEventListener("updatefound", () => {
+            const installing = registration.installing;
+            if (!installing) return;
+            installing.addEventListener("statechange", () => {
+              if (installing.state === "installed" && navigator.serviceWorker.controller) {
+                showUpdateBanner();
+              }
+            });
+          });
+        })
         .catch(() => {
           // The app still works online without the service worker.
         });

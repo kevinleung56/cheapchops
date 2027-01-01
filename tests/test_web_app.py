@@ -82,7 +82,7 @@ def test_pwa_assets_manifest_icons_and_service_worker(session_factory, tmp_path)
             assert icon_response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         sw = test_client.get("/sw.js").text
-        assert "cheapchop-shell-v12" in sw
+        assert "cheapchop-shell-v13" in sw
         assert "cheapchop-shell-v11" not in sw
         assert "cheapchop-shell-v10" not in sw
         assert "cheapchop-shell-v9" not in sw
@@ -471,7 +471,7 @@ def test_pwa_group_sheet_ux_contract():
     styles = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
     sw = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
 
-    assert "cheapchop-shell-v12" in sw
+    assert "cheapchop-shell-v13" in sw
     assert "cheapchop-shell-v11" not in sw
     assert "cheapchop-shell-v10" not in sw
     assert "cheapchop-shell-v9" not in sw

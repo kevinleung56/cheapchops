@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#f3eddf">
   <meta name="description" content="cheapchop is a Sydney grocery price guide: confirmed package prices, normalised unit prices, freshness and provenance across retailers.">
   <title>cheapchop — Sydney grocery price guide</title>
@@ -16,6 +16,22 @@
   <link rel="preconnect" href="https://cdn.metcash.media" crossorigin>
   <link rel="preconnect" href="https://dm.apac.cms.aldi.cx" crossorigin>
   <link rel="preconnect" href="https://cdn.productimages.coles.com.au" crossorigin>
+  <script>
+    (function () {
+      var theme = "light";
+      try {
+        var stored = localStorage.getItem("cheapchop.theme.v1");
+        if (stored === "light" || stored === "dark") {
+          theme = stored;
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          theme = "dark";
+        }
+      } catch (error) {
+        // Fall back to the light theme when storage is unavailable.
+      }
+      document.documentElement.dataset.theme = theme;
+    })();
+  </script>
   <link rel="stylesheet" href="./styles.css">
   <script src="./config.js"></script>
   <script src="./app.js" defer></script>
@@ -47,6 +63,10 @@
 
       <div class="header-tools">
         <span class="offline-pill" id="offline-pill" hidden>Offline</span>
+        <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Switch to dark theme" title="Switch theme" aria-pressed="false">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
         <button class="install-button" id="install-button" type="button" hidden>
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14"/></svg>
           <span>Install</span>
@@ -137,6 +157,33 @@
       </form>
     </div>
   </dialog>
+
+  <dialog class="sheet sheet-small" id="price-help-dialog" aria-labelledby="price-help-title">
+    <div class="sheet-inner">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <button class="sheet-close" id="price-help-close" type="button" aria-label="Close price help">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+      <p class="eyebrow">Reading prices</p>
+      <h2 id="price-help-title">How to read a cheapchop price</h2>
+      <div class="price-help-body">
+        <h3>Pack price vs unit price</h3>
+        <p><strong>Pack price</strong> is what you pay for one pack. <strong>Unit price</strong> normalises by kg, L or each so different pack sizes compare fairly. List estimates buy the requested quantity; bundle prices apply only when the requested quantity reaches the bundle threshold and saves money.</p>
+        <h3>Fresh, comparable and similar</h3>
+        <p>Only <strong>fresh comparable</strong> offers count toward cheapest comparisons and plans. “Similar” products are lower-confidence matches shown for reference. Stale or expired offers remain visible on a group sheet but are excluded from estimates. Catalogue snapshots older than 7 days are reference-only.</p>
+        <h3>30-day stats and history</h3>
+        <p>A 30-day low, high, average and typical figure uses one local-day price (the daily lowest observation) per product, excluding unavailable observations, so frequent refreshes do not skew the average. The sparkline shows recorded observations over the last 6 months.</p>
+        <h3>Provenance</h3>
+        <p>Every offer carries its source, last-checked time and freshness. Prices come from public retailer pages or manual entries and are estimates, not binding shelf prices or stock guarantees; end dates come from each retailer’s offer. See the Data view for source health and freshness rules.</p>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="update-banner" id="update-banner" role="status" hidden>
+    <span>New version available.</span>
+    <button type="button" class="text-link" id="update-reload">Reload</button>
+    <button type="button" class="text-link" id="update-dismiss" aria-label="Dismiss update notice">Dismiss</button>
+  </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 

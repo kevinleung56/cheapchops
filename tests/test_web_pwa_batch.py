@@ -589,7 +589,7 @@ def test_pwa_share_and_hash_query_state_contract():
     assert 'toast("Link copied to clipboard")' in app_js
     copy_helper = _between(app_js, "async function copyTextToClipboard", "async function copyList")
     assert "fallbackCopy(text)" in copy_helper
-    share_helper = _between(app_js, "async function shareCurrentUrl", "// ── Data / status view")
+    share_helper = _between(app_js, "async function shareUrl", "async function shareCurrentUrl")
     assert "copyTextToClipboard(url)" in share_helper
     assert "navigator.share({ title, text: text || title, url })" in share_helper
 
@@ -620,16 +620,18 @@ def test_pwa_route_query_helpers_roundtrip_in_node():
     script = f"""
 const source = {json.dumps(helpers)};
 const SPECIALS_SORT_LABELS = {{ discount: "Biggest discount", unit: "Lowest unit price", ending: "Ending soon" }};
+const GROUP_SORT_LABELS = {{ browse: "Browse order", name: "Name A–Z", unit: "Cheapest unit price", offers: "Most offers", recent: "Recently checked" }};
 const location = {{ hash: "#/" }};
 const state = {{ query: "", category: "all", specialsQuery: "", specialsSort: "discount", specialsRetailer: "all", specialsCategory: "all", route: null }};
 const history = {{ state: null, replaceState() {{}} }};
 const api = new Function(
   "location",
   "SPECIALS_SORT_LABELS",
+  "GROUP_SORT_LABELS",
   "state",
   "history",
   source + "\\nreturn {{ parseRoute, hashForRoute, routesEqual }};"
-)(location, SPECIALS_SORT_LABELS, state, history);
+)(location, SPECIALS_SORT_LABELS, GROUP_SORT_LABELS, state, history);
 
 const parseHash = (hash) => {{
   location.hash = hash;
@@ -638,14 +640,19 @@ const parseHash = (hash) => {{
 const out = {{
   home: parseHash("#/"),
   catalogueQuery: parseHash("#/?q=milk&category=dairy"),
+  catalogueSort: parseHash("#/?q=milk&sort=unit"),
+  catalogueSortBogus: parseHash("#/?sort=bogus"),
   catalogueDefaults: parseHash("#/?q=&category=all"),
+  listShared: parseHash("#/list?items=bread:2,eggs:1"),
   specialsQuery: parseHash("#/specials?q=mango&sort=unit&retailer=coles&category=pantry"),
   specialsDefaults: parseHash("#/specials?sort=bogus&retailer=all&category=all"),
   item: parseHash("#/item/mangoes"),
   product: parseHash("#/product/abc123"),
   hashHome: api.hashForRoute({{ name: "catalogue" }}),
   hashCatalogue: api.hashForRoute({{ name: "catalogue", q: "milk", category: "dairy" }}),
-  hashCatalogueClean: api.hashForRoute({{ name: "catalogue", q: "  ", category: "all" }}),
+  hashCatalogueSort: api.hashForRoute({{ name: "catalogue", q: "milk", sort: "unit" }}),
+  hashCatalogueClean: api.hashForRoute({{ name: "catalogue", q: "  ", category: "all", sort: "browse" }}),
+  hashListShared: api.hashForRoute({{ name: "list", items: "bread:2,eggs:1" }}),
   hashSpecials: api.hashForRoute({{ name: "specials", q: "mango", sort: "unit", retailer: "coles", category: "pantry" }}),
   hashSpecialsClean: api.hashForRoute({{ name: "specials", sort: "discount", retailer: "all", category: "all" }}),
   hashItem: api.hashForRoute({{ name: "item", slug: "mangoes" }}),
@@ -663,7 +670,10 @@ process.stdout.write(JSON.stringify(out));
     result = json.loads(completed.stdout)
     assert result["home"] == {"name": "catalogue"}
     assert result["catalogueQuery"] == {"name": "catalogue", "q": "milk", "category": "dairy"}
+    assert result["catalogueSort"] == {"name": "catalogue", "q": "milk", "sort": "unit"}
+    assert result["catalogueSortBogus"] == {"name": "catalogue"}
     assert result["catalogueDefaults"] == {"name": "catalogue"}
+    assert result["listShared"] == {"name": "list", "items": "bread:2,eggs:1"}
     assert result["specialsQuery"] == {
         "name": "specials",
         "q": "mango",
@@ -676,7 +686,9 @@ process.stdout.write(JSON.stringify(out));
     assert result["product"] == {"name": "product", "publicId": "abc123"}
     assert result["hashHome"] == "#/"
     assert result["hashCatalogue"] == "#/?q=milk&category=dairy"
+    assert result["hashCatalogueSort"] == "#/?q=milk&sort=unit"
     assert result["hashCatalogueClean"] == "#/"
+    assert result["hashListShared"] == "#/list?items=bread%3A2%2Ceggs%3A1"
     assert result["hashSpecials"] == "#/specials?q=mango&sort=unit&retailer=coles&category=pantry"
     assert result["hashSpecialsClean"] == "#/specials"
     assert result["hashItem"] == "#/item/mangoes"
@@ -684,9 +696,122 @@ process.stdout.write(JSON.stringify(out));
     assert result["notEqual"] is False
 
 
+def test_pwa_shared_list_parser_sanitises_and_dedupes_in_node():
+    app_js = _web("app.js")
+    parser = _between(app_js, "function parseSharedList", "function buildListShareUrl")
+    script = f"""
+const source = {json.dumps(parser)};
+const clampListQuantity = (value) => Math.min(99, Math.max(1, Math.floor(Number(value)) || 1));
+const parse = new Function("clampListQuantity", source + "\\nreturn parseSharedList;")(clampListQuantity);
+process.stdout.write(JSON.stringify({{
+  parsed: parse("bread:2,eggs:1,bread:9,Bad Slug:2,unknown:999999,..:4,milk:0"),
+  empty: parse("")
+}}));
+"""
+    completed = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+    result = json.loads(completed.stdout)
+    assert result["parsed"] == [
+        {"slug": "bread", "quantity": 2},
+        {"slug": "eggs", "quantity": 1},
+        {"slug": "unknown", "quantity": 99},
+        {"slug": "milk", "quantity": 1},
+    ]
+    assert result["empty"] == []
+
+
+def test_pwa_cross_site_ui_polish_contract():
+    app_js = _web("app.js")
+    styles = _web("styles.css")
+    index = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+
+    # Legacy copy removed.
+    for stale in [
+        "There is no canonical item",
+        "No canonical items yet",
+        "mapped-item cadence",
+        "fresh mapped offers",
+        "fresh mapped offer",
+        "AI-assisted seed",
+        "Search ingredients",
+    ]:
+        assert stale not in app_js, stale
+    assert "Search groceries, brands or a barcode" in app_js
+    assert "Seeded recipe idea" in app_js
+
+    # Plan tabs + explanation.
+    assert 'label: "Best mix"' in app_js
+    assert "Best mix uses up to two stores" in app_js
+    assert ".plan-help" in styles
+
+    # Specials expiry urgency + sticky filters.
+    assert "function specialExpiryMarkup" in app_js
+    assert "Ends today" in app_js and "Ends tomorrow" in app_js
+    assert ".badge--ending" in styles
+    assert 'class="specials-sticky"' in app_js
+    assert ".specials-sticky" in styles
+    assert "flex-wrap: nowrap" in styles
+
+    # Catalogue sort + compact hero + search shortcut.
+    assert "const GROUP_SORT_LABELS" in app_js
+    assert 'id="catalogue-sort"' in app_js
+    assert 'params.set("sort"' in app_js
+    assert "function registerSearchShortcut" in app_js
+    assert 'aria-keyshortcuts="/"' in app_js
+    assert ".catalogue-tools" in styles
+    assert "clamp(34px, 4.2vw, 54px)" in styles
+    assert "clamp(32px, 4vw, 46px)" in styles
+
+    # Recipes disclosure.
+    assert 'class="recipe-disclosure"' in app_js
+    assert "openRecipeSlugs" in app_js
+    assert ".recipe-disclosure" in styles
+
+    # Shareable list + print list.
+    assert "function encodeSharedList" in app_js
+    assert "function parseSharedList" in app_js
+    assert "function buildListShareUrl" in app_js
+    assert 'data-action="share-list"' in app_js
+    assert 'data-action="print-list"' in app_js
+    assert "window.print()" in app_js
+    assert "@media print" in styles
+    assert "☐" in styles
+
+    # Shared price help dialog.
+    assert 'id="price-help-dialog"' in index
+    assert "How to read a cheapchop price" in index
+    assert "function openPriceHelpDialog" in app_js
+    assert 'data-action="open-price-help"' in app_js
+    assert ".price-help-body" in styles
+
+    # PWA update banner.
+    assert 'id="update-banner"' in index
+    assert "updatefound" in app_js
+    assert "function showUpdateBanner" in app_js
+    assert 'id="update-reload"' in index
+    assert ".update-banner" in styles
+
+    # Touch targets + tiny font floor.
+    assert "@media (pointer: coarse)" in styles
+    assert "min-width: 44px" in styles
+    import re
+    sizes = [float(val) for val in re.findall(r"font-size: ([0-9.]+)px", styles)]
+    assert sizes and min(sizes) >= 10.0
+
+    # Optional dark theme with system default and manual toggle.
+    assert 'name="color-scheme" content="light dark"' in index
+    assert 'id="theme-toggle"' in index
+    assert 'cheapchop.theme.v1' in index
+    assert 'cheapchop.theme.v1' in app_js
+    assert "function applyTheme" in app_js
+    assert "function initThemeToggle" in app_js
+    assert 'prefers-color-scheme: dark' in index
+    assert ':root[data-theme="dark"]' in styles
+    assert '--surface: #211e19' in styles
+
+
 def test_pwa_shell_version_bumped_for_batch():
     sw = _web("sw.js")
-    assert "cheapchop-shell-v12" in sw
+    assert "cheapchop-shell-v13" in sw
     assert "cheapchop-shell-v11" not in sw
     assert "cheapchop-shell-v10" not in sw
     assert "cheapchop-shell-v9" not in sw

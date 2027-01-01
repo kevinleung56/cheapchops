@@ -360,6 +360,86 @@ def _summary_from_scope(
     }
 
 
+GROUP_SORTS = ("browse", "name", "unit", "offers", "recent")
+
+
+def _parse_iso_timestamp(value: Any) -> float:
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _sort_group_rows(
+    scope_rows: list[_ScopeRow],
+    cards_by_slug: dict[str, dict[str, Any]],
+    sort: str,
+) -> list[_ScopeRow]:
+    if sort not in GROUP_SORTS or sort == "browse":
+        return scope_rows
+
+    def variant_cards(row: _ScopeRow) -> list[dict[str, Any]]:
+        variants = row.unit_variants or (row,)
+        return [
+            cards_by_slug[variant.group.slug]
+            for variant in variants
+            if variant.group.slug in cards_by_slug
+        ]
+
+    def cheapest_offer(row: _ScopeRow) -> dict[str, Any] | None:
+        offers = [
+            card.get("cheapest")
+            for card in variant_cards(row)
+            if isinstance(card.get("cheapest"), dict)
+        ]
+        if not offers:
+            return None
+        return min(
+            offers,
+            key=lambda offer: (
+                offer.get("unit_price_cents") is None,
+                float(offer.get("unit_price_cents") or float("inf")),
+                int(offer.get("price_cents") or 0),
+            ),
+        )
+
+    if sort == "name":
+        return sorted(scope_rows, key=lambda row: (row.group.name.lower(), row.group.slug))
+    if sort == "unit":
+        def unit_key(row: _ScopeRow) -> tuple:
+            offer = cheapest_offer(row)
+            unit = offer.get("unit_price_cents") if offer else None
+            return (
+                unit is None,
+                float(unit) if unit is not None else float("inf"),
+                row.group.name.lower(),
+                row.group.slug,
+            )
+        return sorted(scope_rows, key=unit_key)
+    if sort == "offers":
+        def offers_key(row: _ScopeRow) -> tuple:
+            variants = row.unit_variants or (row,)
+            count = sum(int(variant.comparable_offer_count) for variant in variants)
+            return (-count, row.group.name.lower(), row.group.slug)
+        return sorted(scope_rows, key=offers_key)
+    if sort == "recent":
+        def recent_key(row: _ScopeRow) -> tuple:
+            versions = [
+                _parse_iso_timestamp(
+                    offer.get("last_checked_at") or offer.get("observed_at")
+                )
+                for card in variant_cards(row)
+                for offer in [card.get("cheapest")]
+                if isinstance(offer, dict)
+            ]
+            latest = max(versions) if versions else 0.0
+            return (-latest, row.group.name.lower(), row.group.slug)
+        return sorted(scope_rows, key=recent_key)
+    return scope_rows
+
+
 def build_groups_from_snapshot(
     snapshot: dict[str, Any],
     *,
@@ -368,6 +448,7 @@ def build_groups_from_snapshot(
     limit: int | None = None,
     offset: int = 0,
     collapse_units: bool = False,
+    sort: str = "browse",
 ) -> dict[str, Any]:
     """Serve a /v1/groups response entirely from a materialized snapshot."""
     rows = snapshot.get("rows") or []
@@ -384,6 +465,7 @@ def build_groups_from_snapshot(
     filtered = [
         row for row in scope_rows if not category or row.group.category == category
     ]
+    filtered = _sort_group_rows(filtered, cards_by_slug, sort)
     total = len(filtered)
     if limit is not None:
         page_rows = filtered[offset : offset + limit]
