@@ -12,9 +12,9 @@ sources:
     # manual so `ingest tick` never crawls /browse pages; the curl_cffi session
     # and cookie bootstrap remain for GraphQL challenge handling. Requests stay
     # on public site endpoints and never use /search/ or login/paywall paths.
-    # 48h: normal max age is ~18-24h (daily catalogue + 15-min price batches);
-    # this tolerates a cooldown cycle but flags stalled crons within two days.
-    stale_after_minutes: 2880
+    # 36h: normal active-SKU max age is ~17-24h (daily catalogue + 15-min
+    # price batches); tolerates a 12h cooldown cycle while flagging stalls sooner.
+    stale_after_minutes: 2160
     config:
       base_url: https://www.coles.com.au
       # 138 GraphQL catalogue pages + probes + price batches fit comfortably.
@@ -35,10 +35,11 @@ sources:
     adapter: woolworths
     enabled: true
     # Full NSW-range catalogue (~13.5k products, ~55 Storefront GraphQL GET
-    # pages) is refreshed by the worker every 6h. 18h window tolerates missed
-    # or retried cycles. State range tags (ww-range-nsw) define the active
-    # inventory; changing state retires old-range SKUs via reconciliation.
-    stale_after_minutes: 1080
+    # pages) is refreshed by the worker every 6h. 14h window (~6h refresh + one
+    # missed slot/retry) still tolerates a missed cycle. State range tags
+    # (ww-range-nsw) define the active inventory; changing state retires
+    # old-range SKUs via reconciliation.
+    stale_after_minutes: 840
     config:
       base_url: https://browse.woolworths.com.au
       api_version: "2026-01"
@@ -54,9 +55,9 @@ sources:
   aldi:
     adapter: aldi
     enabled: true
-    # Full runs take ~4.5 minutes (120 requests); 4-hour interval and 8-hour
-    # stale window keep prices within ~4h while leaving room for one retry.
-    stale_after_minutes: 480
+    # Full runs take ~4.5 minutes (120 requests); 4-hour interval and 6-hour
+    # stale window keep prices within ~4h while still covering a couple of retries.
+    stale_after_minutes: 360
     config:
       base_url: https://www.aldi.com.au
       category_paths:
@@ -88,9 +89,9 @@ sources:
     # 388 George St, Sydney 2000 (retailerStoreId 82212). Public storefront API
     # is robots-allowed on www.igashop.com.au; ~9,971 items at 100/page = 100 pages.
     # Fetching 5 pages per 5-minute cron tick sweeps 100 pages in ~1.7h;
-    # 12-hour refresh keeps every offer <=~12h old and the 18h window tolerates
+    # 12-hour refresh keeps every offer <=~12h old and the 15h window tolerates
     # missed ticks or a failure retry. Total request volume is ~200/day.
-    stale_after_minutes: 1080
+    stale_after_minutes: 900
     config:
       base_url: https://www.igashop.com.au
       api_prefix: /api/storefront

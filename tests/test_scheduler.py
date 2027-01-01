@@ -814,7 +814,7 @@ def test_checked_in_igashop_schedule_uses_batched_fast_refresh():
     assert schedule["browse_batch_size"] == 5
     assert schedule["min_spacing_minutes"] == 1
     assert schedule["browse_refresh_minutes"] == 720
-    assert data["sources"]["igashop"]["stale_after_minutes"] == 1080
+    assert data["sources"]["igashop"]["stale_after_minutes"] == 900
 
 
 def test_adaptive_browse_index_runs_before_browse_and_stale_sweep_aborts(
