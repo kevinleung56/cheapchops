@@ -331,6 +331,26 @@ Manual schedule means `ingest tick --source all` skips it (the worker owns the
   schedule backoff) is kept; no per-source retry config was added because the
   GraphQL endpoint showed no 429s during reconnaissance.
 
+## Review follow-up (2027-01-01)
+
+After code review, the deferred minors were implemented and tested:
+
+- CLI records schedule failure for exceptions on the post-token-refresh retry
+  and for `OSError` from token refresh/cache writes.
+- `parse_catalogue_payload` normalises list, dict and string GraphQL `errors`
+  shapes into `ParseError` (auth markers still reach `_is_woolworths_auth_failure`).
+- `save_woolworths_runtime` chmods the state directory `0700` as well as the
+  file `0600`.
+- Title pack-size fallback (when `unitPriceMeasurement` is missing) handles
+  `<size> x <count>` multipacks (`250mL x 3 pack` → 750 mL) and strips nappy
+  weight ranges (`(6-12kg)`, `(18kg+)`) before count parsing (`36 pack` → 36 each).
+- `_build_service` applies the runtime token cache when constructing the
+  Woolworths adapter, so `ingest run --source woolworths` uses rotated tokens.
+- Added ingestion integration tests for GraphQL-error, HTTP 401 and HTTP 429
+  page responses (failed run, `catalogue_complete` false, no SKUs) and a
+  mid-crawl GraphQL error page (partial run, page-1 offers persisted,
+  `catalogue_complete` false).
+
 ## Deployment notes (only with user approval)
 
 - Rebuild/redeploy `api` + `worker` images from the new commits; run

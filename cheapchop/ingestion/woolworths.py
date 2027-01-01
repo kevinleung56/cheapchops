@@ -96,6 +96,7 @@ def save_woolworths_runtime(path: Path, runtime: WoolworthsRuntimeConfig) -> Non
     if not runtime.storefront_access_token:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
     tmp = path.with_name(f".{path.name}.tmp")
     tmp.write_text(
         json.dumps({"storefront_access_token": runtime.storefront_access_token})
@@ -160,7 +161,12 @@ def parse_catalogue_payload(text: str) -> dict[str, Any]:
         raise ParseError("Woolworths GraphQL response must be a JSON object")
     errors = payload.get("errors")
     if errors:
-        message = errors[0].get("message") if isinstance(errors[0], dict) else errors[0]
+        message: Any = errors
+        if isinstance(errors, list) and errors:
+            first = errors[0]
+            message = first.get("message") if isinstance(first, dict) else first
+        elif isinstance(errors, dict):
+            message = errors.get("message") or errors
         raise ParseError(f"Woolworths GraphQL error: {str(message)[:240]}")
     data = payload.get("data")
     products = data.get("products") if isinstance(data, dict) else None

@@ -304,6 +304,56 @@ def test_parse_page2_and_title_fallback_cases():
     assert by_sku["902"].offer_kind == "regular"
 
 
+def test_title_fallback_handles_size_x_count_and_weight_range_traps():
+    adapter = _adapter()
+    request = adapter.plan_requests(PlanContext())[0]
+    base_variant = _product()["variants"]["nodes"][0]
+    no_measurement = {
+        "quantityUnit": None,
+        "quantityValue": 0.0,
+        "referenceUnit": None,
+        "referenceValue": 0,
+    }
+
+    def product(title: str, sku: str) -> dict:
+        return _product(
+            title=title,
+            variants={
+                "nodes": [
+                    {
+                        **base_variant,
+                        "sku": sku,
+                        "unitPrice": None,
+                        "unitPriceMeasurement": no_measurement,
+                    }
+                ]
+            },
+        )
+
+    payload = _payload(
+        product("MILKLAB Almond Long Life Milk 250mL x 3 pack", "920001"),
+        product("Huggies Ultra Dry Nappy Pants Size 3 (6-12kg) 36 pack", "920002"),
+        product("Little One's Ultra Dry Nappy Pants Size 7 (18kg+) 36 pack", "920003"),
+    )
+    offers = adapter.parse(_json_response(payload), request)
+    by_sku = {offer.external_sku: offer for offer in offers}
+
+    milklab = by_sku["920001"]
+    assert milklab.pack_quantity == Decimal("750")
+    assert milklab.pack_unit == "mL"
+    assert milklab.size_text == "750 mL"
+
+    huggies = by_sku["920002"]
+    assert huggies.pack_quantity == Decimal("36")
+    assert huggies.pack_unit == "each"
+    assert huggies.size_text == "36 pack"
+
+    little_ones = by_sku["920003"]
+    assert little_ones.pack_quantity == Decimal("36")
+    assert little_ones.pack_unit == "each"
+    assert little_ones.size_text == "36 pack"
+
+
 def test_parse_multiple_variants_and_skips_unusable():
     adapter = _adapter()
     request = adapter.plan_requests(PlanContext())[0]

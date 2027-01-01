@@ -37,6 +37,32 @@ _REFERENCE_UNIT_MAP = {
 }
 _PAGE_RE = re.compile(r"page=(\d+)$")
 _EACH_RE = re.compile(r"\beach\b", re.IGNORECASE)
+_WEIGHT_RANGE_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:kg|g)?\s*[-\u2013]\s*\d+(?:\.\d+)?\s*(?:kg|g)"
+    r"|\d+(?:\.\d+)?\s*(?:kg|g)\s*\+",
+    re.IGNORECASE,
+)
+_SIZE_X_COUNT_RE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*(kg|kgs?|g|gms?|grams?|mls?|millilitres?|litres?|l|lt)\s*[x\u00d7]\s*(\d+)\b",
+    re.IGNORECASE,
+)
+_TITLE_UNIT_MAP = {
+    "g": "g",
+    "gm": "g",
+    "gms": "g",
+    "gram": "g",
+    "grams": "g",
+    "kg": "kg",
+    "kgs": "kg",
+    "ml": "mL",
+    "mls": "mL",
+    "millilitre": "mL",
+    "millilitres": "mL",
+    "l": "L",
+    "lt": "L",
+    "litre": "L",
+    "litres": "L",
+}
 
 
 def _to_cents(value: Any) -> int | None:
@@ -88,18 +114,30 @@ def _measurement_pack(variant: dict[str, Any]) -> tuple[Decimal | None, str | No
     return _canonical_pack(quantity, unit)
 
 
+def _title_pack(title: str) -> tuple[Decimal | None, str | None]:
+    text = title or ""
+    cleaned = _WEIGHT_RANGE_RE.sub(" ", text)
+    size_x_count = _SIZE_X_COUNT_RE.search(cleaned)
+    if size_x_count:
+        unit = _TITLE_UNIT_MAP.get(size_x_count.group(2).lower())
+        if unit is not None:
+            quantity = Decimal(size_x_count.group(1)) * Decimal(size_x_count.group(3))
+            return _canonical_pack(quantity, unit)
+    title_quantity, title_unit = parse_pack_size(cleaned)
+    if title_quantity is not None and title_unit is not None:
+        return _canonical_pack(title_quantity, title_unit)
+    if _EACH_RE.search(text):
+        return Decimal("1"), "each"
+    return None, None
+
+
 def _pack_for_offer(
     title: str, variant: dict[str, Any]
 ) -> tuple[Decimal | None, str | None]:
     quantity, unit = _measurement_pack(variant)
     if quantity is not None and unit is not None:
         return quantity, unit
-    title_quantity, title_unit = parse_pack_size(title)
-    if title_quantity is not None and title_unit is not None:
-        return _canonical_pack(title_quantity, title_unit)
-    if _EACH_RE.search(title or ""):
-        return Decimal("1"), "each"
-    return None, None
+    return _title_pack(title)
 
 
 def _format_size(quantity: Decimal | None, unit: str | None) -> str | None:

@@ -49,12 +49,15 @@ def test_extract_storefront_token_reads_shopify_features_script():
 
 def test_runtime_cache_roundtrip_and_permissions(tmp_path):
     path = tmp_path / "state" / WOOLWORTHS_RUNTIME_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o755)
     runtime = WoolworthsRuntimeConfig(storefront_access_token="tok-1")
 
     save_woolworths_runtime(path, runtime)
 
     assert load_woolworths_runtime(path) == runtime
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700
     assert load_woolworths_runtime(tmp_path / "missing.json") is None
     path.write_text("{not json")
     assert load_woolworths_runtime(path) is None
@@ -145,6 +148,20 @@ def test_parse_catalogue_payload_errors():
         parse_catalogue_payload('{"errors":[{"message":"boom"}]}')
     with pytest.raises(ParseError, match="products"):
         parse_catalogue_payload('{"data":{}}')
+
+
+@pytest.mark.parametrize(
+    ("errors", "expected"),
+    [
+        ("Invalid API key", "Invalid API key"),
+        ({"message": "Unauthorized"}, "Unauthorized"),
+    ],
+)
+def test_parse_catalogue_payload_handles_non_list_errors(errors, expected):
+    import json
+
+    with pytest.raises(ParseError, match=expected):
+        parse_catalogue_payload(json.dumps({"errors": errors}))
 
 
 def test_refresh_woolworths_runtime_saves_token_and_rejects_failures(tmp_path):

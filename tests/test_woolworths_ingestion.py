@@ -243,6 +243,61 @@ def test_partial_failed_page_keeps_run_not_succeeded_and_no_reconcile(
         }
 
 
+def test_graphql_error_401_and_429_responses_fail_without_completion(
+    session_factory, tmp_path
+):
+    _seed(session_factory)
+    cases = [
+        ({"errors": [{"message": "Invalid API key"}]}, "Invalid API key"),
+        ((401, {"error": "unauthorized"}), "HTTP 401"),
+        ((429, {"error": "rate limited"}), "HTTP 429"),
+    ]
+    for body, expected in cases:
+        def handler(request: httpx.Request, body=body):
+            return body
+
+        service = _service(session_factory, tmp_path, handler)
+        adapter = service.adapters["woolworths"]
+        report = service.run_source("woolworths")
+        assert report.status == "failed"
+        assert report.offer_count == 0
+        assert adapter.catalogue_complete is False
+        assert any(expected in error for error in report.errors)
+    with session_factory() as session:
+        assert (
+            session.scalars(
+                select(RetailerSku).where(RetailerSku.retailer_id == "woolworths")
+            ).all()
+            == []
+        )
+
+
+def test_mid_crawl_graphql_error_keeps_completion_false(session_factory, tmp_path):
+    _seed(session_factory)
+    page1 = _fixture("catalogue_page1.json")
+
+    def handler(request: httpx.Request):
+        if "after:" in _query_text(request):
+            return {"errors": [{"message": "gateway exploded"}]}
+        return page1
+
+    service = _service(session_factory, tmp_path, handler)
+    adapter = service.adapters["woolworths"]
+
+    report = service.run_source("woolworths")
+
+    assert report.status == "partial"
+    assert report.request_count == 2
+    assert report.offer_count == 4
+    assert adapter.catalogue_complete is False
+    assert any("gateway exploded" in error for error in report.errors)
+    with session_factory() as session:
+        skus = session.scalars(
+            select(RetailerSku).where(RetailerSku.retailer_id == "woolworths")
+        ).all()
+        assert len(skus) == 4
+
+
 def _product(
     *,
     title: str,

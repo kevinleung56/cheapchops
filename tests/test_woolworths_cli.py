@@ -168,6 +168,13 @@ def test_build_service_registers_woolworths_adapter(tmp_path):
     assert adapter.stale_after_minutes == 1080
     assert "woolworths" not in service.session_clients
 
+    save_woolworths_runtime(
+        settings.state_dir / WOOLWORTHS_RUNTIME_FILENAME,
+        WoolworthsRuntimeConfig("runtime-token"),
+    )
+    rebuilt = _build_service(settings, session_factory=None)
+    assert rebuilt.adapters["woolworths"].storefront_access_token == "runtime-token"
+
 
 def test_record_manifest_source_outcome_records_woolworths_schedule(session_factory):
     failed = _report(run_id=None, status="failed", offer_count=0, errors=["page failed"])
@@ -505,6 +512,67 @@ def test_ingest_woolworths_cli_dry_run_refresh_does_not_persist_token(
     assert service.run_dry_flags == [True, True]
     with session_factory() as session:
         assert session.get(SourceSchedule, "woolworths") is None
+
+
+def test_ingest_woolworths_cli_records_retry_exception(
+    woolworths_env, monkeypatch, session_factory, tmp_path
+):
+    _expected_config_dir(tmp_path)
+
+    class RetryRaisesService(FakeService):
+        def run_source(self, source_id, *, dry_run=False):
+            self.run_calls.append(source_id)
+            self.run_dry_flags.append(dry_run)
+            if len(self.run_calls) == 1:
+                return self.reports.pop(0)
+            raise RuntimeError("retry boom")
+
+    service = RetryRaisesService(
+        [_report(status="failed", errors=["woolworths:catalogue:page=1: HTTP 401"])],
+        session_factory=session_factory,
+    )
+    _patch_service(monkeypatch, service)
+    monkeypatch.setattr(
+        cli_module,
+        "refresh_woolworths_runtime",
+        lambda **kwargs: WoolworthsRuntimeConfig("newtok"),
+    )
+
+    result = woolworths_env.invoke(app, ["ingest", "woolworths"])
+
+    assert result.exit_code == 1
+    assert service.run_calls == ["woolworths", "woolworths"]
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "woolworths")
+        assert schedule is not None
+        assert schedule.last_outcome in ("failed", "blocked")
+        assert "RuntimeError: retry boom" in (schedule.last_error or "")
+
+
+def test_ingest_woolworths_cli_records_token_refresh_oserror(
+    woolworths_env, monkeypatch, session_factory, tmp_path
+):
+    _expected_config_dir(tmp_path)
+    service = FakeService(
+        [_report(status="failed", errors=["woolworths:catalogue:page=1: HTTP 401"])],
+        session_factory=session_factory,
+    )
+    _patch_service(monkeypatch, service)
+
+    def failing_refresh(**kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli_module, "refresh_woolworths_runtime", failing_refresh)
+
+    result = woolworths_env.invoke(app, ["ingest", "woolworths"])
+
+    assert result.exit_code == 1
+    assert "token refresh failed" in result.output
+    with session_factory() as session:
+        schedule = session.get(SourceSchedule, "woolworths")
+        assert schedule is not None
+        assert schedule.last_outcome == "failed" or schedule.last_outcome == "blocked"
+        assert "disk full" in (schedule.last_error or "")
 
 
 def test_ingest_woolworths_cli_respects_cooldown(

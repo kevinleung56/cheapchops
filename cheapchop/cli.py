@@ -191,6 +191,10 @@ def _build_service(settings: Settings, session_factory) -> IngestionService:
         if cls is None:
             continue
         adapter = cls(config=entry.get("config") or {})
+        if adapter_name == "woolworths":
+            token = _load_woolworths_token(settings, entry.get("config") or {})
+            if token and hasattr(adapter, "storefront_access_token"):
+                adapter.storefront_access_token = token
         if entry.get("stale_after_minutes") is not None:
             adapter.stale_after_minutes = int(entry["stale_after_minutes"])
         service.register(adapter, config=entry.get("config") or {})
@@ -792,17 +796,20 @@ def ingest_woolworths(
     token = _load_woolworths_token(settings, entry.get("config") or {})
     if token:
         adapter.storefront_access_token = token  # type: ignore[attr-defined]
-    try:
-        report = service.run_source("woolworths", dry_run=dry_run)
-    except Exception as exc:
-        if not dry_run:
-            _record_manifest_source_outcome(
-                factory,
-                source_id="woolworths",
-                report=None,
-                error_message=f"{type(exc).__name__}: {exc}",
-            )
-        raise
+    def run_attempt() -> RunReport:
+        try:
+            return service.run_source("woolworths", dry_run=dry_run)
+        except Exception as exc:
+            if not dry_run:
+                _record_manifest_source_outcome(
+                    factory,
+                    source_id="woolworths",
+                    report=None,
+                    error_message=f"{type(exc).__name__}: {exc}",
+                )
+            raise
+
+    report = run_attempt()
     if _is_woolworths_auth_failure(report):
         try:
             runtime = refresh_woolworths_runtime(
@@ -812,7 +819,7 @@ def ingest_woolworths(
                 timeout_seconds=settings.fetch_timeout_seconds,
                 persist=not dry_run,
             )
-        except ParseError as exc:
+        except (ParseError, OSError) as exc:
             if not dry_run:
                 _record_manifest_source_outcome(
                     factory,
@@ -824,7 +831,7 @@ def ingest_woolworths(
             raise typer.Exit(1) from exc
         if runtime.storefront_access_token:
             adapter.storefront_access_token = runtime.storefront_access_token  # type: ignore[attr-defined]
-        report = service.run_source("woolworths", dry_run=dry_run)
+        report = run_attempt()
     if not dry_run:
         _record_manifest_source_outcome(
             factory, source_id="woolworths", report=report
