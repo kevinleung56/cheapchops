@@ -176,3 +176,17 @@ def test_refresh_woolworths_runtime_saves_token_and_rejects_failures(tmp_path):
                 user_agent="cheapchop-test",
                 client=client,
             )
+
+
+def test_refresh_woolworths_runtime_without_persist_does_not_write(tmp_path):
+    path = tmp_path / "state" / WOOLWORTHS_RUNTIME_FILENAME
+    with _client(200, TOKEN_HTML) as client:
+        runtime = refresh_woolworths_runtime(
+            base_url=DEFAULT_BASE_URL,
+            runtime_path=path,
+            user_agent="cheapchop-test",
+            client=client,
+            persist=False,
+        )
+    assert runtime == WoolworthsRuntimeConfig(storefront_access_token="abc123")
+    assert not path.exists()

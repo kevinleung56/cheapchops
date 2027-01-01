@@ -767,6 +767,14 @@ def ingest_woolworths(
         "--reconcile/--no-reconcile",
         help="Mark SKUs absent from a clean full run missing/withdrawn.",
     ),
+    force_reconcile: bool = typer.Option(
+        False,
+        "--force-reconcile",
+        help=(
+            "Reconcile even when the result is below half the active SKUs "
+            "(use after an intentional state/range change)."
+        ),
+    ),
 ) -> None:
     """Discover and refresh the Woolworths NSW catalogue via Storefront GraphQL."""
     settings = _settings()
@@ -785,7 +793,7 @@ def ingest_woolworths(
     if token:
         adapter.storefront_access_token = token  # type: ignore[attr-defined]
     try:
-        report = service.run_source("woolworths")
+        report = service.run_source("woolworths", dry_run=dry_run)
     except Exception as exc:
         if not dry_run:
             _record_manifest_source_outcome(
@@ -802,6 +810,7 @@ def ingest_woolworths(
                 runtime_path=settings.state_dir / WOOLWORTHS_RUNTIME_FILENAME,
                 user_agent=settings.user_agent,
                 timeout_seconds=settings.fetch_timeout_seconds,
+                persist=not dry_run,
             )
         except ParseError as exc:
             if not dry_run:
@@ -815,7 +824,7 @@ def ingest_woolworths(
             raise typer.Exit(1) from exc
         if runtime.storefront_access_token:
             adapter.storefront_access_token = runtime.storefront_access_token  # type: ignore[attr-defined]
-        report = service.run_source("woolworths")
+        report = service.run_source("woolworths", dry_run=dry_run)
     if not dry_run:
         _record_manifest_source_outcome(
             factory, source_id="woolworths", report=report
@@ -830,10 +839,18 @@ def ingest_woolworths(
     ):
         active_count = _woolworths_active_sku_count(factory)
         if report.offer_count <= 0 or (
-            active_count > 0 and report.offer_count * 2 < active_count
+            not force_reconcile
+            and active_count > 0
+            and report.offer_count * 2 < active_count
         ):
+            hint = (
+                " Use --force-reconcile for an intentional state/range change."
+                if not force_reconcile and report.offer_count > 0
+                else ""
+            )
             typer.echo(
-                "Skipping Woolworths absence reconciliation: unusually small catalogue result.",
+                "Skipping Woolworths absence reconciliation: unusually small catalogue result."
+                + hint,
                 err=True,
             )
         else:

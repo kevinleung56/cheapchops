@@ -216,12 +216,16 @@ Manual schedule means `ingest tick --source all` skips it (the worker owns the
 
 ### CLI — `cheapchop ingest woolworths`
 
-- Options: `--dry-run`, `--reconcile/--no-reconcile` (default reconcile).
+- Options: `--dry-run`, `--reconcile/--no-reconcile` (default reconcile),
+  `--force-reconcile` (override the half-active-SKU guard for an intentional
+  state/range change).
 - Builds the service (register `WoolworthsAdapter` in `_build_service`'s
-  registry), runs `service.run_source("woolworths")` (planner returns first page;
-  runner follows cursors and parses/persists page by page), records the
-  schedule outcome in `source_schedules` (shared manual-source outcome helper
-  like Coles) so `/v1/sources` shows last outcome/error and health.
+  registry), runs `service.run_source("woolworths", dry_run=dry_run)` (planner
+  returns first page; runner follows cursors and parses/persists page by page;
+  dry-run parses all pages without writing DB/blob state and reports
+  `dry_run=True`), records the schedule outcome in `source_schedules` (shared
+  manual-source outcome helper like Coles) so `/v1/sources` shows last
+  outcome/error and health.
 - Honours the recorded `source_schedules.cooldown_until`: while cooling down it
   prints the cooldown time and skips the run (exit 0), mirroring dedicated
   Coles commands; the worker calls the CLI so it inherits the skip.
@@ -231,14 +235,18 @@ Manual schedule means `ingest tick --source all` skips it (the worker owns the
   `adapter.catalogue_complete` is True, the CLI applies a sanity guard before
   calling `service.reconcile_catalogue_absence("woolworths", "woolworths",
   report.run_id)`: if `report.offer_count <= 0`, or active Woolworths SKUs exist
-  and the run returned fewer than 50% of them, it prints a warning and skips
-  reconciliation. This prevents an empty page, mistyped state tag or schema
-  change from mass-withdrawing; otherwise it echoes missing/withdrawn counts.
-  Never reconcile on partial/failed/truncated runs.
-- `--dry-run` performs no persistence, no schedule record, no reconciliation.
+  and the run returned fewer than 50% of them (unless `--force-reconcile` is
+  given), it prints a warning and skips reconciliation. This prevents an empty
+  page, mistyped state tag or schema change from mass-withdrawing; otherwise it
+  echoes missing/withdrawn counts. Never reconcile on partial/failed/truncated
+  runs.
+- `--dry-run` passes `dry_run=True` to both run attempts, performs no
+  persistence (no run/raw/SKU/observation/health/schedule rows), no
+  reconciliation, and any token refresh does not write the runtime cache.
 - The configured `state` defines the active Woolworths inventory: changing
-  state (e.g. NSW → VIC) retires old-range SKUs via normal two-clean-run
-  reconciliation; there is no per-state SKU scope in the schema.
+  state (e.g. NSW → VIC) retires old-range SKUs via a first clean run with
+  `--force-reconcile` (marking old-range SKUs missing), then the next normal
+  clean run withdraws them; there is no per-state SKU scope in the schema.
 
 ### Worker — `cheapchop/worker.py`
 
@@ -310,6 +318,11 @@ Manual schedule means `ingest tick --source all` skips it (the worker owns the
 
 - Reconciliation has the zero/half-active-SKU guard described above; a guard
   trip leaves the run succeeded without reconciliation and prints a warning.
+  `--force-reconcile` overrides the half-active-SKU guard (never the
+  zero-offer guard) for an intentional state/range change; changing state is a
+  two-step procedure (forced run to mark old-range SKUs missing, next clean run
+  withdraws). Review fix (2027-01-01): `--dry-run` now propagates `dry_run=True`
+  to both run attempts and skips writing the refreshed runtime token.
 - The CLI honours `source_schedules.cooldown_until` before running.
 - Multi-variant offers use the product title for name; `unitPriceMeasurement`
   always wins for pack size, with variant title (unless `Default Title`) before

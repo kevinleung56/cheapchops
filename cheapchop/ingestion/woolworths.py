@@ -176,6 +176,7 @@ def refresh_woolworths_runtime(
     user_agent: str,
     timeout_seconds: float = 30.0,
     client: httpx.Client | None = None,
+    persist: bool = True,
 ) -> WoolworthsRuntimeConfig:
     """Fetch the storefront homepage once and cache its public access token."""
     own_client = client is None
@@ -206,5 +207,6 @@ def refresh_woolworths_runtime(
             "Woolworths homepage did not expose a storefront access token"
         )
     runtime = WoolworthsRuntimeConfig(storefront_access_token=token)
-    save_woolworths_runtime(runtime_path, runtime)
+    if persist:
+        save_woolworths_runtime(runtime_path, runtime)
     return runtime

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 import yaml
 from typer.testing import CliRunner
@@ -58,6 +60,7 @@ class FakeService:
         self.reports = list(reports)
         self.reconcile_result = reconcile_result
         self.run_calls = []
+        self.run_dry_flags = []
         self.reconcile_calls = []
         if session_factory is not None:
             from cheapchop.models import IngestionRun
@@ -78,8 +81,9 @@ class FakeService:
                         session.flush()
                 session.commit()
 
-    def run_source(self, source_id):
+    def run_source(self, source_id, *, dry_run=False):
         self.run_calls.append(source_id)
+        self.run_dry_flags.append(dry_run)
         return self.reports.pop(0)
 
     def reconcile_catalogue_absence(self, source_id, retailer_id, run_id):
@@ -320,9 +324,108 @@ def test_ingest_woolworths_cli_dry_run_no_schedule_no_reconcile(
     result = woolworths_env.invoke(app, ["ingest", "woolworths", "--dry-run"])
 
     assert result.exit_code == 0, result.output
+    assert service.run_calls == ["woolworths"]
+    assert service.run_dry_flags == [True]
     assert service.reconcile_calls == []
     with session_factory() as session:
         assert session.get(SourceSchedule, "woolworths") is None
+
+
+def test_ingest_woolworths_cli_dry_run_real_service_persists_nothing(
+    woolworths_env, monkeypatch, session_factory, tmp_path
+):
+    from cheapchop.ingestion.runner import IngestionService
+    from cheapchop.models import (
+        IngestionRun,
+        RawDocument,
+        RetailerSku,
+        SourceHealth,
+        SourceSchedule,
+    )
+
+    _expected_config_dir(tmp_path)
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "woolworths"
+    page1 = json.loads((fixtures / "catalogue_page1.json").read_text())
+    page2 = json.loads((fixtures / "catalogue_page2.json").read_text())
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        from urllib.parse import parse_qs, urlparse
+
+        query = parse_qs(urlparse(str(request.url)).query)["query"][0]
+        body = page2 if "after:" in query else page1
+        return httpx.Response(
+            200,
+            text=json.dumps(body),
+            headers={"content-type": "application/json"},
+        )
+
+    settings = Settings(
+        raw_data_dir=tmp_path / "raw",
+        fetch_min_delay_seconds=0,
+        fetch_max_retries=0,
+    )
+    service = IngestionService(
+        session_factory,
+        settings=settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    adapter = WoolworthsAdapter(
+        config={
+            "base_url": "https://browse.woolworths.com.au",
+            "api_version": "2026-01",
+            "storefront_access_token": "cfg-token",
+            "state": "NSW",
+            "page_size": 250,
+            "max_pages": 5,
+        }
+    )
+    service.register(adapter, config={"store_context": "network_default"})
+    _patch_service(monkeypatch, service)
+
+    result = woolworths_env.invoke(app, ["ingest", "woolworths", "--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    assert "woolworths: succeeded (dry run)" in result.output
+    assert len(calls) == 2
+    assert adapter.catalogue_complete is True
+    with session_factory() as session:
+        for model in (IngestionRun, RawDocument, RetailerSku, SourceHealth, SourceSchedule):
+            assert session.query(model).count() == 0, model.__name__
+
+
+def test_ingest_woolworths_cli_force_reconcile_overrides_small_result_guard(
+    woolworths_env, monkeypatch, session_factory, tmp_path
+):
+    _expected_config_dir(tmp_path)
+    with session_factory() as session:
+        for index in range(4):
+            add_offer(
+                session,
+                retailer_id="woolworths",
+                external_sku=f"sku-{index}",
+                name=f"Product {index}",
+                price_cents=100 + index,
+                pack_quantity=1,
+                pack_unit="each",
+            )
+        session.commit()
+    service = FakeService([_report(offer_count=1)], session_factory=session_factory)
+    _patch_service(monkeypatch, service)
+
+    result = woolworths_env.invoke(app, ["ingest", "woolworths", "--force-reconcile"])
+
+    assert result.exit_code == 0, result.output
+    assert "Skipping Woolworths absence reconciliation" not in result.output
+    assert len(service.reconcile_calls) == 1
+
+    empty_service = FakeService([_report(offer_count=0)], session_factory=session_factory)
+    _patch_service(monkeypatch, empty_service)
+    result = woolworths_env.invoke(app, ["ingest", "woolworths", "--force-reconcile"])
+    assert result.exit_code == 0, result.output
+    assert "Skipping Woolworths absence reconciliation" in result.output
+    assert empty_service.reconcile_calls == []
 
 
 def test_ingest_woolworths_cli_refreshes_token_on_auth_failure(
@@ -351,7 +454,9 @@ def test_ingest_woolworths_cli_refreshes_token_on_auth_failure(
     assert result.exit_code == 0, result.output
     assert len(refresh_calls) == 1
     assert refresh_calls[0]["runtime_path"] == tmp_path / "state" / WOOLWORTHS_RUNTIME_FILENAME
+    assert refresh_calls[0].get("persist") is True
     assert service.run_calls == ["woolworths", "woolworths"]
+    assert service.run_dry_flags == [False, False]
     assert service.adapters["woolworths"].storefront_access_token == "newtok"
 
     failed_refresh_service = FakeService(
@@ -369,6 +474,37 @@ def test_ingest_woolworths_cli_refreshes_token_on_auth_failure(
     result = woolworths_env.invoke(app, ["ingest", "woolworths"])
     assert result.exit_code == 1
     assert "token refresh failed" in result.output
+
+
+def test_ingest_woolworths_cli_dry_run_refresh_does_not_persist_token(
+    woolworths_env, monkeypatch, session_factory, tmp_path
+):
+    _expected_config_dir(tmp_path)
+    service = FakeService(
+        [
+            _report(status="failed", errors=["woolworths:catalogue:page=1: HTTP 401"]),
+            _report(),
+        ],
+        reconcile_result=(0, 0),
+        session_factory=session_factory,
+    )
+    _patch_service(monkeypatch, service)
+    refresh_calls = []
+
+    def fake_refresh(**kwargs):
+        refresh_calls.append(kwargs)
+        return WoolworthsRuntimeConfig("newtok")
+
+    monkeypatch.setattr(cli_module, "refresh_woolworths_runtime", fake_refresh)
+
+    result = woolworths_env.invoke(app, ["ingest", "woolworths", "--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    assert len(refresh_calls) == 1
+    assert refresh_calls[0].get("persist") is False
+    assert service.run_dry_flags == [True, True]
+    with session_factory() as session:
+        assert session.get(SourceSchedule, "woolworths") is None
 
 
 def test_ingest_woolworths_cli_respects_cooldown(
