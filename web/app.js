@@ -1280,6 +1280,8 @@
     productSearchTimer: null,
     priceCache: new Map(),
     pricePromises: new Map(),
+    listPriceCache: new Map(),
+    listPricePromises: new Map(),
     cacheEpoch: 0,
     list: loadSavedList(),
     watch: loadSavedWatch(),
@@ -2826,14 +2828,45 @@
     fetchCompare(key);
   }
 
+  function fetchListGroupPrices(slug) {
+    if (state.listPriceCache.has(slug)) {
+      return Promise.resolve(state.listPriceCache.get(slug));
+    }
+    if (state.listPricePromises.has(slug)) {
+      return state.listPricePromises.get(slug);
+    }
+    const cached = state.priceCache.get(slug);
+    if (cached?.status === "ready" && cached.data) {
+      state.listPriceCache.set(slug, cached.data);
+      return Promise.resolve(cached.data);
+    }
+    const epoch = state.cacheEpoch;
+    const promise = api(`/v1/groups/${encodeURIComponent(slug)}/prices`)
+      .then((data) => {
+        if (epoch === state.cacheEpoch) {
+          state.listPriceCache.set(slug, data);
+          mergeUnitVariantsFromPriceData(slug, data);
+          if (!state.priceCache.has(slug) || state.priceCache.get(slug)?.status !== "ready") {
+            state.priceCache.set(slug, { status: "ready", data });
+            state.pricePromises.delete(slug);
+          }
+        }
+        state.listPricePromises.delete(slug);
+        return data;
+      })
+      .catch((error) => {
+        state.listPricePromises.delete(slug);
+        throw error;
+      });
+    state.listPricePromises.set(slug, promise);
+    return promise;
+  }
+
   function fetchCompare(key) {
-    const requestedEntries = state.list.map((entry) => ({
-      slug: entry.slug,
-      quantity: clampListQuantity(entry.quantity)
-    }));
+    const requestedEntries = state.list.map((entry) => ({ slug: entry.slug }));
     state.compare = { key, status: "loading", data: null, error: null };
     Promise.allSettled(
-      requestedEntries.map((entry) => api(`/v1/groups/${encodeURIComponent(entry.slug)}/prices`))
+      requestedEntries.map((entry) => fetchListGroupPrices(entry.slug))
     )
       .then((results) => {
         if (state.compare.key !== key) return;
@@ -2855,7 +2888,6 @@
           }
           const data = result.value || {};
           const group = data.group && typeof data.group === "object" ? data.group : null;
-          if (group) mergeUnitVariantsFromPriceData(entry.slug, data);
           return {
             item: group ? { ...fallbackItem, ...group } : fallbackItem,
             offers: Array.isArray(data.offers) ? data.offers : [],
@@ -4216,6 +4248,8 @@
     state.cacheEpoch += 1;
     state.priceCache.clear();
     state.pricePromises.clear();
+    state.listPriceCache.clear();
+    state.listPricePromises.clear();
     state.dialogItems.clear();
     state.specialsSeq += 1;
     state.specialsSearchSeq += 1;

@@ -1202,8 +1202,17 @@ def create_app(
         ),
     )
     def groups_hierarchy(request: Request) -> Response:
-        payload = build_hierarchy_from_snapshot(get_groups_snapshot())
-        return Response(content=_json_bytes(payload), media_type="application/json")
+        cache_key = ("hierarchy",)
+        with groups_response_cache_lock:
+            encoded = groups_response_cache.get(cache_key)
+        if encoded is None:
+            payload = build_hierarchy_from_snapshot(get_groups_snapshot())
+            encoded = _json_bytes(payload)
+            with groups_response_cache_lock:
+                if len(groups_response_cache) >= read_cache_max_entries:
+                    groups_response_cache.clear()
+                groups_response_cache[cache_key] = encoded
+        return Response(content=encoded, media_type="application/json")
 
     @app.get(
         "/v1/groups",

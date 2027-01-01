@@ -29,13 +29,12 @@ _CATALOGUE_FIELDS = """
   id
   handle
   title
-  description
   vendor
   productType
   tags
   availableForSale
   onlineStoreUrl
-  featuredImage { url altText }
+  featuredImage { url }
   variants(first: 5) {
     nodes {
       id

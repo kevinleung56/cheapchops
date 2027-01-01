@@ -303,16 +303,17 @@ def test_pwa_group_price_fetch_removes_legacy_compare_contract():
     assert "/v1/compare" not in app_js
     assert "fetchCompare" in app_js
 
-    fetch = _between(app_js, "function fetchCompare", "function planSavingsMarkup")
+    fetch = _between(app_js, "function fetchListGroupPrices", "function planSavingsMarkup")
+    assert "listPriceCache" in fetch
+    assert "listPricePromises" in fetch
+    assert "/v1/groups/${encodeURIComponent(slug)}/prices" in fetch
     assert "Promise.allSettled" in fetch
-    assert "/v1/groups/${encodeURIComponent(entry.slug)}/prices" in fetch
-    assert "requestedEntries = state.list.map" in fetch
     assert "const comparisons = requestedEntries.map" in fetch
     assert "offers: Array.isArray(data.offers) ? data.offers : []" in fetch
     assert "cheapest: data.cheapest || null" in fetch
     assert "load_error" in fetch
     assert 'state.compare = { key, status: "ready", data: { comparisons }, error: null }' in fetch
-    assert "mergeUnitVariantsFromPriceData(entry.slug, data)" in fetch
+    assert "mergeUnitVariantsFromPriceData(slug, data)" in fetch
 
     build = _between(app_js, "function buildListModel", "function activeListModel")
     assert "const quantity = listQuantity(slug)" in build
