@@ -1,7 +1,7 @@
 # Woolworths storefront integration design
 
 **Date:** 2027-01-01
-**Status:** approved; implementing
+**Status:** implemented locally (branch `woolworths-storefront`); not yet deployed
 **Context:** `https://browse.woolworths.com.au/` is back, now as a Shopify
 storefront. Woolworths is already a known retailer id in cheapchop
 (`config/seed/canonical_items.yml`, retailer ordering and PWA labels), but there
@@ -133,7 +133,8 @@ Reconnaissance on 2027-01-01 found:
   variant becomes one `SourceOffer` (if multiple variants ever appear, emit one
   offer per variant keyed by SKU with same product title):
   - `retailer_id="woolworths"`, `external_sku` = SKU (fallback variant id tail),
-    `name` = product title, `brand` = vendor (if present), product URL =
+    `name` = product title, variant title (when not `Default Title`) is used
+    only for title pack-size fallback, `brand` = vendor (if present), product URL =
     `onlineStoreUrl` or `{base}/products/{handle}`, `image_url` =
     `featuredImage.url`.
   - `price_cents` from `variant.price.amount` (Decimal → integer cents, half-up;
@@ -221,14 +222,23 @@ Manual schedule means `ingest tick --source all` skips it (the worker owns the
   runner follows cursors and parses/persists page by page), records the
   schedule outcome in `source_schedules` (shared manual-source outcome helper
   like Coles) so `/v1/sources` shows last outcome/error and health.
+- Honours the recorded `source_schedules.cooldown_until`: while cooling down it
+  prints the cooldown time and skips the run (exit 0), mirroring dedicated
+  Coles commands; the worker calls the CLI so it inherits the skip.
 - Prints the normal report line and errors; exits non-zero unless
   `status == "succeeded"`.
 - When `reconcile` and not dry-run and `report.status == "succeeded"` and
-  `adapter.catalogue_complete` is True, call
-  `service.reconcile_catalogue_absence("woolworths", "woolworths", report.run_id)`
-  and echo missing/withdrawn counts. Never reconcile on partial/failed/truncated
-  runs.
+  `adapter.catalogue_complete` is True, the CLI applies a sanity guard before
+  calling `service.reconcile_catalogue_absence("woolworths", "woolworths",
+  report.run_id)`: if `report.offer_count <= 0`, or active Woolworths SKUs exist
+  and the run returned fewer than 50% of them, it prints a warning and skips
+  reconciliation. This prevents an empty page, mistyped state tag or schema
+  change from mass-withdrawing; otherwise it echoes missing/withdrawn counts.
+  Never reconcile on partial/failed/truncated runs.
 - `--dry-run` performs no persistence, no schedule record, no reconciliation.
+- The configured `state` defines the active Woolworths inventory: changing
+  state (e.g. NSW → VIC) retires old-range SKUs via normal two-clean-run
+  reconciliation; there is no per-state SKU scope in the schema.
 
 ### Worker — `cheapchop/worker.py`
 
@@ -291,6 +301,22 @@ Manual schedule means `ingest tick --source all` skips it (the worker owns the
 - Run focused tests, then full `.venv/bin/python -m pytest -q` (baseline has 11
   pre-existing date-sensitive failures noted in AGENTS.md; compare before/after)
   and `node --check web/app.js web/sw.js` (no web change expected).
+- Implemented test files: `tests/test_woolworths_helpers.py`,
+  `tests/test_woolworths_adapter.py`, `tests/test_woolworths_cli.py`,
+  `tests/test_woolworths_ingestion.py`, plus worker schedule cases in
+  `tests/test_scheduler.py`.
+
+## Builder-check rulings (2027-01-01)
+
+- Reconciliation has the zero/half-active-SKU guard described above; a guard
+  trip leaves the run succeeded without reconciliation and prints a warning.
+- The CLI honours `source_schedules.cooldown_until` before running.
+- Multi-variant offers use the product title for name; `unitPriceMeasurement`
+  always wins for pack size, with variant title (unless `Default Title`) before
+  product title for title fallback.
+- Existing runner 429/5xx handling (two short retries then failed/partial run +
+  schedule backoff) is kept; no per-source retry config was added because the
+  GraphQL endpoint showed no 429s during reconnaissance.
 
 ## Deployment notes (only with user approval)
 
