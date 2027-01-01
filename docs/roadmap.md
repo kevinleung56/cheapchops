@@ -1,20 +1,20 @@
 # cheapchop roadmap
 
-- **Status:** Proposed — 2027-01-01.
-- **Baseline:** deployed state recorded in `AGENTS.md` on 2026-12-29 (verify live numbers before relying on them).
+- **Status:** Proposed — 2027-01-01; item 10 decided 2027-01-01 (keep 6-month price-observation retention).
+- **Baseline:** current state recorded in `AGENTS.md` (latest update 2027-01-01; production provider check 19:03 AEDT; Woolworths merged locally, not pushed or deployed). Verify live numbers before relying on them.
 - **Scope:** the personal, non-commercial Australian grocery price catalogue and PWA in this repository.
 
 Horizons are sequence, not dates: finish a horizon (or the items that unblock the next one) before pulling work forward. Anything that touches production or spends money needs the user's approval first. Each item states why it matters, the scope, and what "done" looks like.
 
 ## Where cheapchop is today
 
-- **Catalogue core is live and product-first.** About 36,400 current retailer SKUs (36,373 fresh at last built snapshot; Coles 24,686/24,686 fresh) across ALDI, Coles and IGA Shop Online, plus manual YAML entries.
+- **Catalogue core is live and product-first.** About 36,900 current retailer SKUs (36,846 fresh at the 2027-01-01 19:03 AEDT production check) across ALDI, Coles, IGA Shop Online and manual YAML entries; Woolworths integration (NSW storefront GraphQL) is merged locally but not pushed or deployed.
 - **Grouping works deterministically.** 1,296 active groups (12 curated, 1,284 auto), 764 listed groups / 587 family cards, 23,393 comparable memberships, and 0 pet/non-food contaminated comparable memberships after the 2026-12-29 guardrail pass. Unknown products stay searchable but ungrouped; low-confidence members are `similar` only.
 - **Serving is fast and precomputed.** `/v1/groups` is served from a worker-built snapshot rebuilt every 10 minutes and hot-swapped into the API; warm internal group queries are 2–3 ms and public group TTFB is about 0.12–0.39 s. Other reads use SWR pre-serialized caches.
-- **Ingestion is scheduled in a forked worker.** Tick every 5 minutes; Coles GraphQL catalogue daily (15:13 UTC) and price batches of 350 IDs every 15 minutes (minutes 7/22/37/52, about 18 h full cycle against a 48 h freshness window); ALDI every 4 h; IGA sweep up to 5 pages per tick (about 1.7 h for 100 pages); group snapshot every 10 minutes. `main` is 88 commits ahead of `origin/main`; recent Coles `blocked_hint` fix is not pushed.
+- **Ingestion is scheduled in a forked worker.** Tick every 5 minutes; Coles GraphQL catalogue daily (15:13 UTC) and price batches of 350 IDs every 15 minutes (minutes 7/22/37/52, about 18 h full cycle against a 48 h freshness window); ALDI every 4 h; IGA sweep up to 5 pages per tick (about 1.7 h for 100 pages); Woolworths full NSW catalogue every 6 h (UTC :41, once deployed); group snapshot every 10 minutes. `main` is far ahead of `origin/main` (98 commits at time of writing); recent Coles `blocked_hint` fix and Woolworths integration are not pushed.
 - **PWA covers catalogue, specials, recipes, list/plan, local watches, product history and data/source health.** Lists and watches live only in browser `localStorage`. Server-side price-target delivery, favourites, `/v1/runs`, 30-day stats and equivalents history are deferred (see `README.md`).
 - **Operations are single-VM.** Oracle Cloud Always Free AMD micro (`cheapchop-amd`; A1 2 OCPU/12 GB is out of capacity), Cloudflare Tunnel to `shop.kevinleung.me`, local Postgres dumps with an unconfigured optional rsync target, no off-host backup, no alert channel.
-- **Test baseline has known noise.** 373 collected offline tests, with 11 pre-existing date-sensitive failures caused by fixtures hard-coding a December 2026 "now".
+- **Test baseline has known noise.** 414 collected offline tests, with 12 pre-existing date-sensitive failures caused by fixtures hard-coding a December 2026 "now".
 
 ## Guardrails (apply to every item)
 
@@ -36,13 +36,13 @@ Horizons are sequence, not dates: finish a horizon (or the items that unblock th
 
 ### 1. Restore a green, deterministic test baseline
 
-- **Why:** 11 date-sensitive failures predate every change. They hide regressions and will multiply as wall-clock time moves further from the fixtures' December 2026 dates.
+- **Why:** 12 date-sensitive failures predate every change. They hide regressions and will multiply as wall-clock time moves further from the fixtures' December 2026 dates.
 - **Scope:** introduce one injectable/frozen clock for fixtures and freshness-sensitive services; fix affected tests; confirm the full suite against PostgreSQL 16 locally and in CI.
 - **Done when:** `.venv/bin/pytest -q` passes completely on a clean database and in CI, with no test depending on the real current date.
 
 ### 2. Push, record and verify what is live
 
-- **Why:** `main` is 88 commits ahead of `origin/main`; recent Coles blocked-hint handling (`b1c07f2`) and docs are local only. The public repo is also the off-site copy of the code and CI history.
+- **Why:** `main` is far ahead of `origin/main` (98 commits at time of writing); recent Coles blocked-hint handling, Woolworths integration and docs are local only. The public repo is also the off-site copy of the code and CI history.
 - **Scope:** push reviewed commits; get CI green; record the running commit and image digest in `AGENTS.md`; verify whether the blocked-hint precedence fix is deployed and deploy it with user approval if not.
 - **Done when:** `origin/main` matches local, CI is green, `AGENTS.md` names the live commit/image, and a post-deploy smoke check covers `/health`, `/v1/groups` and `/v1/sources`.
 
@@ -86,15 +86,16 @@ Horizons are sequence, not dates: finish a horizon (or the items that unblock th
 
 ### 9. Broader store and retailer coverage, within access rules
 
-- **Why:** IGA is pinned to Locali by Romeo's IGA (store 82212), Woolworths is not implemented, ALDI lacks scope-based removal/reconciliation, and approximate-weight mappings still need review.
-- **Scope:** a Woolworths discovery spike only if reachable under the same boundaries (site was disrupted in December 2026; no anti-bot bypass); evaluate one or two additional IGA stores/locations or clearly document the single-store limitation; add scope-limited ALDI removal so absent products can leave comparable inventory; review approximate-weight mappings (e.g. Kent pumpkin, yellow nectarines).
+- **Why:** Woolworths integration is merged locally (not yet pushed/deployed); IGA is still pinned to Locali by Romeo's IGA (store 82212), ALDI lacks scope-based removal/reconciliation, and approximate-weight mappings still need review.
+- **Scope:** deploy and verify Woolworths after approval; evaluate one or two additional IGA stores/locations or clearly document the single-store limitation; add scope-limited ALDI removal so absent products can leave comparable inventory; review approximate-weight mappings (e.g. Kent pumpkin, yellow nectarines).
 - **Done when:** each source added has adapter tests, lifecycle/sweep handling, freshness config and documented posture; anything unreachable under the posture is recorded as explicitly out of scope.
 
-### 10. Freshness and history policy review
+### 10. Freshness and history policy review — decided 2027-01-01
 
-- **Why:** freshness tiers, the 7-day catalogue comparison cap and 6-month/30-day retention are implemented, but the long-tail history policy (full history vs latest/change-only for non-watched catalogue offers) is still open and the database will keep growing.
-- **Scope:** measure growth and query cost with live numbers; decide per-tier history retention/rollups (watched and curated keep full history; long-tail catalogue may keep latest/change-only or shorter retention); align `maintenance prune` and health windows with the decision; note how this feeds price intelligence.
-- **Done when:** policy is documented and enforced in config/prune, with tests and a sizing review.
+- **Why:** freshness tiers, the 7-day catalogue comparison cap and 6-month/30-day retention are implemented, but the long-tail history policy (full history vs latest/change-only for non-watched catalogue offers) was still open and the database will keep growing.
+- **Decision (2027-01-01):** keep price observations for the last **6 months** for every SKU/tier (no lighter long-tail tier for now), and keep the existing freshness windows (Coles 48 h, ALDI 8 h, IGA 18 h, Woolworths 18 h, 7-day catalogue comparison cap). This matches the existing defaults: `maintenance prune --observation-months 6 --raw-days 30` (`cheapchop/cli.py` and `cheapchop/maintenance.py`).
+- **Remaining follow-up:** measure live observation/table growth and prune runtime before revisiting; price intelligence (item 11) builds on this 6-month window.
+- **Done when:** decision recorded (done); resize/rollup revisited only if measured growth or cost requires it.
 
 ## Later — shopper value and reach
 
@@ -144,9 +145,9 @@ Horizons are sequence, not dates: finish a horizon (or the items that unblock th
 | Stay strictly personal or share with a wider private group? | 12, 8, legal/licensing posture | Strictly personal until asked otherwise |
 | Off-host backup destination | 3 | Any configured rsync target or object storage; verify with restore drill |
 | Alert channel | 4 | Env-configured webhook/Telegram; disabled by default |
-| History tiering for long-tail catalogue offers | 10, 11 | Full history for watched/curated; lighter retention for rest |
+| History tiering for long-tail catalogue offers | 10, 11 | **Decided 2027-01-01:** keep last 6 months for all; no lighter tier for now |
 | Legacy canonical layer: retire or freeze? | 8 | Retire after migrating the 15 mappings to curated groups |
-| Next retailer/store priority | 9 | Woolworths spike only if reachable; IGA location coverage next |
+| Next retailer/store priority | 9 | Woolworths merged locally (deploy next); IGA location coverage next |
 | Identity model for server-side lists/watches | 12 | Device pairing code before full accounts |
 | Adopt semantic/LLM grouping suggestions? | 6 | Suggestions only, capped cost, never auto-comparable |
 
