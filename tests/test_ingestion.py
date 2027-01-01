@@ -718,6 +718,43 @@ def test_broad_runs_use_incremental_rebuild_unless_half_catalogue_touched(
     assert calls[1] is None
 
 
+def test_large_touch_sets_use_full_rebuild_before_half_catalogue(
+    session_factory, tmp_path, monkeypatch
+):
+    import cheapchop.ingestion.runner as runner
+
+    seed_db(session_factory)
+    adapter = FakeAdapter(
+        payloads={
+            "specials": [
+                coles_offer(750, external_sku=str(i), name=f"Test Loaf {i}", size_text="1 Each")
+                for i in range(1, 11)
+            ]
+        }
+    )
+    service = IngestionService(
+        session_factory, settings=make_settings(tmp_path), http_client=make_http_client()
+    )
+    service.register(adapter)
+    assert service.run_source("fake").status == "succeeded"
+
+    calls = []
+    monkeypatch.setattr(
+        runner,
+        "rebuild_groups",
+        lambda session, *, sku_ids=None: calls.append(sku_ids),
+    )
+    monkeypatch.setattr(runner, "FULL_REBUILD_SKU_THRESHOLD", 2)
+    adapter.payloads = {
+        "specials": [
+            coles_offer(700, external_sku="1", name="Test Loaf 1", size_text="1 Each"),
+            coles_offer(700, external_sku="2", name="Test Loaf 2", size_text="1 Each"),
+        ]
+    }
+    assert service.run_source("fake").status == "succeeded"
+    assert calls == [None]
+
+
 def test_run_requests_stores_and_parses_each_page_before_moving_on(
     session_factory, tmp_path
 ):

@@ -54,6 +54,10 @@ class OfferValidationError(Exception):
 
 
 PERSIST_BATCH_SIZE = 500
+# Incremental regrouping round-trips per SKU; beyond this size a single full
+# reconciliation is faster on the micro VM (observed: 13k-SKU incremental
+# ~15 min vs full 49k-SKU rebuild ~6 min).
+FULL_REBUILD_SKU_THRESHOLD = 5000
 
 
 @dataclass
@@ -1419,7 +1423,10 @@ class IngestionService:
             # the active catalogue (e.g. Coles full-catalogue discovery).
             # Full reconciliation over 36k products costs minutes on the micro
             # VM; a 1.7k-SKU ALDI refresh only needs incremental regrouping.
-            if active_sku_count and len(touched_sku_ids) * 2 >= active_sku_count:
+            if active_sku_count and (
+                len(touched_sku_ids) * 2 >= active_sku_count
+                or len(touched_sku_ids) >= FULL_REBUILD_SKU_THRESHOLD
+            ):
                 rebuild_groups(session)
             else:
                 rebuild_groups(session, sku_ids=touched_sku_ids)
