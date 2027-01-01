@@ -11,9 +11,15 @@ from uuid import UUID
 
 import typer
 import yaml
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from cheapchop.adapters import AldiAdapter, ColesAdapter, IgaShopAdapter, ManualAdapter
+from cheapchop.adapters import (
+    AldiAdapter,
+    ColesAdapter,
+    IgaShopAdapter,
+    ManualAdapter,
+    WoolworthsAdapter,
+)
 from cheapchop.catalogue.grouping import (
     assign_sku_to_group,
     audit_groups,
@@ -52,6 +58,11 @@ from cheapchop.ingestion.coles_graphql import (
     save_coles_runtime_config,
 )
 from cheapchop.ingestion.coles_session import COLES_COOKIE_FILENAME, ColesSessionClient
+from cheapchop.ingestion.woolworths import (
+    WOOLWORTHS_RUNTIME_FILENAME,
+    load_woolworths_runtime,
+    refresh_woolworths_runtime,
+)
 from cheapchop.ingestion.runner import IngestionService, RunReport
 from cheapchop.ingestion.schemas import FetchRequest
 from cheapchop.maintenance import run_maintenance
@@ -166,7 +177,12 @@ def _build_coles_session(
 def _build_service(settings: Settings, session_factory) -> IngestionService:
     service = IngestionService(session_factory, settings=settings)
     service.register(ManualAdapter(settings.manual_prices_path))
-    registry = {"coles": ColesAdapter, "aldi": AldiAdapter, "igashop": IgaShopAdapter}
+    registry = {
+        "coles": ColesAdapter,
+        "aldi": AldiAdapter,
+        "igashop": IgaShopAdapter,
+        "woolworths": WoolworthsAdapter,
+    }
     for source_id, entry in _load_sources(settings).items():
         if not entry or entry.get("enabled", True) is False:
             continue
@@ -436,9 +452,9 @@ def _load_coles_runtime(
     return runtime
 
 
-def _coles_graphql_cooldown_until(factory) -> datetime | None:
+def _manifest_source_cooldown_until(factory, source_id: str) -> datetime | None:
     with factory() as session:
-        schedule = session.get(SourceSchedule, "coles")
+        schedule = session.get(SourceSchedule, source_id)
         if schedule is None or schedule.cooldown_until is None:
             return None
         until = ensure_aware(schedule.cooldown_until)
@@ -447,19 +463,24 @@ def _coles_graphql_cooldown_until(factory) -> datetime | None:
     return None
 
 
-def _record_coles_graphql_outcome(
+def _coles_graphql_cooldown_until(factory) -> datetime | None:
+    return _manifest_source_cooldown_until(factory, "coles")
+
+
+def _record_manifest_source_outcome(
     factory,
     *,
+    source_id: str,
     report: RunReport | None,
     error_message: str | None = None,
 ) -> None:
     policy = SchedulePolicy.from_dict({"mode": "manual"})
     now = utcnow()
     with factory() as session:
-        schedule = session.get(SourceSchedule, "coles")
+        schedule = session.get(SourceSchedule, source_id)
         if schedule is None:
             schedule = SourceSchedule(
-                source_id="coles",
+                source_id=source_id,
                 consecutive_successes=0,
                 consecutive_failures=0,
                 cooldown_level=0,
@@ -529,6 +550,38 @@ def _record_coles_graphql_outcome(
                     error_message = f"run finished with status {report.status}"
             schedule.last_error = (error_message or "run failed")[:500]
         session.commit()
+
+
+def _record_coles_graphql_outcome(
+    factory,
+    *,
+    report: RunReport | None,
+    error_message: str | None = None,
+) -> None:
+    _record_manifest_source_outcome(
+        factory, source_id="coles", report=report, error_message=error_message
+    )
+
+
+def _load_woolworths_token(
+    settings: Settings, config: Mapping[str, Any] | None
+) -> str | None:
+    runtime = load_woolworths_runtime(
+        settings.state_dir / WOOLWORTHS_RUNTIME_FILENAME
+    )
+    if runtime is not None and runtime.storefront_access_token:
+        return runtime.storefront_access_token
+    token = (config or {}).get("storefront_access_token")
+    return str(token) if token else None
+
+
+def _is_woolworths_auth_failure(report: RunReport) -> bool:
+    markers = ("http 401", "http 403", "invalid api key", "unauthorized")
+    return any(
+        marker in (error or "").lower()
+        for error in (report.errors or [])
+        for marker in markers
+    )
 
 
 @ingest_app.command("prices")
@@ -684,6 +737,114 @@ def ingest_catalogue(
                 f"Catalogue absence check: {missing} mark missing, "
                 f"{withdrawn} withdrawn."
             )
+    for error in report.errors[:10]:
+        typer.echo(f"  - {error}", err=True)
+    if report.status != "succeeded":
+        raise typer.Exit(1)
+
+
+def _woolworths_active_sku_count(factory) -> int:
+    with factory() as session:
+        return int(
+            session.scalar(
+                select(func.count())
+                .select_from(RetailerSku)
+                .where(
+                    RetailerSku.retailer_id == "woolworths",
+                    RetailerSku.active.is_(True),
+                    RetailerSku.lifecycle_status == "active",
+                )
+            )
+            or 0
+        )
+
+
+@ingest_app.command("woolworths")
+def ingest_woolworths(
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    reconcile: bool = typer.Option(
+        True,
+        "--reconcile/--no-reconcile",
+        help="Mark SKUs absent from a clean full run missing/withdrawn.",
+    ),
+) -> None:
+    """Discover and refresh the Woolworths NSW catalogue via Storefront GraphQL."""
+    settings = _settings()
+    factory = _session_factory(settings)
+    cooldown = _manifest_source_cooldown_until(factory, "woolworths")
+    if cooldown is not None:
+        typer.echo(f"Woolworths cooling down until {cooldown.isoformat()}.")
+        return
+    service = _build_service(settings, factory)
+    adapter = service.adapters.get("woolworths")
+    if adapter is None:
+        typer.echo("Woolworths adapter is not enabled.", err=True)
+        raise typer.Exit(1)
+    entry = _load_sources(settings).get("woolworths") or {}
+    token = _load_woolworths_token(settings, entry.get("config") or {})
+    if token:
+        adapter.storefront_access_token = token  # type: ignore[attr-defined]
+    try:
+        report = service.run_source("woolworths")
+    except Exception as exc:
+        if not dry_run:
+            _record_manifest_source_outcome(
+                factory,
+                source_id="woolworths",
+                report=None,
+                error_message=f"{type(exc).__name__}: {exc}",
+            )
+        raise
+    if _is_woolworths_auth_failure(report):
+        try:
+            runtime = refresh_woolworths_runtime(
+                base_url=adapter.base_url,  # type: ignore[attr-defined]
+                runtime_path=settings.state_dir / WOOLWORTHS_RUNTIME_FILENAME,
+                user_agent=settings.user_agent,
+                timeout_seconds=settings.fetch_timeout_seconds,
+            )
+        except ParseError as exc:
+            if not dry_run:
+                _record_manifest_source_outcome(
+                    factory,
+                    source_id="woolworths",
+                    report=None,
+                    error_message=f"token refresh failed: {exc}",
+                )
+            typer.echo(f"Woolworths token refresh failed: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        if runtime.storefront_access_token:
+            adapter.storefront_access_token = runtime.storefront_access_token  # type: ignore[attr-defined]
+        report = service.run_source("woolworths")
+    if not dry_run:
+        _record_manifest_source_outcome(
+            factory, source_id="woolworths", report=report
+        )
+    typer.echo(_report_line(report))
+    if (
+        reconcile
+        and not dry_run
+        and report.status == "succeeded"
+        and report.run_id is not None
+        and getattr(adapter, "catalogue_complete", False)
+    ):
+        active_count = _woolworths_active_sku_count(factory)
+        if report.offer_count <= 0 or (
+            active_count > 0 and report.offer_count * 2 < active_count
+        ):
+            typer.echo(
+                "Skipping Woolworths absence reconciliation: unusually small catalogue result.",
+                err=True,
+            )
+        else:
+            missing, withdrawn = service.reconcile_catalogue_absence(
+                "woolworths", "woolworths", report.run_id
+            )
+            if missing or withdrawn:
+                typer.echo(
+                    f"Catalogue absence check: {missing} mark missing, "
+                    f"{withdrawn} withdrawn."
+                )
     for error in report.errors[:10]:
         typer.echo(f"  - {error}", err=True)
     if report.status != "succeeded":

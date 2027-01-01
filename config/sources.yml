@@ -31,6 +31,26 @@ sources:
         bootstrap_timeout_seconds: 360
     schedule:
       mode: manual
+  woolworths:
+    adapter: woolworths
+    enabled: true
+    # Full NSW-range catalogue (~13.5k products, ~55 Storefront GraphQL GET
+    # pages) is refreshed by the worker every 6h. 18h window tolerates missed
+    # or retried cycles. State range tags (ww-range-nsw) define the active
+    # inventory; changing state retires old-range SKUs via reconciliation.
+    stale_after_minutes: 1080
+    config:
+      base_url: https://browse.woolworths.com.au
+      api_version: "2026-01"
+      storefront_access_token: "0da43b6bc12242cb1fbf6cfa7cae64d6"
+      state: NSW
+      page_size: 250
+      max_pages: 200
+      store_context: network_default
+      enable_search: false
+      search_queries: []
+    schedule:
+      mode: manual
   aldi:
     adapter: aldi
     enabled: true
