@@ -116,7 +116,7 @@ Operator corrections are retained across rebuilds:
 .venv/bin/cheapchop groups review --json   # low-confidence, multi-group and ungrouped candidates
 ```
 
-`groups assign` creates a retained `manual` membership; `groups unassign` excludes a SKU from automatic grouping; `groups merge` moves memberships between same-unit groups. `groups review` lists correction candidates and the derived hierarchy is exposed at `GET /v1/groups/hierarchy`. GTINs are normalised to digits (8–14 digits) and shared GTINs create exact `gtin-<barcode>` groups at confidence 0.99; these single-product groups are hidden from default catalogue browse so they do not swamp family groups, but remain searchable with a digits-only barcode query (or `gtin`).
+`groups assign` creates a retained `manual` membership; `groups unassign` excludes a SKU from automatic grouping; `groups merge` moves memberships between same-unit groups. `groups review` lists correction candidates and the derived hierarchy is exposed at `GET /v1/groups/hierarchy`. GTINs are normalised to digits (8–14 digits) and shared GTINs create exact `gtin-<barcode>` groups at confidence 0.99; these single-product groups are omitted from the default catalogue serving snapshot so they do not swamp family groups (live group scope queries can still resolve them by barcode or `gtin`, and `/v1/products?q=<barcode>` returns the exact products and their group).
 
 Replay stored raw snapshots with the current parser (old data never gets fresher; corrected observations supersede previous ones):
 

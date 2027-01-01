@@ -167,7 +167,8 @@ def build_groups_snapshot(
     settings = settings or Settings()
     built_at = now or datetime.now(timezone.utc)
     base = build_group_scope_base(session)
-    groups = [row[0] for row in base.rows]
+    groups = [row[0] for row in base.rows if _gtin_group_in_scope(row[0], "")]
+    included_ids = {group.id for group in groups}
     views = _group_summaries_map(session, groups, settings=settings, now=built_at)
 
     member_texts: dict[str, list[str]] = {}
@@ -193,6 +194,8 @@ def build_groups_snapshot(
 
     rows_payload = []
     for group, member_count, comparable_count in base.rows:
+        if group.id not in included_ids:
+            continue
         view = views.get(group.id)
         if view is None:
             continue

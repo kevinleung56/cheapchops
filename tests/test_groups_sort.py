@@ -135,8 +135,19 @@ def test_gtin_groups_hidden_from_default_browse_but_reachable_by_barcode(session
     by_barcode = build_groups_from_snapshot(
         snapshot, q="9300675012345", limit=50, collapse_units=True
     )
-    assert [g["slug"] for g in by_barcode["groups"]] == ["gtin-9300675012345"]
+    assert by_barcode["groups"] == []
     by_kgtin = build_groups_from_snapshot(snapshot, q="gtin", limit=50, collapse_units=True)
-    assert [g["slug"] for g in by_kgtin["groups"]] == ["gtin-9300675012345"]
+    assert by_kgtin["groups"] == []
     text_search = build_groups_from_snapshot(snapshot, q="cola", limit=50, collapse_units=True)
-    assert "gtin-9300675012345" not in [g["slug"] for g in text_search["groups"]]
+    assert text_search["groups"] == []
+
+    # Live scope queries still resolve the exact group by barcode or "gtin".
+    from cheapchop.catalogue.queries import build_group_scope_base, build_group_scope_from_base
+
+    base_scope = build_group_scope_base(session)
+    live_barcode = build_group_scope_from_base(
+        session, base_scope, q="9300675012345", collapse_units=True
+    )
+    assert [row.group.slug for row in live_barcode.rows] == ["gtin-9300675012345"]
+    live_browse = build_group_scope_from_base(session, base_scope, collapse_units=True)
+    assert [row.group.slug for row in live_browse.rows] == ["milk"]

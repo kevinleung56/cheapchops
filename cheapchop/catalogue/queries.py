@@ -1794,8 +1794,10 @@ def _gtin_group_in_scope(group: _GroupRow, needle: str) -> bool:
     """Exact shared-GTIN groups stay reachable by barcode, not default browse.
 
     They are single-product cross-retailer comparisons; listing thousands of
-    them alongside family groups swamps the catalogue. A barcode lookup in
-    ``/v1/products`` or a digits-only ``/v1/groups?q=`` query still finds them.
+    them alongside family groups swamps the catalogue. The serving snapshot
+    omits them (keeping browse small and fast); live scope queries still
+    resolve them by barcode or ``gtin``, and ``/v1/products?q=<barcode>``
+    finds the retail products and their group sheet.
     """
     is_gtin = (group.source != "curated") and (
         (group.slug or "").startswith("gtin-")
