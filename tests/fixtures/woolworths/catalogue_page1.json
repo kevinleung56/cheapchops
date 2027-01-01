@@ -1,0 +1,165 @@
+{
+  "data": {
+    "products": {
+      "nodes": [
+        {
+          "id": "gid://shopify/Product/101",
+          "handle": "blueberries-punnet-300g-186155",
+          "title": "Blueberries Punnet 300g",
+          "description": "Product: Blueberries Punnet 300g",
+          "vendor": "Woolworths",
+          "productType": "BLUEBERRIES",
+          "tags": [
+            "browse:fruit-veg--fruit--berries-cherries",
+            "specials",
+            "ww-range-nsw",
+            "ww-range-act",
+            "ww-range-vic"
+          ],
+          "availableForSale": true,
+          "onlineStoreUrl": "https://browse.woolworths.com.au/products/blueberries-punnet-300g-186155",
+          "featuredImage": {
+            "url": "https://cdn.shopify.com/s/files/blueberries.jpg",
+            "altText": "Blueberries Punnet 300g"
+          },
+          "variants": {
+            "nodes": [
+              {
+                "id": "gid://shopify/ProductVariant/1001",
+                "title": "Default Title",
+                "sku": "186155",
+                "barcode": "9342373000265",
+                "availableForSale": true,
+                "price": {"amount": "6.9"},
+                "compareAtPrice": {"amount": "9.5"},
+                "unitPrice": {"amount": "23.0"},
+                "unitPriceMeasurement": {
+                  "quantityUnit": "KG",
+                  "quantityValue": 0.3,
+                  "referenceUnit": "KG",
+                  "referenceValue": 1
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "gid://shopify/Product/102",
+          "handle": "milklab-almond-long-life-milk-250ml-x-3-pack-700001",
+          "title": "MILKLAB Almond Long Life Milk 250mL x 3 pack",
+          "description": "Product: MILKLAB Almond Long Life Milk 250mL x 3 pack",
+          "vendor": "MILKLAB",
+          "productType": "PLANT BASED MILK",
+          "tags": [
+            "browse:drinks--long-life-milk",
+            "ww-range-nsw"
+          ],
+          "availableForSale": true,
+          "onlineStoreUrl": null,
+          "featuredImage": {
+            "url": "https://cdn.shopify.com/s/files/milklab.jpg",
+            "altText": null
+          },
+          "variants": {
+            "nodes": [
+              {
+                "id": "gid://shopify/ProductVariant/1002",
+                "title": "Default Title",
+                "sku": "700001",
+                "barcode": "9300000000001",
+                "availableForSale": true,
+                "price": {"amount": "6.45"},
+                "compareAtPrice": null,
+                "unitPrice": {"amount": "8.6"},
+                "unitPriceMeasurement": {
+                  "quantityUnit": "ML",
+                  "quantityValue": 750,
+                  "referenceUnit": "L",
+                  "referenceValue": 1
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "gid://shopify/Product/103",
+          "handle": "little-ones-ultra-dry-nappy-pants-size-7-36-pack-700002",
+          "title": "Little One's Ultra Dry Nappy Pants Size 7 (18kg+) 36 pack",
+          "description": "Product: nappies",
+          "vendor": "Little One's",
+          "productType": "NAPPY PANTS",
+          "tags": [
+            "browse:baby--nappies-baby-care",
+            "ww-range-nsw"
+          ],
+          "availableForSale": true,
+          "onlineStoreUrl": "https://browse.woolworths.com.au/products/little-ones-ultra-dry-nappy-pants-size-7-36-pack-700002",
+          "featuredImage": null,
+          "variants": {
+            "nodes": [
+              {
+                "id": "gid://shopify/ProductVariant/1003",
+                "title": "Default Title",
+                "sku": "700002",
+                "barcode": "9300000000002",
+                "availableForSale": true,
+                "price": {"amount": "10.0"},
+                "compareAtPrice": {"amount": "8.0"},
+                "unitPrice": {"amount": "0.28"},
+                "unitPriceMeasurement": {
+                  "quantityUnit": "ITEM",
+                  "quantityValue": 36,
+                  "referenceUnit": "ITEM",
+                  "referenceValue": 1
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "gid://shopify/Product/104",
+          "handle": "woolworths-lemonade-zero-sugar-bottle-1-25l-756025",
+          "title": "Woolworths Lemonade Zero Sugar Bottle 1.25L",
+          "description": "Product: Woolworths Lemonade Zero Sugar Bottle 1.25L",
+          "vendor": "Woolworths",
+          "productType": "CARBONATED SOFT DRINKS",
+          "tags": [
+            "browse:drinks--soft-drinks-mixers--soft-drink-bottles",
+            "specials",
+            "ww-range-nsw"
+          ],
+          "availableForSale": true,
+          "onlineStoreUrl": "https://browse.woolworths.com.au/products/woolworths-lemonade-zero-sugar-bottle-1-25l-756025",
+          "featuredImage": {
+            "url": "https://cdn.shopify.com/s/files/lemonade.jpg",
+            "altText": "Woolworths Lemonade Zero Sugar Bottle 1.25L"
+          },
+          "variants": {
+            "nodes": [
+              {
+                "id": "gid://shopify/ProductVariant/1004",
+                "title": "Default Title",
+                "sku": "756025",
+                "barcode": "9300633417604",
+                "availableForSale": true,
+                "price": {"amount": "1.0"},
+                "compareAtPrice": null,
+                "unitPrice": null,
+                "unitPriceMeasurement": {
+                  "quantityUnit": null,
+                  "quantityValue": 0.0,
+                  "referenceUnit": null,
+                  "referenceValue": 0
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "pageInfo": {
+        "hasNextPage": true,
+        "endCursor": "cursor-page-2"
+      }
+    }
+  }
+}

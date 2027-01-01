@@ -1,0 +1,52 @@
+{
+  "data": {
+    "products": {
+      "nodes": [
+        {
+          "id": "gid://shopify/Product/105",
+          "handle": "woolworths-australian-extra-virgin-olive-oil-1l-903638",
+          "title": "Woolworths Australian Extra Virgin Olive Oil 1L",
+          "description": "Product: Woolworths Australian Extra Virgin Olive Oil 1L",
+          "vendor": "Woolworths",
+          "productType": "EXTRA VIRGIN OLIVE OIL UNDER 2L",
+          "tags": [
+            "browse:pantry",
+            "browse:pantry--cooking-oils-baking",
+            "browse:pantry--cooking-oils-baking--cooking-oils-vinegars",
+            "ww-range-nsw"
+          ],
+          "availableForSale": true,
+          "onlineStoreUrl": "https://browse.woolworths.com.au/products/woolworths-australian-extra-virgin-olive-oil-1l-903638",
+          "featuredImage": {
+            "url": "https://cdn.shopify.com/s/files/olive-oil.jpg",
+            "altText": "Woolworths Australian Extra Virgin Olive Oil 1L"
+          },
+          "variants": {
+            "nodes": [
+              {
+                "id": "gid://shopify/ProductVariant/1005",
+                "title": "Default Title",
+                "sku": "903638",
+                "barcode": "9339687384945",
+                "availableForSale": true,
+                "price": {"amount": "19.0"},
+                "compareAtPrice": null,
+                "unitPrice": {"amount": "1.9"},
+                "unitPriceMeasurement": {
+                  "quantityUnit": "ML",
+                  "quantityValue": 1000,
+                  "referenceUnit": "ML",
+                  "referenceValue": 100
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": null
+      }
+    }
+  }
+}
