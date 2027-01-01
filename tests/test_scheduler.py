@@ -1106,3 +1106,72 @@ def test_worker_schedules_materialized_groups_snapshot_refresh():
         run_snapshot=run_snapshot,
     )
     assert calls == ["snapshot"]
+
+
+def test_worker_schedules_woolworths_refresh_every_six_hours_at_minute_41():
+    from datetime import datetime, timezone
+
+    from cheapchop.worker import should_run_woolworths, tick_once
+
+    for hour in (0, 6, 12, 18):
+        assert should_run_woolworths(
+            datetime(2026, 12, 29, hour, 41, tzinfo=timezone.utc)
+        ) is True
+    for hour, minute in ((1, 41), (6, 40), (6, 45), (23, 41)):
+        assert should_run_woolworths(
+            datetime(2026, 12, 29, hour, minute, tzinfo=timezone.utc)
+        ) is False
+
+    calls = []
+    slots = {}
+
+    def run_woolworths():
+        calls.append("woolworths")
+
+    tick_once(
+        datetime(2026, 12, 29, 6, 41, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: calls.append("tick"),
+        run_prices=lambda: calls.append("prices"),
+        run_catalogue=lambda: calls.append("catalogue"),
+        run_woolworths=run_woolworths,
+    )
+    assert calls == ["woolworths"]
+    # Re-running within the same minute does not duplicate the job.
+    tick_once(
+        datetime(2026, 12, 29, 6, 41, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: calls.append("tick"),
+        run_prices=lambda: calls.append("prices"),
+        run_catalogue=lambda: calls.append("catalogue"),
+        run_woolworths=run_woolworths,
+    )
+    assert calls == ["woolworths"]
+    # Later 6-hourly slot runs again.
+    tick_once(
+        datetime(2026, 12, 29, 12, 41, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: calls.append("tick"),
+        run_prices=lambda: calls.append("prices"),
+        run_catalogue=lambda: calls.append("catalogue"),
+        run_woolworths=run_woolworths,
+    )
+    assert calls == ["woolworths", "woolworths"]
+    # Off-slot minute does not run it; omitted callback is harmless.
+    tick_once(
+        datetime(2026, 12, 29, 6, 43, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: calls.append("tick"),
+        run_prices=lambda: calls.append("prices"),
+        run_catalogue=lambda: calls.append("catalogue"),
+        run_woolworths=run_woolworths,
+    )
+    assert calls == ["woolworths", "woolworths"]
+    tick_once(
+        datetime(2026, 12, 29, 18, 41, tzinfo=timezone.utc),
+        last_slots=slots,
+        run_tick=lambda: calls.append("tick"),
+        run_prices=lambda: calls.append("prices"),
+        run_catalogue=lambda: calls.append("catalogue"),
+    )
+    assert calls == ["woolworths", "woolworths"]

@@ -22,6 +22,8 @@ SNAPSHOT_MINUTE_MODULO = 10
 SNAPSHOT_MINUTE_OFFSET = 3
 CATALOGUE_HOUR_UTC = 15
 CATALOGUE_MINUTE = 13
+WOOLWORTHS_HOUR_MODULO = 6
+WOOLWORTHS_MINUTE = 41
 
 
 def minute_slot(now: datetime) -> tuple:
@@ -42,6 +44,10 @@ def should_run_catalogue(now: datetime) -> bool:
 
 def should_run_snapshot(now: datetime) -> bool:
     return now.minute % SNAPSHOT_MINUTE_MODULO == SNAPSHOT_MINUTE_OFFSET
+
+
+def should_run_woolworths(now: datetime) -> bool:
+    return now.hour % WOOLWORTHS_HOUR_MODULO == 0 and now.minute == WOOLWORTHS_MINUTE
 
 
 def _run_job(label: str, fn: Callable[[], object]) -> None:
@@ -105,6 +111,7 @@ def tick_once(
     run_prices: Callable[[], object],
     run_catalogue: Callable[[], object],
     run_snapshot: Callable[[], object] | None = None,
+    run_woolworths: Callable[[], object] | None = None,
     run_job: Callable[[str, Callable[[], object]], None] | None = None,
 ) -> None:
     """Execute any jobs due for the given wall-clock minute."""
@@ -122,6 +129,13 @@ def tick_once(
     if should_run_catalogue(now) and last_slots.get("catalogue") != slot:
         last_slots["catalogue"] = slot
         job_runner("catalogue", run_catalogue)
+    if (
+        run_woolworths is not None
+        and should_run_woolworths(now)
+        and last_slots.get("woolworths") != slot
+    ):
+        last_slots["woolworths"] = slot
+        job_runner("woolworths", run_woolworths)
 
 
 def main() -> None:
@@ -175,6 +189,9 @@ def main() -> None:
             len(snapshot.get("rows") or []),
         )
 
+    def run_woolworths() -> None:
+        cli.ingest_woolworths(dry_run=False, reconcile=True)
+
     logger.info("worker started")
     last_slots: dict[str, tuple] = {}
     while True:
@@ -186,6 +203,7 @@ def main() -> None:
                 run_prices=run_prices,
                 run_catalogue=run_catalogue,
                 run_snapshot=run_snapshot,
+                run_woolworths=run_woolworths,
                 run_job=_fork_job,
             )
         except Exception:
