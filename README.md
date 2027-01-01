@@ -12,7 +12,7 @@ Retailer products are stored and searchable directly, with deterministic semanti
 - `cheapchop/` — Python package: adapters, ingestion pipeline, catalogue queries, FastAPI read API and Typer CLI.
 - `web/` — responsive no-build PWA: catalogue, item price sheets, saved shopping list with plan estimates, source health, offline caching, manifest, service worker and icons.
 - `migrations/` — Alembic schema migrations (PostgreSQL 16).
-- `config/` — adapter config, the 24-item seed catalogue, confirmed mappings (`config/mappings.yml`) and manual price template.
+- `config/` — adapter config, curated group seed (`config/seed/curated_groups.yml`), recipe seed and manual price template.
 - `tests/` — unit, adapter fixture, pipeline, replay, API, PWA asset and migration tests (all run offline).
 - `scripts/` — launchd scheduler template and Phase 0 probe.
 - `prototype/` — the original no-build design-concept prototype (`prototype/index.html`).
@@ -44,7 +44,7 @@ config/sources.yml ─▸ worker service (`cheapchop.worker`) / scheduled CLI
 - **Stack:** Python 3.12, FastAPI, SQLAlchemy 2, Alembic, psycopg 3, Pydantic v2, httpx, curl-cffi, SeleniumBase (Coles browser session bootstrap), selectolax, Typer, pytest, PostgreSQL 16. Frontend is plain HTML/CSS/JS with no build step or external runtime dependencies.
 - **One codebase:** API process, static PWA and CLI. No queue, search cluster, object store or frontend bundler in v1.
 - **Source isolation:** one adapter per retailer behind `SourceAdapter`. A blocked or broken source fails its own run and is reported in source health.
-- **Catalogue levels:** retailer products (`retailer_skus`) are primary and searchable without canonical setup. Derived groups (`product_groups` + `product_group_memberships`) overlay them with confidence; only memberships at/above `0.75` are comparable. Legacy curated `canonical_items` / confirmed `sku_matches` remain as high-confidence curated groups for backward compatibility.
+- **Catalogue levels:** retailer products (`retailer_skus`) are primary and searchable without canonical setup. Derived groups (`product_groups` + `product_group_memberships`) overlay them with confidence; only memberships at/above `0.75` are comparable. Curated groups and their `curated` memberships are seeded from `config/seed/curated_groups.yml` via `cheapchop seed load` and kept at confidence `1.0`; manual operator corrections likewise survive rebuilds.
 
 ## Quick start (local)
 
@@ -60,10 +60,9 @@ python3.12 -m venv .venv
 .venv/bin/cheapchop db upgrade
 .venv/bin/cheapchop seed load
 .venv/bin/cheapchop recipes seed
-.venv/bin/cheapchop mappings import
 ```
 
-`mappings import` loads the versioned confirmed mappings from `config/mappings.yml` (bootstrapping missing SKUs from embedded metadata), so a fresh database starts with the known ALDI mappings. It is idempotent and creates no price observations.
+`seed load` upserts retailers, default locations and the 12 curated groups (15 memberships) from `config/seed/curated_groups.yml`, bootstrapping missing SKUs from embedded metadata. It is idempotent and creates no price observations.
 
 Optional manual entries live in `config/manual_prices.yml` (see the commented example). Then run what you want:
 
@@ -86,52 +85,38 @@ Optional manual entries live in `config/manual_prices.yml` (see the commented ex
 
 > **Woolworths uses its public Shopify Storefront GraphQL API.** `browse.woolworths.com.au` is a Shopify storefront with an embedded public Storefront access token. `cheapchop ingest woolworths` walks 250-product GET cursor pages (`products(first: 250, query: "tag:ww-range-nsw")`, ~55 pages for ~13.5k NSW-range products) through the normal ingestion pipeline, then reconciles absent SKUs on clean, complete runs (missing, then withdrawn after a second clean run; a zero/tiny-result guard skips reconciliation unless `--force-reconcile` is passed after an intentional state change; `--dry-run` fetches and parses all pages without writing DB/blob/schedule/token state). Pack sizes prefer `unitPriceMeasurement` (handles multipacks), falling back to the title; only `compareAtPrice > price` becomes a promotion (`Was $X.XX`); GTIN comes from variant `barcode`, category path from the longest `browse:` tag and the product image from `featuredImage`. HTML pages/`products.json` are aggressively rate-limited (429), so the GraphQL endpoint is the only crawl path; the public token can be refreshed from the homepage into `data/state/woolworths_runtime.json` (`0600`) on auth failure. The worker runs `ingest woolworths` every 6 hours (UTC 00:41/06:41/12:41/18:41) with an 18-hour freshness window; `schedule.mode: manual` keeps `ingest tick` from double-running it. No browser/session/cookies are needed. See `docs/specs/2027-01-01-woolworths-storefront-design.md`.
 
-Inspect what was ingested and confirm mappings:
+Inspect what was ingested, curate groups and prune old data:
 
 ```bash
 .venv/bin/cheapchop products search mango --retailer coles
-.venv/bin/cheapchop skus list --retailer coles --unmapped
-.venv/bin/cheapchop match add --item mangoes --retailer coles --sku 409499 --base-quantity 1 --base-unit each
-.venv/bin/cheapchop match list --item mangoes
-.venv/bin/cheapchop prices show mangoes
-# Confirm mappings, derive groups and prune old data
 .venv/bin/cheapchop groups rebuild
 .venv/bin/cheapchop groups list --q yogurt
 .venv/bin/cheapchop groups show greek-yoghurt
+.venv/bin/cheapchop groups audit
+.venv/bin/cheapchop groups review
 .venv/bin/cheapchop maintenance prune --observation-months 6 --raw-days 30 --dry-run
 .venv/bin/cheapchop sources status
 .venv/bin/cheapchop runs list
 ```
 
-`groups rebuild` runs automatically inside every successful ingestion/replay — incrementally for single-page/product runs and fully when a catalogue sweep completes. It derives groups for all active products from title/category/pack size and preserves confirmed canonical mappings as curated groups at confidence `1.0`. Low-confidence groups stay searchable but are shown only as similar products, never as equivalent cheapest offers.
+`groups rebuild` runs automatically inside every successful ingestion/replay — incrementally for single-page/product runs and fully when a catalogue sweep completes. It derives groups for all active products from title/category/pack size and preserves seeded curated groups/memberships at confidence `1.0`. Low-confidence groups stay searchable but are shown only as similar products, never as equivalent cheapest offers.
 
 `maintenance prune` enforces retention: price observations older than six months are removed unless referenced by `current_prices`; unreferenced raw snapshots older than 30 days are removed with their blobs. New raw snapshots are gzip-compressed on disk (legacy uncompressed snapshots remain readable).
 
-### Versioned mappings
+### Curated groups and corrections
 
-Confirmed mappings are database-independent data and live in `config/mappings.yml`.
+Curated groups are portable data in `config/seed/curated_groups.yml` (groups, memberships with base quantity/unit and embedded SKU bootstrap metadata). Load them with `.venv/bin/cheapchop seed load`; the loader is idempotent and never overwrites ingested SKU metadata or creates prices.
 
-```bash
-# After confirming/updating mappings with the CLI, refresh the repo file:
-.venv/bin/cheapchop mappings export
-
-# On a fresh or deployed database, recreate SKUs + confirmed mappings:
-.venv/bin/cheapchop mappings import
-
-# Use a different file:
-.venv/bin/cheapchop mappings export --output /tmp/mappings.yml
-.venv/bin/cheapchop mappings import /tmp/mappings.yml
-```
-
-- Export includes **active** mappings only, ordered by item/retailer/SKU, plus SKU bootstrap metadata (`name`, `product_url`, pack size, brand, GTIN).
-- Import validates the whole file atomically through the same rules as `match add` (canonical item, base unit/quantity, positive values). Missing SKUs are created from the embedded metadata; existing SKU metadata is never overwritten. Importing also reactivates suspended mappings in the file and does not create prices.
-- The file is safe to commit (public product URLs/names, no secrets). Re-run `mappings export` after changing mappings on the local database.
-
-If a mapped SKU's pack size changes, ingestion suspends its mapping (`pack_size_changed`). Confirm the new conversion to reactivate it:
+Operator corrections are retained across rebuilds:
 
 ```bash
-.venv/bin/cheapchop match update --item mangoes --retailer coles --sku 409499 --base-quantity 2 --base-unit each --notes "confirmed 2-pack"
+.venv/bin/cheapchop groups assign --sku coles_409499 --group mangoes --notes "confirmed"
+.venv/bin/cheapchop groups unassign --sku coles_409499
+.venv/bin/cheapchop groups merge --source milk-each --target milk
+.venv/bin/cheapchop groups review --json   # low-confidence, multi-group and ungrouped candidates
 ```
+
+`groups assign` creates a retained `manual` membership; `groups unassign` excludes a SKU from automatic grouping; `groups merge` moves memberships between same-unit groups. `groups review` lists correction candidates and the derived hierarchy is exposed at `GET /v1/groups/hierarchy`. GTINs are normalised to digits (8–14 digits) and shared GTINs create exact `gtin-<barcode>` groups at confidence 0.99.
 
 Replay stored raw snapshots with the current parser (old data never gets fresher; corrected observations supersede previous ones):
 
@@ -156,26 +141,26 @@ The PWA is served at `/` by the same FastAPI process. It has no token-entry UI; 
 | --- | --- |
 | `GET /health` | Liveness |
 | `GET /v1/sources` | Health per `(source_id, retailer_id)` row; manual rows are separate; includes `latest_run` tier counts (`catalogue_offer_count`, `tracked_offer_count`, `manual_offer_count`), current `inventory` coverage (total/fresh and by tier), top-level overall `inventory`, and `latest_sweep` progress (ALDI, Coles, IGA Shop `igashop`/`iga`) |
-| `GET /v1/groups` | Derived product groups (`category`, `q`, `limit`, `offset`), SQL-paginated; auto groups without a comparable current offer are hidden while curated groups stay listed; returns top-level `summary` (`listed_groups`, `comparable_groups`, `comparable_offers`); `collapse_units=true` collapses unit-suffix siblings into one family card with `unit_variants` |
-| `GET /v1/groups/{slug}/prices` | Comparable offers (`confidence >= 0.75`), separate `similar` offers below threshold, `cheapest`, and `group.unit_variants` for switching pack units |
+| `GET /v1/groups` | Derived product groups (`category`, `q`, `limit`, `offset`), served from the materialized snapshot; auto groups without a comparable current offer are hidden while curated groups stay listed; returns top-level `summary` (`listed_groups`, `comparable_groups`, `comparable_offers`); `collapse_units=true` collapses unit-suffix siblings into one family card with `unit_variants` |
+| `GET /v1/groups/hierarchy` | Derived category → family hierarchy built from the serving snapshot (labels, counts, unit variants) |
+| `GET /v1/groups/{slug}/prices` | Comparable offers (`confidence >= 0.75`), separate `similar` offers below threshold, `cheapest`, `group.unit_variants`, top-level `stats_30d` (group daily-lowest unit-price low/high/average/typical) and per-offer `stats_30d` (daily-low pack-price stats) |
 | `GET /v1/specials` | Fresh comparable promotions with a real discount, label or multibuy signal (`retailer`, `category`, `q`, `sort` = `discount`/`unit`/`ending`, `limit`, `offset`), with discount cents/percent, group link, image and **scoped** retailer/category facets; same-price/discount variant buckets collapse into one card with `variant_count` |
 | `GET /v1/recipes` | Active recipes with live retailer-specific ingredient offers, featured seasonal/special items and both estimated pack total (`estimated_total_cents`) and recipe-portion total (`estimated_portion_total_cents`) |
 | `GET /v1/recipes/{slug}` | One recipe with enriched ingredients and method |
-| `GET /v1/products` | Search active retailer products by name/brand/size/SKU with relevance ordering (`q`, `retailer`, `limit`, `offset`), joined current price and group info |
-| `GET /v1/products/{public_id}/history` | Recorded price observations (`days`, default 180) with pack and normalised unit prices |
-| `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`), including withdrawn products with category path, group info and lifecycle fields (`lifecycle_status`, `last_seen_at`, `missing_since`, `missing_sweeps`, `withdrawn_at`, `removal_reason`) |
-| `GET /v1/items` | Legacy canonical ingredient list (`category`, `q`, `limit`, `offset`) |
-| `GET /v1/items/{slug}/prices` | Confirmed canonical offers, with unit price, freshness, store context, multibuy fields and provenance |
-| `GET /v1/compare?items=slug1,slug2` | Cheapest fresh comparable offer per group (falls back to group offers for group slugs; excludes low-confidence similar offers) |
+| `GET /v1/products` | Search active retailer products by name/brand/size/SKU or exact normalised GTIN/barcode with relevance ordering (`q`, `retailer`, `limit`, `offset`), joined current price and group info |
+| `GET /v1/products/{public_id}/history` | Recorded price observations (`days`, default 180) with pack and normalised unit prices plus `stats_30d` (daily-low pack price low/high/average/typical) |
+| `GET /v1/products/{public_id}` | One ingested retailer product (e.g. `coles_409499`), including withdrawn products with category path, group info, lifecycle fields and `stats_30d` |
+| `GET /v1/runs` | Recent ingestion runs (`limit` 1–200, default 20) with source, status, timestamps, request/raw/offer/error counts and offer tier counts |
 
 ```bash
 curl 'http://127.0.0.1:8000/v1/groups?q=yogurt'
 curl 'http://127.0.0.1:8000/v1/groups/greek-yoghurt/prices'
 curl 'http://127.0.0.1:8000/v1/products?q=yogurt'
-curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
+curl 'http://127.0.0.1:8000/v1/runs?limit=5'
+curl 'http://127.0.0.1:8000/v1/groups/hierarchy'
 ```
 
-- Money is integer cents; `unit_price_cents` is normalised per canonical base unit (`kg`, `L`, `each`).
+- Money is integer cents; `unit_price_cents` is normalised per canonical base unit (`kg`, `L`, `each`). `stats_30d` uses one price per local day (the daily lowest observation) so frequent refreshes do not bias averages; unavailable observations are excluded.
 - Offers carry `freshness_tier`: `tracked` (normal short window, confirmed mapped SKUs), `manual`, or `catalogue` (source window, bulk-browse snapshot). Catalogue offers older than 7 days have `is_comparable: false` and cannot win cheapest/plans. The PWA labels catalogue snapshots explicitly.
 - If `CHEAPCHOP_API_TOKEN` is set, every `/v1/*` request requires `Authorization: Bearer <token>`; `/health` stays open. `cheapchop serve` refuses to bind beyond localhost without a token. The PWA has no token-entry UI; behind the production Caddy/Cloudflare Tunnel setup Caddy supplies the internal token upstream, so public visitors need no token and there is no Authelia layer.
 - `compare` ranks by unit price, then pack price, then fixed retailer order; multibuy offers are returned but ignored.
@@ -183,7 +168,7 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 - Low-confidence group memberships (`confidence < 0.75`) are returned in `similar` and never in `offers`/`cheapest`.
 - **Read cache and materialized group serving:** `/v1/groups` is served entirely from a worker-built, versioned group serving snapshot (`/data/cache/groups-serving.v1.json`, rebuilt every 10 minutes and hot-swapped by a lightweight API file watcher) containing precomputed group cards, cheapest offers, counts and per-group member search texts; the group query/scope caches and persisted default-groups response were removed. Other `/v1/*` responses use the in-process pre-serialized JSON cache for `CHEAPCHOP_READ_CACHE_TTL_SECONDS` (default 300 s; production compose sets 600 s, max `CHEAPCHOP_READ_CACHE_MAX_ENTRIES` entries, default 256), with the collapsed specials base cached as an SWR object. Expired entries are returned immediately while a single background thread refreshes them. The default sources, recipes and specials payloads are persisted as versioned JSON under `CHEAPCHOP_READ_CACHE_DIR` (`/data/cache` in production) and reloaded on startup; with `CHEAPCHOP_READ_CACHE_WARMER=true` (set in `docker-compose.prod.yml`; off by default locally/tests), a background thread refreshes stale payloads after startup without blocking readiness. Cold freshness filtering for specials, group summaries and inventory aggregates runs in SQL; Postgres connections set `random_page_cost=1.1` so trigram indexes are chosen for broad searches.
 - **Startup:** API modules for SQLAlchemy/models/catalogue queries are imported lazily on first cache miss/background warm; persisted cached responses and `/health` are available before those imports complete.
-- Deferred endpoints: `/v1/runs`, equivalents history, 30-day stats, favourites, server-side price target delivery.
+- Deferred endpoints/features: equivalents history, favourites, server-side price target delivery; the legacy `/v1/items*` and `/v1/compare` endpoints were retired in favour of group endpoints. The PWA list planner now reads `/v1/groups/{slug}/prices` directly.
 
 ### Freshness rules
 
@@ -202,10 +187,10 @@ curl 'http://127.0.0.1:8000/v1/compare?items=truss-tomatoes&include_stale=true'
 - **Family grouping** — automatic groups are product families (type + meaningful style/variety), not one group per flavor/qualifier: e.g. Greek / Natural / Flavoured Yoghurt, separate cheese varieties, Potato / Corn Chips, Bread, Pasta Sauce. Head-noun guards avoid compound false merges (e.g. Butter Chicken is not Butter, egg pasta is not Eggs, ice cream/protein shakes are not Brownies/Snack Bars); non-food/other unit variants are not split out, and auto groups without comparable offers are hidden from the default catalogue (similar-only groups appear only in explicit search results). Flavor, claims, form and variety are stored as variants and shown as filters/labels in group sheets; unknown product types stay searchable but ungrouped. The catalogue collapses unit-suffix siblings (e.g. Bread / Bread (each)) into one family card with `unit_variants` and an in-sheet pack-unit selector; the underlying slugs remain distinct so recipes and links keep working. Collapsed listing/search visibility aggregates member and comparable-offer counts across variants (while still excluding unmeasured auto siblings), so split produce families like Shallots (kg) + Shallots (each) remain findable.
 - **Category sheet / groups** — product groups carry 6-month price history, and corrections can be retained via `groups assign`, `groups unassign` and `groups merge`; `groups audit` reports grouping quality metrics. Shared GTINs create exact cross-retailer groups at confidence 0.99.
 - **Group sheets** — comparable offers with pack price, normalised unit price, freshness, promotion/multibuy notes, store context, variant labels/filter facets (flavor, variety, form, attributes), last-checked time and a link to the retailer page. Lower-confidence matches appear in a separate **Similar products** section and are never ranked as equivalent. Stale/expired offers remain visible for reference.
-- **Product detail/history** — search results open `#/product/<public_id>` with lifecycle status, current price/tier, group info, 6-month SVG price-history chart and a local watch-price target (toast/browser notification when the target is met).
-- **My list / watchlist** — saved in `localStorage` on that device. Compares fresh offers, switches between best two-stop, cheapest split and best one-stop plans, supports per-item removal and list copying, and shows a Price watches panel. Watches also appear in Data with nav count badges and catalogue-card “Watching ≤ $X” markers; targets use an accessible dialog and alert on the device (toast plus browser Notification if granted) when a fresh comparable price meets the target; scheduled server-side email/Telegram digest delivery remains to be connected to a channel.
-- **Data** — catalogue coverage headline (fresh/current prices split by tracked, catalogue and manual tiers), per-source current inventory and crawl progress, source health and latest-run details from `/v1/sources`, freshness rules, and install controls.
-- **PWA** — installable manifest and icons, standalone display, service worker app-shell precache, network-first API reads with offline fallback and a clear "saved data" banner. Offline copies live in browser Cache Storage on that device.
+- **Product detail/history** — search results open `#/product/<public_id>` with lifecycle status, current price/tier, group info, 6-month SVG price-history chart, 30-day low/typical stats with “Lowest in 30 days” badges, and a local watch-price target (toast/browser notification when the target is met).
+- **My list / watchlist** — saved in `localStorage` (`cheapchop.list.v2` with `{slug, quantity}` entries, migrated from v1) on that device. Per-item quantities feed quantity-aware, multibuy-bundle pricing (only when the requested quantity reaches the bundle threshold, with the condition shown explicitly); plans switch between best two-stop, cheapest split and best one-stop. Supports per-item removal, list copying and a Price watches panel; list lookups use `/v1/groups/{slug}/prices`. Watches also appear in Data with nav count badges and catalogue-card “Watching ≤ $X” markers; targets use an accessible dialog and alert on the device (toast plus browser Notification if granted) when a fresh comparable price meets the target; scheduled server-side email/Telegram digest delivery remains to be connected to a channel.
+- **Data** — catalogue coverage headline (fresh/current prices split by tracked, catalogue and manual tiers), per-source current inventory and crawl progress, source health and latest-run details from `/v1/sources`, recent ingestion runs from `/v1/runs`, freshness rules, and install controls.
+- **PWA** — installable manifest and icons, standalone display, service worker app-shell precache (`cheapchop-shell-v11`), network-first API reads with offline fallback and a clear "saved data" banner. Offline copies live in browser Cache Storage; list quantity edits persist in localStorage while offline. Group/product share buttons use Web Share or clipboard; catalogue and specials filter/search/sort state is URL-encoded in the hash (e.g. `#/specials?q=mango&sort=unit`).
 
 **Runtime config:** `web/config.js` contains only `apiBase` (empty = same origin) and no secrets. For separate static hosting (for example Cloudflare Pages), set `apiBase` to the API origin, set `CHEAPCHOP_CORS_ORIGINS` on the API to the exact PWA origin(s), and redeploy. Never put an API token in `config.js` or any static file.
 
@@ -276,7 +261,6 @@ It runs `cheapchop ingest tick --source all` every 15 minutes via `StartInterval
    docker compose -f docker-compose.prod.yml up -d --build
    docker compose -f docker-compose.prod.yml exec api cheapchop db upgrade
    docker compose -f docker-compose.prod.yml exec api cheapchop seed load
-   docker compose -f docker-compose.prod.yml exec api cheapchop mappings import
    ```
 4. The stack includes a `worker` service that runs the tick/prices/catalogue schedule and builds the group serving snapshot every 10 minutes in-process (see `cheapchop/worker.py`); no scheduler cron entry is needed. Only maintenance/backup crons remain on the VM (see `deploy/logrotate-cheapchop` for log rotation). Check `docker compose -f docker-compose.prod.yml logs --tail=30 worker` or the PWA Data page.
 5. Back up Postgres and the raw volume, e.g. nightly `pg_dump` via `docker compose -f docker-compose.prod.yml exec -T db pg_dump -U cheapchop cheapchop | gzip > ...` and copy off-host; raw snapshots live in the `cheapchop_data` volume (`/data/raw`).

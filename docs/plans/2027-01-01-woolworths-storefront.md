@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Source id/retailer id both `woolworths`; no new migration; retailer row already in `config/seed/canonical_items.yml`.
+- Source id/retailer id both `woolworths`; no new migration; retailer row already in `config/seed/curated_groups.yml`.
 - Endpoint: `https://browse.woolworths.com.au/api/2026-01/graphql.json` via GET with `query` param; headers `Accept: application/json` and `X-Shopify-Storefront-Access-Token`.
 - Default state filter `NSW` (`products(query: "tag:ww-range-nsw")`); empty/`all` omits filter.
 - `page_size` default 250, max 250; `max_pages` default 200.

@@ -4,7 +4,7 @@
 **Status:** implemented locally (branch `woolworths-storefront`); not yet deployed
 **Context:** `https://browse.woolworths.com.au/` is back, now as a Shopify
 storefront. Woolworths is already a known retailer id in cheapchop
-(`config/seed/canonical_items.yml`, retailer ordering and PWA labels), but there
+(`config/seed/curated_groups.yml`, retailer ordering and PWA labels), but there
 is no adapter, source config, scheduled job or live inventory.
 
 ## What the source is

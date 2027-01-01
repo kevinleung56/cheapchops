@@ -1,6 +1,6 @@
 # cheapchop roadmap
 
-- **Status:** Proposed — 2027-01-01; item 10 decided 2027-01-01 (keep 6-month price-observation retention).
+- **Status:** Proposed — 2027-01-01; updated after the first implementation batch (items 6–8, 10, 11 core, 13 stage 1, 14 partial/done — see section notes; local only, not pushed or deployed).
 - **Baseline:** current state recorded in `AGENTS.md` (latest update 2027-01-01; production provider check 19:03 AEDT; Woolworths merged locally, not pushed or deployed). Verify live numbers before relying on them.
 - **Scope:** the personal, non-commercial Australian grocery price catalogue and PWA in this repository.
 
@@ -66,23 +66,26 @@ Horizons are sequence, not dates: finish a horizon (or the items that unblock th
 
 ## Next — catalogue trust and coverage
 
-### 6. Grouping quality programme: measure, clean up, optional semantic assist
+### 6. Grouping quality programme: measure, clean up, optional semantic assist — first pass done locally
 
 - **Why:** the deterministic classifier is clean on pet/non-food contamination, but large families remain fragmented (Rice 213, Pasta 314, Soft Drink 356, Chicken 194) and unknown products stay ungrouped. Semantic/LLM assistance from the 2026-12-26 direction is still unbuilt, and GTIN cross-retailer coverage is partial.
 - **Scope:** track `groups audit` metrics as a dashboard/dated baseline; add an offline regression corpus of product titles to expected family/confidence; clean up the largest residual families; optionally add a suggestions-only semantic/LLM layer with provenance and a cost cap — suggestions stay `similar`/review and never auto-become comparable memberships; extract barcodes wherever retailers expose them and grow `gtin-*` exact groups.
 - **Done when:** before/after metrics are recorded, the regression corpus passes, pet/non-food comparable contamination stays 0, and any semantic layer ships as review-only with tests.
+- **First pass (2027-01-01):** `groups audit` now reports curated/comparable counts, `ungrouped_by_retailer`, `merged_groups` and `largest_groups`; GTINs normalise to digits and share exact groups across formats; a milk-vs-cream guard fixes “Milk Full Cream”; regression corpus added (`tests/test_grouping_regression_corpus.py`). Residual rule clean-up across live Woolworths data and optional semantic/LLM suggestions remain open.
 
-### 7. Group correction workflow and hierarchy
+### 7. Group correction workflow and hierarchy — done locally (CLI-first scope)
 
 - **Why:** corrections exist only through `groups assign`, `groups unassign` and `groups merge`; audit findings have no review loop, and the direction's group hierarchy (`Dairy → Yoghurt → Greek yoghurt`) is unrealised.
 - **Scope:** make misgroupings discoverable from audit and reviewable in a repeatable flow (CLI-first is fine; add a PWA correction action only if the CLI flow proves insufficient); expose correction provenance; add derived category hierarchy/facets to the snapshot and API; keep manual/exclusion overrides surviving rebuilds.
 - **Done when:** an operator can find, review and resolve a misgrouping end-to-end, hierarchy appears in API/snapshot, and override durability has tests.
+- **First pass (2027-01-01):** CLI-first review loop `cheapchop groups review [--json]` plus written review hints; existing `groups assign/unassign/merge` retained; derived category → family hierarchy at `GET /v1/groups/hierarchy` from the serving snapshot; audit metrics added. PWA correction UI intentionally not built (requires auth/write surface).
 
-### 8. Retire or explicitly freeze the legacy canonical layer
+### 8. Retire or explicitly freeze the legacy canonical layer — retired locally (not deployed)
 
 - **Why:** `/v1/items`, `/v1/items/{slug}/prices`, `/v1/compare`, `canonical_items`, `sku_matches`, `config/seed/canonical_items.yml`, `mappings.yml` and the mapping CLI remain from the v1 canonical model. Curated groups and the product-first model cover the same ground, leaving two parallel concepts to maintain and document.
 - **Scope:** make an explicit call — migrate remaining canonical items and mappings to curated groups/recipes and deprecate the legacy endpoints/tables with a transition period, or freeze them and label them legacy-only. Update seeds, CLI, README, API table and tests either way.
 - **Done when:** the decision is recorded in a spec, and the code, docs and API agree with no ambiguous half-supported path left.
+- **Done 2027-01-01 (chosen: retire fully):** canonical mappings migrated into `config/seed/curated_groups.yml` (12 curated groups, 15 memberships) loaded by `seed load`; migration `20270101a1b2` converts canonical memberships to `curated`, backfills and drops `canonical_items`/`sku_matches`; legacy CLI/API/config/code removed; PWA planner moved to `/v1/groups/{slug}/prices`; docs/tests updated. Not yet applied/deployed.
 
 ### 9. Broader store and retailer coverage, within access rules
 
@@ -99,11 +102,12 @@ Horizons are sequence, not dates: finish a horizon (or the items that unblock th
 
 ## Later — shopper value and reach
 
-### 11. Price intelligence ("is this a good price?")
+### 11. Price intelligence ("is this a good price?") — core done locally
 
 - **Why:** six months of observations are retained but only exposed as a per-product sparkline. Shoppers need 30-day low/high/average, typical price and honest discount signals; deferred 30-day stats and equivalents history are the natural next API additions.
 - **Scope:** aggregate stats from observations for groups/products (and equivalents history); surface "lowest in 30 days", "typical price" and verified discount badges in the PWA; add a biggest-real-savings report; no price forecasting in this horizon.
 - **Done when:** stats endpoints are tested against fixtures, PWA badges use clear thresholds, and reads stay within the cached materialized path without hurting latency budgets.
+- **First pass (2027-01-01):** compute-on-read `stats_30d` on product detail/history and group-sheet (top-level unit stats + per-offer pack stats), daily-low dedupe, unavailable excluded, PWA badges/rows on group sheet and product detail; tested. Biggest-real-savings report and equivalents history remain open.
 
 ### 12. Server-side lists, watches and alert delivery
 
@@ -111,17 +115,19 @@ Horizons are sequence, not dates: finish a horizon (or the items that unblock th
 - **Scope:** choose the smallest identity model that fits the personal app (device pairing or magic link rather than full accounts, unless sharing expands); store lists/watches server-side; have the worker evaluate fresh offers after price refreshes/snapshots and send an email, Telegram or web-push digest; support sync and unsubscribe/manage; keep writes authenticated.
 - **Done when:** a watch created in the PWA survives a device change and fires once against a test price match, management/unsubscribe works, and no public write path exists without auth.
 
-### 13. Meal planning and basket optimisation
+### 13. Meal planning and basket optimisation — stage 1 done locally
 
 - **Why:** recipes (one per shop, seeded) and the list planner exist, but `compare` ignores multibuy savings, recipes are static, and "what can I cook from what's on special" is not answered.
 - **Scope:** multibuy-aware plan/comparison where a promotion genuinely lowers cost; regenerate recipes from live specials with dietary/seasonal tags; ingredient swaps when an ingredient is missing or stale; a "use what's on special" view; preserve pack-total vs portion-cost honesty.
 - **Done when:** at least one plan path accounts for multibuy savings with tests, regenerated recipes are grounded in live grouped offers, and portion vs pack totals remain correct.
+- **Stage 1 done 2027-01-01:** list storage v2 with per-item quantities (v1 migration), accessible quantity steppers, quantity-aware multibuy bundle pricing across one/two/split plans with explicit bundle conditions, planner reads `/v1/groups/{slug}/prices` directly; PWA tests added. Stages 2–3 (specials-led recipe regeneration/swaps) remain open.
 
-### 14. PWA and API polish
+### 14. PWA and API polish — done locally (a–e)
 
 - **Why:** the PWA is solid but some useful paths are missing or deferred: `/v1/runs`, GTIN/barcode lookup, shareable links, offline writes, accessibility polish.
 - **Scope:** barcode lookup from `/v1/products` search; shareable group/special/product deep links; offline-resilient list edits; accessibility and mobile pass; `/v1/runs` and OpenAPI examples; keep the no-build, cached-asset shell constraint.
 - **Done when:** each small item ships with its offline asset/JS check and an accessibility check.
+- **Done locally 2027-01-01:** `/v1/runs` + PWA Data recent-runs table; exact normalised-GTIN product search; share buttons + URL-encoded catalogue/specials filter state; offline-safe list quantity edits and accessibility labels; OpenAPI response examples for main endpoints. Shell cache bumped to `cheapchop-shell-v11`.
 
 ### 15. Hosting resilience and portability
 
@@ -146,10 +152,10 @@ Horizons are sequence, not dates: finish a horizon (or the items that unblock th
 | Off-host backup destination | 3 | Any configured rsync target or object storage; verify with restore drill |
 | Alert channel | 4 | Env-configured webhook/Telegram; disabled by default |
 | History tiering for long-tail catalogue offers | 10, 11 | **Decided 2027-01-01:** keep last 6 months for all; no lighter tier for now |
-| Legacy canonical layer: retire or freeze? | 8 | Retire after migrating the 15 mappings to curated groups |
+| Legacy canonical layer: retire or freeze? | 8 | **Decided 2027-01-01: retire fully; done locally** |
 | Next retailer/store priority | 9 | Woolworths merged locally (deploy next); IGA location coverage next |
 | Identity model for server-side lists/watches | 12 | Device pairing code before full accounts |
-| Adopt semantic/LLM grouping suggestions? | 6 | Suggestions only, capped cost, never auto-comparable |
+| Adopt semantic/LLM grouping suggestions? | 6 | Still open; suggestions only, capped cost, never auto-comparable |
 
 ## Metrics to watch
 

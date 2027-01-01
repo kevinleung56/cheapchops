@@ -2,7 +2,7 @@
 """Phase 0 live feasibility probe for Coles and ALDI.
 
 Makes a small, politely spaced set of plain-HTTP requests to public pages, records
-what responds, and matches product titles against the 24-item seed catalogue.
+what responds, and matches product titles against the curated group seed.
 
 Uses the personal-use risk posture: search/list pages may be attempted, but a
 challenge page is recorded as a failure. Never attempts to bypass a bot check.
@@ -26,7 +26,7 @@ import yaml
 from selectolax.lexbor import LexborHTMLParser
 
 ROOT = Path(__file__).resolve().parents[1]
-SEED = ROOT / "config" / "seed" / "canonical_items.yml"
+SEED = ROOT / "config" / "seed" / "curated_groups.yml"
 UA = "cheapchop/0.1 phase0-probe (personal catalogue feasibility; +https://github.com/kevinleung56/cheapchops)"
 COLES = "https://www.coles.com.au"
 ALDI = "https://www.aldi.com.au"
@@ -216,7 +216,7 @@ def main() -> int:
     args = parser.parse_args()
 
     seed = yaml.safe_load(SEED.read_text())
-    items = seed.get("items") or []
+    items = seed.get("groups") or []
     checks: list[dict[str, Any]] = []
     coles_titles: list[str] = []
     aldi_titles: list[str] = []
@@ -280,7 +280,7 @@ def main() -> int:
             }
         )
     counts = {
-        "canonical_items": len(items),
+        "curated_groups": len(items),
         "coles_items_found": sum(1 for row in matrix if row["coles_found"]),
         "aldi_items_found": sum(1 for row in matrix if row["aldi_found"]),
         "both": sum(1 for row in matrix if row["both"]),
@@ -334,13 +334,13 @@ def main() -> int:
         )
     lines += [
         "",
-        "## 24-item coverage (keyword match from probe pages)",
+        "## Curated group coverage (keyword match from probe pages)",
         "",
-        f"- Coles items seen: {counts['coles_items_found']}/{counts['canonical_items']}",
-        f"- ALDI items seen: {counts['aldi_items_found']}/{counts['canonical_items']}",
-        f"- Seen at both: {counts['both']}/{counts['canonical_items']}",
+        f"- Coles items seen: {counts['coles_items_found']}/{counts['curated_groups']}",
+        f"- ALDI items seen: {counts['aldi_items_found']}/{counts['curated_groups']}",
+        f"- Seen at both: {counts['both']}/{counts['curated_groups']}",
         "",
-        "| Canonical item | Coles | ALDI | Both |",
+        "| Curated group | Coles | ALDI | Both |",
         "| --- | --- | --- | --- |",
     ]
     for row in matrix:
