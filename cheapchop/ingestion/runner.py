@@ -1206,6 +1206,7 @@ class IngestionService:
             )
 
         finished_at: datetime | None = None
+        needs_full_rebuild = False
         with self.session_factory() as session:
             run = IngestionRun(
                 source_id=adapter.source_id,
@@ -1423,15 +1424,28 @@ class IngestionService:
             # the active catalogue (e.g. Coles full-catalogue discovery).
             # Full reconciliation over 36k products costs minutes on the micro
             # VM; a 1.7k-SKU ALDI refresh only needs incremental regrouping.
-            if active_sku_count and (
-                len(touched_sku_ids) * 2 >= active_sku_count
-                or len(touched_sku_ids) >= FULL_REBUILD_SKU_THRESHOLD
-            ):
-                rebuild_groups(session)
+            needs_full_rebuild = bool(
+                active_sku_count
+                and (
+                    len(touched_sku_ids) * 2 >= active_sku_count
+                    or len(touched_sku_ids) >= FULL_REBUILD_SKU_THRESHOLD
+                )
+            )
+            if needs_full_rebuild:
+                # Commit the ingest first so the full reconciliation runs in a
+                # fresh transaction/session with bounded memory; doing it inside
+                # the large ingest transaction caused severe swap on the micro VM.
+                session.commit()
+                run_id = run.id
             else:
                 rebuild_groups(session, sku_ids=touched_sku_ids)
-            session.commit()
-            run_id = run.id
+                session.commit()
+                run_id = run.id
+
+        if needs_full_rebuild:
+            with self.session_factory() as group_session:
+                rebuild_groups(group_session)
+                group_session.commit()
 
         return RunReport(
             run_id=run_id,
